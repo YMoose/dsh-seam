@@ -160,11 +160,11 @@ for (const argument of files) {
   const displayLabel = files.length === 1 && process.env.DSH_SEAM_LABEL !== undefined
     ? process.env.DSH_SEAM_LABEL
     : argument
-  // 输入门（原则 8 / 批 3 G5）：契约文件「存在、可解析、schema 受支持」
-  // 三查必须先于一切环境判定——历史实现把依赖探测放在文件读取之前，
-  // 「依赖未装 + 契约路径写错/schema 不受支持」会走 skip 分支 exit 0
-  // （外部 review 实测的假绿家族），裸读崩溃则是它的另一面。逐目标失败、
-  // 汇总退出（原则 8：多目标按目标隔离）。
+  // 输入门（原则 8 / 批 3 G5 + A4 后半）：契约文件「存在、可解析、是
+  // 对象、schema 受支持」四查必须先于一切环境判定——历史实现把依赖探测
+  // 放在文件读取之前，「依赖未装 + 契约路径写错/schema 不受支持」会走
+  // skip 分支 exit 0（外部 review 实测的假绿家族），裸读崩溃则是它的另一面。
+  // 逐目标失败、汇总退出（原则 8：多目标按目标隔离）。
   const couplingPath = resolve(process.cwd(), argument)
   if (!existsSync(couplingPath)) {
     console.error(`${displayLabel}: file not found — pass a coupling.json produced by 'dsh-seam scan --write'`)
@@ -176,6 +176,22 @@ for (const argument of files) {
     coupling = JSON.parse(readFileSync(couplingPath, 'utf8'))
   } catch (error) {
     console.error(`${displayLabel}: not valid JSON (${error instanceof Error ? error.message : 'parse error'}) — regenerate with 'dsh-seam scan --write'`)
+    failed = true
+    continue
+  }
+  // 第四查（A4 后半）：「可解析」只保证合法 JSON，不保证是契约对象。
+  // 两层：身份（`null`/数组/原始值在 schemaVersion 读取或深处
+  // Object.entries(undefined) 裸栈）+ 最低结构（`{}` 过身份检查、过
+  // schema 缺省，死在结构消费点 engine 的 probeSpecsFromCoupling）。
+  // fieldPaths 是契约类型的必备字段（engine.ts CouplingContract）；
+  // `{"fieldPaths":{}}` 零字段契约仍合法（纯 JS 仓形态），不在此拦。
+  const notContract = typeof coupling !== 'object' || coupling === null || Array.isArray(coupling)
+    ? coupling === null ? 'null' : Array.isArray(coupling) ? 'array' : typeof coupling
+    : typeof coupling.fieldPaths !== 'object' || coupling.fieldPaths === null
+      ? 'object without fieldPaths'
+      : null
+  if (notContract !== null) {
+    console.error(`${displayLabel}: valid JSON but not a coupling contract (${notContract}) — regenerate with 'dsh-seam scan --write'`)
     failed = true
     continue
   }

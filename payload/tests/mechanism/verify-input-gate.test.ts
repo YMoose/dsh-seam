@@ -89,6 +89,35 @@ test('verify fails cleanly on a coupling.json that is not valid JSON', () => {
   }
 })
 
+// ---- A4 后半：合法 JSON ≠ 契约对象（外部 review A4 的另一半） ----
+//
+// 「可解析」只保证是合法 JSON；`{}` / `[1,2]` / `"str"` / `null` 都能过
+// JSON.parse，但拿去当契约用会在深处崩溃：非对象形态在
+// probeSpecsFromCoupling 内 Object.entries(undefined) 裸栈（engine.ts:246），
+// null 在输入门的 schemaVersion 读取处裸栈（verify-coupling.mjs）。
+// `{}` 最隐蔽——过身份检查、过 schema 缺省，死在结构消费点。
+// 且无依赖环境下这些形态还会先走 skip 分支 → exit 0 假绿，所以本
+// 测试必须用带依赖的 fixture 把执行推过环境判定。「是契约对象」
+// （身份 + fieldPaths 最低结构）是输入门的第四查，先于 schema 检查
+// （null 恰好是被 schemaVersion 读取炸掉的）。
+const NON_OBJECT_SHAPES = ['{}', '[1,2]', '"str"', 'null'] as const
+
+test('verify fails cleanly when coupling.json is valid JSON but not a contract object (A4 second half)', () => {
+  const root = writeHealthyRepo()
+  try {
+    for (const shape of NON_OBJECT_SHAPES) {
+      writeFileSync(join(root, 'shaped.json'), `${shape}\n`)
+      const verified = runVerify(root, ['shaped.json'])
+      assert.equal(verified.status, 1, `shape ${shape} must fail the input gate, got exit ${verified.status}`)
+      assert.match(verified.stderr, /shaped\.json/, `shape ${shape}: the error must name the offending file`)
+      assert.match(verified.stderr, /contract|契约/i, `shape ${shape}: the error must say what is wrong`)
+      assert.doesNotMatch(verified.stderr, /\n\s+at\s/, `shape ${shape}: no stack traces in gate messages`)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('input-gate failures are isolated per target: a bad file does not stop good ones', () => {
   const root = writeHealthyRepo()
   try {
