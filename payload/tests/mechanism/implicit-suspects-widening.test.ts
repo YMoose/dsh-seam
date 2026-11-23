@@ -136,9 +136,9 @@ export function apply(ctx: Context): void {
     writeFileSync(join(root, 'tests/contracts/implicit-seams.ts'), 'export const IMPLICIT_SEAMS = []\n')
     const written = runAnalyze(['--write'], root)
     assert.equal(written.status, 0, `fixture must scan cleanly first:\n${written.stdout}\n${written.stderr}`)
-    const checked = runAnalyze(['--check'], root)
+    const checked = runAnalyze(['--check', '--implicit'], root)
     const output = `${checked.stdout}\n${checked.stderr}`
-    assert.equal(checked.status, 1, `unacknowledged suspects must fail --check:\n${output}`)
+    assert.equal(checked.status, 1, `unacknowledged suspects must fail --check --implicit:\n${output}`)
     assert.match(output, /unacknowledged implicit-contract suspect/)
     assert.match(output, /\(event as any\)\.type === 'call'/,
       'form 1 (if): the parenthesized as-cast discriminant equality is named')

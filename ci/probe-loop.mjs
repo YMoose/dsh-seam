@@ -175,10 +175,15 @@ function probeAdopted(repo, cli, level) {
   const stamped = stampedProblems(couplingPath, repo)
   if (stamped !== null) failures.push(`${name} [coupling.json]: ${stamped}`)
 
-  // 2. 只读漂移门禁：提交在案的契约必须与源码一致（改源码忘更契约在此暴露）
-  const check = run(cli, ['scan', '--root', repo, '--check'])
+  // 2. 只读漂移门禁（边界 ①）：提交在案的契约必须与源码一致（改源码忘更契约在此暴露）。
+  //    Level 2（受管同步仓）同时开启隐含依赖登记表门禁（边界 ②，--implicit）：
+  //    受管套件仓的 implicit-seams.ts 缺失/损坏/未认领/过期都是必须暴露的违约，
+  //    不再按登记表文件是否存在隐式降级；Level 1 只守边界 ①。
+  const check = run(cli, level >= 2
+    ? ['scan', '--root', repo, '--check', '--implicit']
+    : ['scan', '--root', repo, '--check'])
   if (check.status !== 0 || !/matches coupling\.json/.test(check.out)) {
-    failures.push(`${name} [scan --check]: exit=${check.status} ${check.out.slice(0, 200)}`)
+    failures.push(`${name} [scan --check${level >= 2 ? ' --implicit' : ''}]: exit=${check.status} ${check.out.slice(0, 200)}`)
   }
 
   // 3. verify：结果为观测（borrowed/exempt 属正常放行；第三方红脸不判失败）。

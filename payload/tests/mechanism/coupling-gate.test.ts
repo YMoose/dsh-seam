@@ -68,14 +68,14 @@ function runScript(args: string[], root: string): { status: number | null; stdou
   return { status: result.status, stdout: result.stdout, stderr: result.stderr }
 }
 
-test('an unacknowledged implicit-contract suspect fails --check', () => {
+test('an unacknowledged implicit-contract suspect fails --check --implicit', () => {
   const root = fixtureRoot(EMPTY_REGISTRY)
   try {
     // Pin coupling.json to the fixture's own scan so the drift gate is green
     // and ONLY the suspect rule can produce the failure.
     const written = runScript(['--write'], root)
     assert.equal(written.status, 0, `${written.stdout}\n${written.stderr}`)
-    const { status, stdout, stderr } = runScript(['--check'], root)
+    const { status, stdout, stderr } = runScript(['--check', '--implicit'], root)
     assert.equal(status, 1, `${stdout}\n${stderr}`)
     assert.match(stdout + stderr, /unacknowledged implicit-contract suspect/)
   } finally {
@@ -83,24 +83,53 @@ test('an unacknowledged implicit-contract suspect fails --check', () => {
   }
 })
 
-test('Level 1 (no seam registry): --check lists suspects by name but stays green; a corrupt registry still fails', () => {
+// Q2（design.md §3.1 边界 ①/② 解耦）：默认 --check 只守边界 ①（coupling.json
+// 与源码静态耦合面同步），隐含依赖门禁守护边界 ②，收归 --check --implicit
+//（或受管测试套件显式触发）。历史缺陷：隐含依赖按「登记表文件是否存在」
+// 隐式路由——受管套件仓误删 implicit-seams.ts 反而降级成绿灯（自指漏洞），
+// 而未接入的 Level 1 仓又会被损坏的登记表判红。新规则：默认 --check 下
+// suspects / 登记表状态只披露不阻断；--implicit 下登记表缺失或损坏 = exit 2，
+// 未认领嫌疑 = exit 1。
+test('Q2: default --check only guards coupling.json drift; the implicit seam gate is opt-in via --check --implicit', () => {
   const root = fixtureRoot('') // no tests/contracts/implicit-seams.ts at all
   try {
     const written = runScript(['--write'], root)
     assert.equal(written.status, 0, `${written.stdout}\n${written.stderr}`)
-    // 原则 4 proportionality: Level 1 commits only coupling.json — the
-    // implicit audit is Level 2 protection, so its gate must not fire.
-    // 原则 6-2 transparency: the suspect is still listed by name.
+    // 原则 6-2 transparency: the suspect is still listed by name — but the
+    // default --check never rules on it, whatever the registry state is.
     const { status, stdout, stderr } = runScript(['--check'], root)
     assert.equal(status, 0, `${stdout}\n${stderr}`)
-    assert.match(stdout, /audit inactive|未找到 tests\/contracts\/implicit-seams\.ts/)
+    assert.match(stdout, /未找到 tests\/contracts\/implicit-seams\.ts/)
     assert.match(stdout, /src\/suspect\.ts:3/)
+    assert.match(stdout, /implicit-contract gate not enabled/, 'the default gate names the opt-in switch')
+    assert.match(stdout, /--implicit/, 'the note points at --implicit')
+    assert.doesNotMatch(`${stdout}\n${stderr}`, /FAIL/, 'the default --check must not fail on implicit-contract state')
 
-    // A registry that EXISTS but cannot load is corrupt state, not Level 1:
-    // an unverifiable report must never read as "all acknowledged".
+    // --implicit：登记表缺失不再是静默降级（受管套件仓误删登记表的自指漏洞）——exit 2
+    const missingGate = runScript(['--check', '--implicit'], root)
+    assert.equal(missingGate.status, 2,
+      `a missing registry must block under --implicit:\n${missingGate.stdout}\n${missingGate.stderr}`)
+    assert.match(missingGate.stderr, /missing tests\/contracts\/implicit-seams\.ts/)
+
+    // 接入空登记表：默认 --check 仍只披露（exit 0），--implicit 判未认领（exit 1）
+    writeFileSync(join(root, 'tests/contracts/implicit-seams.ts'), EMPTY_REGISTRY)
+    const advisory = runScript(['--check'], root)
+    assert.equal(advisory.status, 0,
+      `an unacknowledged suspect is advisory under the default --check:\n${advisory.stdout}\n${advisory.stderr}`)
+    assert.match(advisory.stdout, /未报备|unacknowledged/)
+    assert.doesNotMatch(advisory.stderr, /FAIL/)
+    const unacknowledged = runScript(['--check', '--implicit'], root)
+    assert.equal(unacknowledged.status, 1, `${unacknowledged.stdout}\n${unacknowledged.stderr}`)
+    assert.match(unacknowledged.stdout + unacknowledged.stderr, /unacknowledged implicit-contract suspect/)
+
+    // 登记表损坏：默认 --check 不阻断（只披露不可读），--implicit 判「无法完成验证」exit 2
     writeFileSync(join(root, 'tests/contracts/implicit-seams.ts'), 'export const IMPLICIT_SEAMS = [')
-    const broken = runScript(['--check'], root)
-    // D7 三态收敛：登记表损坏是「问题空间外未能完成验证」（exit 2），
+    const advisoryCorrupt = runScript(['--check'], root)
+    assert.equal(advisoryCorrupt.status, 0,
+      `a corrupt registry is disclosed, not ruled on, under the default --check:\n${advisoryCorrupt.stdout}\n${advisoryCorrupt.stderr}`)
+    assert.match(advisoryCorrupt.stdout, /无法读取隐性契约清单/)
+    const broken = runScript(['--check', '--implicit'], root)
+    // 三态退出码（D7）：登记表损坏是「问题空间外未能完成验证」（exit 2），
     // 不是契约违约（exit 1）——exit 1 只保留给合法可读契约的判红。
     assert.equal(broken.status, 2,
       'an unloadable registry is a precondition failure (exit 2), not an in-scope verdict')
@@ -110,12 +139,46 @@ test('Level 1 (no seam registry): --check lists suspects by name but stays green
   }
 })
 
-test('an acknowledged suspect passes --check', () => {
+test('Q2: under --check --implicit a missing or corrupt registry (exit 2) outranks coupling.json drift (exit 1)', () => {
+  const root = fixtureRoot('')
+  try {
+    assert.equal(runScript(['--write'], root).status, 0)
+    // 制造真实漂移：源码没有的包出现在 coupling.json（与决策 20 漂移门禁同形态）。
+    const committed = JSON.parse(readFileSync(join(root, 'coupling.json'), 'utf8')) as { packages: Record<string, unknown> }
+    committed.packages = { '@deepseek-ai/zz-sentinel-drift': {} }
+    writeFileSync(join(root, 'coupling.json'), `${JSON.stringify(committed, null, 2)}\n`)
+
+    // 默认 --check：退出码完全由漂移决定（登记表缺失不参与）→ exit 1
+    const driftOnly = runScript(['--check'], root)
+    assert.equal(driftOnly.status, 1, `${driftOnly.stdout}\n${driftOnly.stderr}`)
+    assert.match(driftOnly.stderr, /漂移|drift/)
+
+    // --implicit + 登记表缺失：exit 2 优先于漂移 exit 1（2 > 1 > 0）
+    const missingGate = runScript(['--check', '--implicit'], root)
+    assert.equal(missingGate.status, 2, `${missingGate.stdout}\n${missingGate.stderr}`)
+    assert.match(missingGate.stderr, /missing tests\/contracts\/implicit-seams\.ts/)
+
+    // --implicit + 登记表损坏：同样 exit 2 优先
+    writeFileSync(join(root, 'tests/contracts/implicit-seams.ts'), 'export const IMPLICIT_SEAMS = {}\n')
+    const corruptGate = runScript(['--check', '--implicit'], root)
+    assert.equal(corruptGate.status, 2, `${corruptGate.stdout}\n${corruptGate.stderr}`)
+
+    // --implicit + 合法但未认领：exit 1（与漂移同级，仍是问题空间内违约）
+    writeFileSync(join(root, 'tests/contracts/implicit-seams.ts'), EMPTY_REGISTRY)
+    const unacknowledgedGate = runScript(['--check', '--implicit'], root)
+    assert.equal(unacknowledgedGate.status, 1, `${unacknowledgedGate.stdout}\n${unacknowledgedGate.stderr}`)
+    assert.match(unacknowledgedGate.stdout + unacknowledgedGate.stderr, /unacknowledged implicit-contract suspect/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('an acknowledged suspect passes --check --implicit', () => {
   const root = fixtureRoot(ACKNOWLEDGING_REGISTRY)
   try {
     const written = runScript(['--write'], root)
     assert.equal(written.status, 0, `${written.stdout}\n${written.stderr}`)
-    const { status, stdout, stderr } = runScript(['--check'], root)
+    const { status, stdout, stderr } = runScript(['--check', '--implicit'], root)
     assert.equal(status, 0, `${stdout}\n${stderr}`)
     assert.match(stdout, /all implicit suspects acknowledged/)
   } finally {
@@ -126,16 +189,166 @@ test('an acknowledged suspect passes --check', () => {
 // AGENTS §2.4：登记表「存在但导出结构不可读」与语法损坏同为损坏，必须判红。
 // 历史缺陷：loadRegistry 把非数组导出静默转成空表——零 suspect 的仓配上
 // `IMPLICIT_SEAMS = {}` 会输出 all acknowledged 并 exit 0（假绿，实测复现）。
-test('a registry exporting a non-array IMPLICIT_SEAMS is corrupt and fails --check', () => {
+test('a registry exporting a non-array IMPLICIT_SEAMS is corrupt and fails --check --implicit', () => {
   const root = fixtureRoot('')
   try {
     const written = runScript(['--write'], root)
     assert.equal(written.status, 0, `${written.stdout}\n${written.stderr}`)
     writeFileSync(join(root, 'tests/contracts/implicit-seams.ts'), 'export const IMPLICIT_SEAMS = {}\n')
-    const broken = runScript(['--check'], root)
+    const broken = runScript(['--check', '--implicit'], root)
     assert.equal(broken.status, 2,
       'a structurally corrupt registry is a precondition failure (exit 2), not silently an empty one')
     assert.match(broken.stdout + broken.stderr, /cannot verify implicit-contract suspects|IMPLICIT_SEAMS/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// ---- Q2：--check（边界 ① 漂移门禁）与 --implicit（边界 ② 隐含依赖门禁）解耦 ----
+
+test('Q2: --implicit without --check is a usage error (exit 2), at the script and the cli level', () => {
+  const root = fixtureRoot(EMPTY_REGISTRY)
+  try {
+    for (const args of [['--implicit'], ['--write', '--implicit'], ['--json', '--implicit']]) {
+      const result = runScript(args, root)
+      assert.equal(result.status, 2, `${args.join(' ')} must be rejected as a usage error:\n${result.stdout}\n${result.stderr}`)
+      assert.match(result.stderr, /--implicit requires --check/)
+    }
+    assert.equal(existsSync(join(root, 'coupling.json')), false, 'a rejected --write --implicit must not write anything')
+
+    const written = runScript(['--write'], root)
+    assert.equal(written.status, 0, `${written.stdout}\n${written.stderr}`)
+    const repoCli = fileURLToPath(new URL('../../../cli.mjs', import.meta.url))
+    if (existsSync(repoCli)) {
+      const runCli = (args: string[]) => {
+        const result = spawnSync(process.execPath, [repoCli, 'scan', '--root', root, ...args], {
+          encoding: 'utf8', timeout: 60_000,
+        })
+        return { status: result.status, out: `${result.stdout}\n${result.stderr}` }
+      }
+      for (const args of [['--implicit'], ['--implicit', '--recursive']]) {
+        const rejected = runCli(args)
+        assert.equal(rejected.status, 2, `cli scan ${args.join(' ')} must be a usage error:\n${rejected.out}`)
+        assert.match(rejected.out, /--implicit requires --check/)
+      }
+      // cli 转发：默认 --check 仅漂移门禁（exit 0），--check --implicit 才判未认领（exit 1）。
+      const driftOnly = runCli(['--check'])
+      assert.equal(driftOnly.status, 0, `cli scan --check must stay decoupled from the implicit gate:\n${driftOnly.out}`)
+      assert.match(driftOnly.out, /implicit-contract gate not enabled/)
+      const gated = runCli(['--check', '--implicit'])
+      assert.equal(gated.status, 1, `cli scan --check --implicit must enforce the seam registry:\n${gated.out}`)
+      assert.match(gated.out, /unacknowledged implicit-contract suspect/)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+/** 登记表模板：fixture-seam 认领 src/suspect.ts 的嫌疑，附加 extra 的 acknowledged/ignored 条目。 */
+function registryWith(extraAcknowledged: string[], extraIgnored: string[] = []): string {
+  return `export const IMPLICIT_SEAMS = [
+  {
+    id: 'fixture-seam',
+    description: 'fixture seam covering the suspect shape',
+    usedAt: 'src/suspect.ts',
+    auditSection: 'fixture',
+    probe: 'fixture probe',
+    acknowledged: ${JSON.stringify(['src/suspect.ts', ...extraAcknowledged])},
+    ignored: ${JSON.stringify(extraIgnored)},
+  },
+]
+`
+}
+
+// Q2-2：已过期认领条目（stale entry）。历史缺陷：认领/排除条目一旦写进登记表
+// 就永久有效——嫌疑被删除、函数被重命名、文件被移动后，登记表仍声称「已认领」，
+// 登记表退化成无人核对的历史文档。--implicit 下过期条目按契约违约判红（exit 1）。
+test('Q2-2: stale acknowledgements (deleted file / obsolete precise selector / unmatched ignored entry) fail --check --implicit as exit 1', () => {
+  const root = fixtureRoot('')
+  try {
+    writeFileSync(join(root, 'tests/contracts/implicit-seams.ts'), registryWith([]))
+    const written = runScript(['--write'], root)
+    assert.equal(written.status, 0, `${written.stdout}\n${written.stderr}`)
+    // 对照：健康的登记表（裸文件认领且命中嫌疑）无过期条目。
+    const healthy = runScript(['--check', '--implicit'], root)
+    assert.equal(healthy.status, 0, `${healthy.stdout}\n${healthy.stderr}`)
+    assert.doesNotMatch(healthy.stdout, /过期的隐性契约报备条目/)
+
+    const gateWith = (acknowledged: string[], ignored: string[] = []) => {
+      writeFileSync(join(root, 'tests/contracts/implicit-seams.ts'), registryWith(acknowledged, ignored))
+      return runScript(['--check', '--implicit'], root)
+    }
+
+    // 1) 规则 1：认领条目指向磁盘上已不存在的 src/deleted.ts
+    const deletedFile = gateWith(['src/deleted.ts'])
+    assert.equal(deletedFile.status, 1, `${deletedFile.stdout}\n${deletedFile.stderr}`)
+    assert.match(deletedFile.stderr, /stale implicit-contract acknowledgement/)
+    assert.match(deletedFile.stdout, /发现 1 处过期的隐性契约报备条目/)
+    assert.match(deletedFile.stdout, /\[fixture-seam\] src\/deleted\.ts/)
+
+    // 1b) 不存在的目录形态 src/gone/ 同样过期
+    const deletedDir = gateWith(['src/gone/'])
+    assert.equal(deletedDir.status, 1, `${deletedDir.stdout}\n${deletedDir.stderr}`)
+    assert.match(deletedDir.stdout, /\[fixture-seam\] src\/gone\//)
+
+    // 2) 规则 3：精确选择器 #fn:expr 匹配不到任何嫌疑（函数被改名/表达式被重构）
+    const obsoleteSelector = gateWith(['src/suspect.ts#goneFn:data.kind'])
+    assert.equal(obsoleteSelector.status, 1, `${obsoleteSelector.stdout}\n${obsoleteSelector.stderr}`)
+    assert.match(obsoleteSelector.stderr, /stale implicit-contract acknowledgement/)
+    assert.match(obsoleteSelector.stdout, /\[fixture-seam\] src\/suspect\.ts#goneFn:data\.kind/)
+    assert.match(obsoleteSelector.stderr, /remove or update obsolete entries in tests\/contracts\/implicit-seams\.ts/,
+      'the failure names the remedy')
+
+    // 2b) 行号选择器指向已无嫌疑的行同样过期
+    const obsoleteLines = gateWith(['src/suspect.ts:40-50'])
+    assert.equal(obsoleteLines.status, 1, `${obsoleteLines.stdout}\n${obsoleteLines.stderr}`)
+    assert.match(obsoleteLines.stdout, /\[fixture-seam\] src\/suspect\.ts:40-50/)
+
+    // 3) 规则 2：ignored 条目匹配不到任何嫌疑
+    const unmatchedIgnored = gateWith([], ['src/suspect.ts#probe:neverAppears'])
+    assert.equal(unmatchedIgnored.status, 1, `${unmatchedIgnored.stdout}\n${unmatchedIgnored.stderr}`)
+    assert.match(unmatchedIgnored.stdout, /\[fixture-seam\] src\/suspect\.ts#probe:neverAppears/)
+
+    // 多条过期条目逐条具名（原则 6-2 transparency）
+    const several = gateWith(['src/deleted.ts', 'src/suspect.ts#goneFn:data.kind'], ['src/suspect.ts#probe:neverAppears'])
+    assert.equal(several.status, 1, `${several.stdout}\n${several.stderr}`)
+    assert.match(several.stdout, /发现 3 处过期的隐性契约报备条目/)
+    assert.match(several.stderr, /FAIL 3 stale implicit-contract acknowledgement\(s\)/)
+
+    // 4) 默认 --check 下过期条目仅披露不阻断（边界 ② 不在默认门禁内）
+    const advisory = runScript(['--check'], root)
+    assert.equal(advisory.status, 0, `${advisory.stdout}\n${advisory.stderr}`)
+    assert.match(advisory.stdout, /过期的隐性契约报备条目/)
+
+    // 5) 兼容：裸文件路径（文件真实存在、即使无 AST 嫌疑）与非 src 路径不是过期条目——
+    //    它们是对「类型已覆盖文件」的整体语义标注（真实语料形态），归 typeCovered。
+    writeFileSync(join(root, 'src/clean.ts'), 'export const clean = 1\n')
+    assert.equal(runScript(['--write'], root).status, 0)
+    const typeCovered = gateWith(['src/clean.ts', 'package.json'])
+    assert.equal(typeCovered.status, 0, `bare existing files and non-src paths are type-covered, not stale:\n${typeCovered.stdout}\n${typeCovered.stderr}`)
+    assert.doesNotMatch(typeCovered.stdout, /过期的隐性契约报备条目/)
+    assert.match(typeCovered.stdout, /另有 1 条盖章已由类型覆盖/, 'the existing bare src file counts as type-covered; the non-src path stays out of the count')
+
+    // 5b) ignored 的裸文件条目命中嫌疑时不是过期条目（对照）
+    const ignoredHit = gateWith(['src/clean.ts', 'package.json'], ['src/suspect.ts'])
+    assert.equal(ignoredHit.status, 0, `${ignoredHit.stdout}\n${ignoredHit.stderr}`)
+    assert.doesNotMatch(ignoredHit.stdout, /过期的隐性契约报备条目/)
+
+    // 6) 对象形态 { file, fn, expr } 指定了 fn/expr/kind 即精确选择器：失配即过期
+    writeFileSync(join(root, 'tests/contracts/implicit-seams.ts'), `export const IMPLICIT_SEAMS = [
+  {
+    id: 'fixture-seam',
+    description: 'fixture seam covering the suspect shape',
+    usedAt: 'src/suspect.ts',
+    auditSection: 'fixture',
+    probe: 'fixture probe',
+    acknowledged: ['src/suspect.ts', { file: 'src/suspect.ts', fn: 'goneFn', expr: 'data.kind' }],
+  },
+]
+`)
+    const obsoleteObject = runScript(['--check', '--implicit'], root)
+    assert.equal(obsoleteObject.status, 1, `${obsoleteObject.stdout}\n${obsoleteObject.stderr}`)
+    assert.match(obsoleteObject.stdout, /\[fixture-seam\] src\/suspect\.ts#goneFn:data\.kind/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -1298,8 +1511,8 @@ export function renderWidget(widget: WidgetProps): string {
     assert.equal(borrowedLines.length, 1, `P3-2: duplicate surface should only print once:\n${verified.stdout}`)
     assert.match(verified.stdout, /~ borrowed \(unsigned[^)]*\): @deepseek-ai\/cordis::customSvc\.ping — TS2339 \(2 sites\)/)
 
-    // H4': L0 casts and widened `: string` discriminant must route to Port C (implicit suspects) on scan --check.
-    const checkWithCasts = runScript(['--check'], pluginDir)
+    // H4': L0 casts and widened `: string` discriminant must route to Port C (implicit suspects) on scan --check --implicit.
+    const checkWithCasts = runScript(['--check', '--implicit'], pluginDir)
     assert.equal(checkWithCasts.status, 1, `${checkWithCasts.stdout}\n${checkWithCasts.stderr}`)
     assert.match(checkWithCasts.stdout + checkWithCasts.stderr, /unacknowledged implicit-contract suspect/)
     assert.match(checkWithCasts.stdout, /private\/untyped-event/)
@@ -1640,7 +1853,7 @@ export class Context {
     assert.equal(anchoredRegression.status, 1, `${anchoredRegression.stdout}\n${anchoredRegression.stderr}`)
     assert.match(anchoredRegression.stdout, /✖ \[anchored -> borrowed\] @deepseek-ai\/cordis::logger\.info/)
 
-    // 5. H4-prime: cast & widened `: string` discriminant must fail scan --check when unacknowledged, and pass once acknowledged.
+    // 5. H4-prime: cast & widened `: string` discriminant must fail scan --check --implicit when unacknowledged, and pass once acknowledged.
     writeMockUpstream(pluginDir, true)
     writeFileSync(join(pluginDir, 'node_modules/@deepseek-ai/dsh-demo/index.d.ts'), `
 export interface Session {
@@ -1652,7 +1865,7 @@ export type SessionEvent =
 `)
     // Re-write coupling.json cleanly first so only Port C implicit suspects are under test.
     assert.equal(runScript(['--write'], pluginDir).status, 0)
-    const unackCheck = runScript(['--check'], pluginDir)
+    const unackCheck = runScript(['--check', '--implicit'], pluginDir)
     assert.equal(unackCheck.status, 1, `${unackCheck.stdout}\n${unackCheck.stderr}`)
     assert.match(unackCheck.stdout + unackCheck.stderr, /unacknowledged implicit-contract suspect/)
     assert.match(unackCheck.stdout, /privateField/)
@@ -1668,7 +1881,7 @@ export type SessionEvent =
     acknowledged: ['src/stepIdentity.ts'],
   },
 ]\n`)
-    const ackCheck = runScript(['--check'], pluginDir)
+    const ackCheck = runScript(['--check', '--implicit'], pluginDir)
     assert.equal(ackCheck.status, 0, `${ackCheck.stdout}\n${ackCheck.stderr}`)
     assert.match(ackCheck.stdout, /all implicit suspects acknowledged/)
   } finally {
@@ -2471,9 +2684,9 @@ export function apply(ctx: Context): void {
     mkdirSync(join(root, 'tests/contracts'), { recursive: true })
     writeFileSync(join(root, 'tests/contracts/implicit-seams.ts'), EMPTY_REGISTRY)
     assert.equal(runScript(['--write'], root).status, 0, 'fixture must scan cleanly first')
-    const checked = runScript(['--check'], root)
+    const checked = runScript(['--check', '--implicit'], root)
     const output = `${checked.stdout}\n${checked.stderr}`
-    assert.equal(checked.status, 1, `unacknowledged native-cast suspects must fail --check:\n${output}`)
+    assert.equal(checked.status, 1, `unacknowledged native-cast suspects must fail --check --implicit:\n${output}`)
     assert.match(output, /unacknowledged implicit-contract suspect/)
     for (const literal of ['private/a', 'private/b', 'private/c', 'private/d', 'private/e']) {
       assert.match(output, new RegExp(`as string.*===.*'${literal}'|'${literal}'`),
@@ -2780,9 +2993,9 @@ export function apply(ctx: Context): void {
     mkdirSync(join(root, 'tests/contracts'), { recursive: true })
     writeFileSync(join(root, 'tests/contracts/implicit-seams.ts'), EMPTY_REGISTRY)
     assert.equal(runScript(['--write'], root).status, 0, 'fixture must scan cleanly first')
-    const checked = runScript(['--check'], root)
+    const checked = runScript(['--check', '--implicit'], root)
     const output = `${checked.stdout}\n${checked.stderr}`
-    assert.equal(checked.status, 1, `unacknowledged widened-local suspects must fail --check:\n${output}`)
+    assert.equal(checked.status, 1, `unacknowledged widened-local suspects must fail --check --implicit:\n${output}`)
     assert.match(output, /unacknowledged implicit-contract suspect/)
     assert.match(output, /kind === 'private\/a'/, 'form 2: the any-annotated local discriminant is named')
     assert.match(output, /type === 'private\/b'/, 'form 3: the annotated-destructuring discriminant is named')
@@ -2835,18 +3048,19 @@ export const IMPLICIT_SEAMS = [
 ]
 `)
     assert.equal(runScript(['--write'], root).status, 0)
-    const checked1 = runScript(['--check'], root)
-    assert.equal(checked1.status, 0, `function+expression acknowledgement must pass --check:\n${checked1.stdout}\n${checked1.stderr}`)
+    const checked1 = runScript(['--check', '--implicit'], root)
+    assert.equal(checked1.status, 0, `function+expression acknowledgement must pass --check --implicit:\n${checked1.stdout}\n${checked1.stderr}`)
 
     // 在文件顶部插入 20 行空行/注释导致行号大幅偏移后，无需修改 implicit-seams.ts 仍应稳定匹配通过
     const shifted = `${'// padding line\n'.repeat(20)}${body}`
     writeFileSync(join(root, 'src/plugin.ts'), shifted)
     assert.equal(runScript(['--write'], root).status, 0)
-    const checkedShifted = runScript(['--check'], root)
+    const checkedShifted = runScript(['--check', '--implicit'], root)
     assert.equal(checkedShifted.status, 0,
       `line-shift must not break function+expression acknowledgement:\n${checkedShifted.stdout}\n${checkedShifted.stderr}`)
 
     // 反例：若将认领的函数名改为另一个函数 wrongFn，则嫌疑必须失配并报错 exit 1
+    //（Q2-2：该精确选择器同时是一条过期认领条目——未认领与过期双双命中）
     writeFileSync(join(root, 'tests/contracts/implicit-seams.ts'), `
 export const IMPLICIT_SEAMS = [
   {
@@ -2859,7 +3073,7 @@ export const IMPLICIT_SEAMS = [
   },
 ]
 `)
-    const checkedWrongFn = runScript(['--check'], root)
+    const checkedWrongFn = runScript(['--check', '--implicit'], root)
     assert.equal(checkedWrongFn.status, 1, 'mismatched function name must not acknowledge the suspect')
   } finally {
     rmSync(root, { recursive: true, force: true })

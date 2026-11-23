@@ -10,7 +10,7 @@
  *     outdated [--into <consumerDir>]                        —— 联网提示上游新版本（advisory，永不阻断）
  *
  *   轨道 B（直接运行：Level 0 零配置体检 / Level 1 显式门禁 / 多契约批量校验）：
- *     scan     [--root <repoDir>] [--write | --check | --json] [--recursive]
+ *     scan     [--root <repoDir>] [--write | --check [--implicit] | --json] [--recursive]
  *     verify   [--repo <repoDir>] [<coupling.json> ...] [--recursive] [--types-root <dir> | --upstream <ver|tag>]
  *     bump     [--root <repoDir>] [--check | --print-only] [--keep-floor]
  *     compat   [--root <repoDir>] [--manifest <package.json>]
@@ -37,7 +37,7 @@ const USAGE = `usage: dsh-seam <command> [options]
   sync     [--into <consumerDir>] [--source <thisRepo>]          install/refresh the managed payload
   check    [--into <consumerDir>]                                offline gate: managed files match the manifest hashes
   outdated [--into <consumerDir>]                                advisory upstream version notice (never blocks)
-  scan     [--root <repoDir>] [--write | --check | --json] [--recursive]  scan source coupling and implicit-contract suspects
+  scan     [--root <repoDir>] [--write | --check [--implicit] | --json] [--recursive]  scan source coupling (--check: coupling.json drift gate; --implicit: also gate tests/contracts/implicit-seams.ts)
   verify   [--repo <repoDir>] [<coupling.json> ...] [--recursive] [--types-root <dir> | --upstream <ver|tag>]  verify coupling contracts (scans in-memory if no coupling.json; --types-root pins the upstream .d.ts set, --upstream fetches one from the registry)
   bump     [--root <repoDir>] [--check | --print-only] [--keep-floor]  check or advance the @deepseek-ai/dsh-* dependency group
   compat   [--root <repoDir>] [--manifest <package.json>]        run the official @deepseek-ai/dsh-app-boot compatibility gate
@@ -628,7 +628,7 @@ function scanCommand(args) {
       index += 1
     } else if (arg === '--recursive') {
       recursive = true
-    } else if (arg === '--write' || arg === '--check' || arg === '--json') {
+    } else if (arg === '--write' || arg === '--check' || arg === '--json' || arg === '--implicit') {
       forward.push(arg)
     } else {
       failUsage(`unknown option for scan: ${arg}`)
@@ -636,6 +636,11 @@ function scanCommand(args) {
   }
   if (recursive && forward.includes('--json')) {
     failUsage('--json cannot be combined with --recursive (a run must emit exactly one JSON document)')
+  }
+  // Q2（design.md §3.1 边界 ①/② 解耦）：--implicit 开启的是隐含依赖登记表
+  // 核对（边界 ②），只对 --check 有意义；默认 --check 只守 coupling.json 漂移。
+  if (forward.includes('--implicit') && !forward.includes('--check')) {
+    failUsage('--implicit requires --check')
   }
   const rootDir = resolve(root)
   if (recursive) {

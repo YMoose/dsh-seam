@@ -20,18 +20,26 @@
  *
  * 对无法自动验证的隐含依赖，只报告可能相关的代码形状，例如无类型记录上的
  * 字段读取、日志文本正则、以上游对象为键的 WeakMap，以及在 try 中通过类型
- * 断言访问服务。`--check` 会要求这些位置在 tests/contracts/implicit-seams.ts
- * 中关联到一条检查规则，或明确标记为本项目内部逻辑。扫描结果表示需要检查的
- * 隐含依赖，不表示代码一定有缺陷；默认模式只输出报告草稿。
+ * 断言访问服务。`--check --implicit` 会要求这些位置在
+ * tests/contracts/implicit-seams.ts 中关联到一条检查规则，或明确标记为本项目
+ * 内部逻辑。扫描结果表示需要检查的隐含依赖，不表示代码一定有缺陷。
+ *
+ * 边界 ①/② 门禁解耦（design.md §3.1）：默认 `scan --check` 仅守护边界 ①——
+ * `coupling.json` 与当前源码静态耦合面同步；隐含依赖门禁守护边界 ②，收归
+ * `--check --implicit`（由受管测试套件或 CLI 显式触发）。默认 `--check` 下
+ * suspects 与登记表状态只在 stdout 逐条披露，绝不参与退出码。
  *
  * 模式：
  *   默认模式  向标准输出打印 Markdown 报告草稿。
  *   --write   生成规范的 `coupling.json`，应提交到仓库。磁盘上已有损坏、
  *             非契约对象或外来源 schemaVersion 的 coupling.json 时拒绝覆写。
  *   --check   重新扫描并与 `coupling.json` 比较；新增 hook、值导入或字段路径等
- *             差异会退出 1，要求明确更新清单。未确认的隐含依赖同样退出 1；
- *             前置失守（未知参数、package.json / coupling.json / 登记表缺失或
- *             损坏、schema 版本不受支持、编译器环境失守）一律退出 2。
+ *             差异会退出 1，要求明确更新清单；隐含依赖只披露不阻断。前置失守
+ *             （未知参数、package.json / coupling.json 缺失或损坏、schema 版本
+ *             不受支持、编译器环境失守）一律退出 2。
+ *   --check --implicit   开启边界 ②：登记表缺失或不可读（含非数组导出）退出 2
+ *             （不再按登记表是否存在隐式降级）；未认领嫌疑或过期认领条目
+ *             退出 1。退出码优先级 2 > 1 > 0（登记表失守优先于漂移判红）。
  *
  * 测试重定向：DSH_SEAM_ROOT（兼容旧名 DSH_LOG_ENHANCE_ROOT）指定仓库根目录，
  * coupling.json、源码目录和隐含依赖清单都从该目录解析。测试夹具见
@@ -118,18 +126,25 @@ try {
 }
 
 const args = process.argv.slice(2)
-const known = new Set(['--write', '--check', '--json'])
+const known = new Set(['--write', '--check', '--json', '--implicit'])
 const unknownArgs = args.filter(argument => !known.has(argument))
 if (unknownArgs.length > 0) {
-  console.error(`unknown argument(s): ${unknownArgs.join(' ')}; usage: analyze-dsh-coupling.mjs [--write | --check | --json]`)
+  console.error(`unknown argument(s): ${unknownArgs.join(' ')}; usage: analyze-dsh-coupling.mjs [--write | --check [--implicit] | --json]`)
   process.exit(2)
 }
 const activeModes = ['--write', '--check', '--json'].filter(flag => args.includes(flag))
 if (activeModes.length > 1) {
-  console.error(`${activeModes.join(' and ')} are mutually exclusive; usage: analyze-dsh-coupling.mjs [--write | --check | --json]`)
+  console.error(`${activeModes.join(' and ')} are mutually exclusive; usage: analyze-dsh-coupling.mjs [--write | --check [--implicit] | --json]`)
   process.exit(2)
 }
 const MODE = args.includes('--write') ? 'write' : args.includes('--check') ? 'check' : args.includes('--json') ? 'json' : 'report'
+// Q2（design.md §3.1 边界 ①/② 解耦）：--implicit 只在 --check 下有意义——
+// 它开启的是隐含依赖登记表核对（边界 ②），脱离漂移比对无从「核对」。
+if (args.includes('--implicit') && !args.includes('--check')) {
+  console.error('--implicit requires --check; usage: analyze-dsh-coupling.mjs [--write | --check [--implicit] | --json]')
+  process.exit(2)
+}
+const IMPLICIT_GATE = args.includes('--implicit')
 
 // --- file discovery -----------------------------------------------------------
 
@@ -1757,14 +1772,6 @@ function implicitSuspects() {
 
 // --- the manual seam registry ----------------------------------------------------
 
-/**
- * One acknowledgement, e.g. `src/plugin.ts:199`, `src/plugin.ts:110-133`,
- * `src/store.ts:24,30`, `src/plugin.ts:/STARTED_SUBAGENT/`,
- * `src/plugin.ts#apply:raw.secretField` (function name + expression feature),
- * `{ file: 'src/plugin.ts', fn: 'apply', expr: 'raw.secretField', kind?: 'untyped-field' }`,
- * or a bare `src/foo.ts` for "everything in this file". An optional ` — reason`
- * suffix is for humans and is stripped before matching.
- */
 function buildExprPredicate(rawExpr) {
   if (rawExpr === undefined || rawExpr === '') return () => true
   const trimmed = rawExpr.trim()
@@ -1776,6 +1783,23 @@ function buildExprPredicate(rawExpr) {
   return suspect => suspect.symbol.includes(trimmed)
 }
 
+/** `expr` 是否构成精确选择：非空字符串（含 `/regex/` 形态）才算指定了表达式特征。 */
+function exprFeatureOf(rawExpr) {
+  return typeof rawExpr === 'string' && rawExpr.trim() !== '' ? rawExpr : null
+}
+
+/**
+ * One acknowledgement, e.g. `src/plugin.ts:199`, `src/plugin.ts:110-133`,
+ * `src/store.ts:24,30`, `src/plugin.ts:/STARTED_SUBAGENT/`,
+ * `src/plugin.ts#apply:raw.secretField` (function name + expression feature),
+ * `{ file: 'src/plugin.ts', fn: 'apply', expr: 'raw.secretField', kind?: 'untyped-field' }`,
+ * or a bare `src/foo.ts` for "everything in this file". An optional ` — reason`
+ * suffix is for humans and is stripped before matching.
+ *
+ * 每个匹配器同时携带 `file`（规则 1 的磁盘存在性检查目标）与 `precise`
+ * （Q2-2：是否为精确嫌疑选择器——`#fn`、`#fn:expr`、`:line`、`:/regex/`，或
+ * 对象形态指定了 fn / expr / kind 之一；裸文件路径不是精确选择器）。
+ */
 function acknowledgementMatcher(raw) {
   if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)) {
     const file = typeof raw.file === 'string' ? raw.file.trim() : ''
@@ -1784,10 +1808,13 @@ function acknowledgementMatcher(raw) {
     }
     const fnName = typeof raw.fn === 'string' && raw.fn.trim() !== '' ? raw.fn.trim() : null
     const kindName = typeof raw.kind === 'string' && raw.kind.trim() !== '' ? raw.kind.trim() : null
-    const exprMatch = buildExprPredicate(typeof raw.expr === 'string' ? raw.expr : undefined)
-    const spec = `${file}${fnName !== null ? `#${fnName}` : ''}${typeof raw.expr === 'string' ? `:${raw.expr}` : ''}`
+    const exprName = exprFeatureOf(raw.expr)
+    const exprMatch = buildExprPredicate(exprName === null ? undefined : raw.expr)
+    const spec = `${file}${fnName !== null ? `#${fnName}` : ''}${exprName === null ? '' : `:${raw.expr}`}`
     return {
       spec,
+      file,
+      precise: fnName !== null || kindName !== null || exprName !== null,
       scannable: file.startsWith('src/'),
       match: suspect => (suspect.file === file || suspect.file.startsWith(`${file}/`))
         && (fnName === null || (suspect.functions ?? []).includes(fnName))
@@ -1811,12 +1838,16 @@ function acknowledgementMatcher(raw) {
       }
       return {
         spec,
+        file,
+        precise: true,
         scannable: file.startsWith('src/'),
         match: suspect => suspect.file === file && (suspect.functions ?? []).includes(fnName),
       }
     }
     return {
       spec,
+      file: spec,
+      precise: false,
       scannable: spec.startsWith('src/'),
       match: suspect => suspect.file === spec || suspect.file.startsWith(`${spec.replace(/\/$/, '')}/`),
     }
@@ -1834,6 +1865,8 @@ function acknowledgementMatcher(raw) {
     const exprMatch = buildExprPredicate(rest)
     return {
       spec,
+      file,
+      precise: true,
       scannable: file.startsWith('src/'),
       match: suspect => suspect.file === file
         && (suspect.functions ?? []).includes(fnName)
@@ -1846,6 +1879,8 @@ function acknowledgementMatcher(raw) {
     const pattern = new RegExp(asPattern[1], 'i')
     return {
       spec,
+      file,
+      precise: true,
       scannable: file.startsWith('src/'),
       match: suspect => suspect.file === file && pattern.test(suspect.symbol),
     }
@@ -1864,6 +1899,8 @@ function acknowledgementMatcher(raw) {
   })
   return {
     spec,
+    file,
+    precise: true,
     scannable: file.startsWith('src/'),
     match: suspect => suspect.file === file
       && ranges.some(([from, to]) => suspect.line <= to && suspect.endLine >= from),
@@ -1901,14 +1938,38 @@ async function loadRegistry() {
 }
 
 /**
+ * 已过期认领条目（Q2-2）：登记表里的 specification（seam.acknowledged 或
+ * seam.ignored）满足以下任一即过期——
+ *  1. scannable（目标 file 位于 src/ 下）但目标文件/目录在磁盘上根本不存在；
+ *  2. effect === 'ignored'（专门排除某处 AST 嫌疑）却匹配不到任何嫌疑；
+ *  3. effect === 'acknowledged' 且使用精确嫌疑选择器（#fn / #fn:expr / :line /
+ *     :/regex/ 或对象形态指定 fn / expr / kind）却匹配不到任何嫌疑。
+ * 裸文件路径（如 `acknowledged: ['src/plugin.ts']`，文件真实存在）与非 src
+ * 路径（如 `package.json`）不是精确选择器：无嫌疑时归 typeCovered——兼容
+ * 真实语料对「类型已覆盖文件」的整体语义标注。
+ */
+function staleSpecificationsOf(suspects, registry) {
+  return registry.specifications.filter((specification) => {
+    if (specification.scannable
+      && !existsSync(join(REPO_ROOT, specification.file.replace(/\/$/, '')))) {
+      return true
+    }
+    if (suspects.some(suspect => specification.match(suspect))) return false
+    if (specification.effect === 'ignored') return true
+    return specification.effect === 'acknowledged' && specification.precise
+  })
+}
+
+/**
  * Compare the scanned suspects with the registry. Returns the report text
- * plus what the `--check` gate rules on. With a registry present (Level 2
- * active), a suspect shape no seam acknowledges FAILS, and so does a registry
- * that cannot be loaded — an unverifiable report must never read as "all
- * acknowledged". With the registry absent (`missing`, Level 1), the audit is
- * inactive: suspects are still listed by name (原则 6-2 transparency) but the
- * gate does not rule on them (原则 4 proportionality — Level 1 commits only
- * coupling.json).
+ * plus what the `--check --implicit` gate rules on (Q2: the default `--check`
+ * only prints this section). With a registry present, a suspect shape no seam
+ * acknowledges is `unaccounted`, an obsolete acknowledgement/ignored entry is
+ * `stale`, and a registry that cannot be loaded is `registryError` — an
+ * unverifiable report must never read as "all acknowledged". With the
+ * registry absent (`missing`) the audit has nothing to compare against;
+ * suspects are still listed by name (原则 6-2 transparency). Which of these
+ * rule on the exit code is the caller's decision (`--implicit` or not).
  */
 function suspectSection(suspects, registry) {
   const lines = []
@@ -1919,9 +1980,9 @@ function suspectSection(suspects, registry) {
 
   lines.push(`## 层 2 · 隐性契约嫌疑扫描（src ${suspects.length} 处嫌疑）`)
   lines.push('')
-  lines.push('代码形状由 `scripts/analyze-dsh-coupling.mjs` 提取。`--check` 模式下：'
-    + '已接入审计（存在 `tests/contracts/implicit-seams.ts`）时，未报备的嫌疑或不可读的清单直接判红；'
-    + '未接入（Level 1，清单缺失）时嫌疑仅具名列出、不判红。默认模式仅打印草表。')
+  lines.push('代码形状由 `scripts/analyze-dsh-coupling.mjs` 提取。边界 ①/② 解耦（design.md §3.1）：'
+    + '默认 `--check` 只守 coupling.json 漂移，本节仅披露、不参与退出码；'
+    + '`--check --implicit` 才开启隐含依赖门禁——登记表缺失或不可读直接判 exit 2，未报备的嫌疑或过期报备条目判 exit 1。默认模式仅打印草表。')
   lines.push('')
 
   if (registry.missing) {
@@ -1933,13 +1994,13 @@ function suspectSection(suspects, registry) {
       })
     }
     lines.push('')
-    return { text: lines.join('\n'), unaccounted: unaccounted.length, registryError: null, inactive: true }
+    return { text: lines.join('\n'), unaccounted: unaccounted.length, registryError: null, inactive: true, stale: 0 }
   }
 
   if (registry.error !== null) {
     lines.push(`⚠️  无法读取隐性契约清单：${registry.error}`)
     lines.push('')
-    return { text: lines.join('\n'), unaccounted: unaccounted.length, registryError: registry.error, inactive: false }
+    return { text: lines.join('\n'), unaccounted: unaccounted.length, registryError: registry.error, inactive: false, stale: 0 }
   }
 
   const acknowledged = registry.specifications.filter(specification => specification.effect === 'acknowledged')
@@ -1947,10 +2008,14 @@ function suspectSection(suspects, registry) {
   const covered = suspects.filter(suspect => acknowledged.some(specification => specification.match(suspect)))
   const internal = suspects.filter(suspect => !acknowledged.some(specification => specification.match(suspect))
     && ignored.some(specification => specification.match(suspect)))
+  const staleSpecifications = staleSpecificationsOf(suspects, registry)
+  const stale = new Set(staleSpecifications)
   // Seals that match no suspect shape are the ones the type system already
   // covers (a typed `result.value.messageId` is a contract too, just not a
   // shape this pass can see). Count them; do not cry wolf about them.
+  // （过期条目不计入：它们不是「类型已覆盖」，而是无人核对的陈旧报备。）
   const typeCovered = acknowledged.filter(specification => specification.scannable
+    && !stale.has(specification)
     && !suspects.some(suspect => specification.match(suspect)))
   lines.push(`${registry.seams.length} 条隐性契约；嫌疑已绑探针 ${covered.length} 处、标为 internal ${internal.length} 处、`
     + `未报备 ${unaccounted.length} 处；另有 ${typeCovered.length} 条盖章已由类型覆盖（不产生嫌疑形状）。`)
@@ -1966,8 +2031,21 @@ function suspectSection(suspects, registry) {
     })
   }
 
+  if (staleSpecifications.length > 0) {
+    lines.push(`⚠️  发现 ${staleSpecifications.length} 处过期的隐性契约报备条目（未匹配到任何源码嫌疑或目标文件已不存在）：`)
+    staleSpecifications.forEach((specification) => {
+      lines.push(`  [${specification.seam}] ${specification.spec}`)
+    })
+  }
+
   lines.push('')
-  return { text: lines.join('\n'), unaccounted: unaccounted.length, registryError: null, inactive: false }
+  return {
+    text: lines.join('\n'),
+    unaccounted: unaccounted.length,
+    registryError: null,
+    inactive: false,
+    stale: staleSpecifications.length,
+  }
 }
 
 // --- orchestration --------------------------------------------------------------
@@ -2662,29 +2740,48 @@ if (MODE === 'write') {
     console.error('若是有意的耦合变更：review 默认模式的草表后 --write 固化；否则这是意外耦合，先改代码。')
   }
 
-  // Implicit-contract suspect gate, routed by level (origin 原则 4): with a
-  // registry present (Level 2) every suspect shape must be bound to a seam or
-  // explicitly ignored, and the registry must be loadable at all. With the
-  // registry absent (Level 1) the audit is inactive — suspects are printed
-  // above, by name, but do not fail the gate. Printed even when the drift gate
-  // failed, so one run shows both.
+  // Implicit-contract suspect section (边界 ②), printed in every --check run
+  // for transparency (原则 6-2), but ruling on the exit code only under
+  // --implicit (design.md §3.1 边界 ①/② 解耦): the default --check guards
+  // boundary ① only, whatever the registry state is. Under --implicit the
+  // gate no longer degrades silently on a missing registry (a managed-suite
+  // repo deleting implicit-seams.ts would otherwise turn green): missing or
+  // unreadable = cannot verify (exit 2), unacknowledged suspects or stale
+  // acknowledgement entries = in-scope breach (exit 1). Priority 2 > 1 > 0:
+  // the registry failures below exit before the drift verdict is reached.
+  // Printed even when the drift gate failed, so one run shows both.
   const suspects = implicitSuspects()
   const registry = await loadRegistry()
   const suspectReport = suspectSection(suspects, registry)
   console.log('')
   console.log(suspectReport.text)
-  if (suspectReport.inactive === true) {
-    console.log('NOTE implicit-contract audit inactive (no seam registry): '
-      + `${suspects.length} suspect(s) listed above are advisory at Level 1 — bind them via Level 2 (dsh-seam sync) to gate`)
+  if (!IMPLICIT_GATE) {
+    console.log('NOTE implicit-contract gate not enabled: pass --implicit (or run the managed test suite)'
+      + ` to enforce tests/contracts/implicit-seams.ts (${suspects.length} suspect(s) listed above are advisory)`)
+  } else if (registry.missing) {
+    console.error('FAIL cannot verify implicit-contract suspects: missing tests/contracts/implicit-seams.ts'
+      + ' (required when --implicit is enabled)')
+    process.exit(2)
   } else if (suspectReport.registryError !== null) {
     // 三态退出码（D8）：登记表存在但不可加载是「无法完成验证」的前置失守
     // （exit 2）——静默转空表会让零 suspect 的仓假绿，判 1 则与真实违约混淆。
     console.error(`FAIL cannot verify implicit-contract suspects: ${suspectReport.registryError}`)
     process.exit(2)
-  } else if (suspectReport.unaccounted > 0) {
-    console.error(`FAIL ${suspectReport.unaccounted} unacknowledged implicit-contract suspect(s) listed above — ` +
-      'bind each to a seam in tests/contracts/implicit-seams.ts or mark it internal')
-    process.exit(1)
+  } else {
+    // 边界 ② 的两类问题空间内违约（均为 exit 1）：同时命中时逐条披露再退出。
+    const breaches = []
+    if (suspectReport.unaccounted > 0) {
+      breaches.push(`FAIL ${suspectReport.unaccounted} unacknowledged implicit-contract suspect(s) listed above — `
+        + 'bind each to a seam in tests/contracts/implicit-seams.ts or mark it internal')
+    }
+    if (suspectReport.stale > 0) {
+      // Q2-2：过期认领条目 = 登记表声称「已认领」却已无任何源码嫌疑可对——
+      // 登记表退化成无人核对的历史文档，按契约违约判红（exit 1）。
+      breaches.push(`FAIL ${suspectReport.stale} stale implicit-contract acknowledgement(s) listed above — `
+        + 'remove or update obsolete entries in tests/contracts/implicit-seams.ts')
+    }
+    for (const line of breaches) console.error(line)
+    if (breaches.length > 0) process.exit(1)
   }
 
   if (drifted.length > 0) process.exit(1)
