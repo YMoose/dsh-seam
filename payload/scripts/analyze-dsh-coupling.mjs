@@ -26,10 +26,12 @@
  *
  * 模式：
  *   默认模式  向标准输出打印 Markdown 报告草稿。
- *   --write   生成规范的 `coupling.json`，应提交到仓库。
+ *   --write   生成规范的 `coupling.json`，应提交到仓库。磁盘上已有损坏、
+ *             非契约对象或外来源 schemaVersion 的 coupling.json 时拒绝覆写。
  *   --check   重新扫描并与 `coupling.json` 比较；新增 hook、值导入或字段路径等
- *             差异会退出 1，要求明确更新清单。未确认的隐含依赖或无法读取
- *             tests/contracts/implicit-seams.ts 也会退出 1。
+ *             差异会退出 1，要求明确更新清单。未确认的隐含依赖同样退出 1；
+ *             前置失守（未知参数、package.json / coupling.json / 登记表缺失或
+ *             损坏、schema 版本不受支持、编译器环境失守）一律退出 2。
  *
  * 测试重定向：DSH_SEAM_ROOT（兼容旧名 DSH_LOG_ENHANCE_ROOT）指定仓库根目录，
  * coupling.json、源码目录和隐含依赖清单都从该目录解析。测试夹具见
@@ -52,7 +54,8 @@ const REPO_ROOT = ROOT_OVERRIDE
   ? resolve(process.cwd(), ROOT_OVERRIDE)
   : fileURLToPath(new URL('..', import.meta.url))
 const COUPLING_URL = join(REPO_ROOT, 'coupling.json')
-const MANIFEST_FIELDS = ['dependencies', 'devDependencies', 'peerDependencies']
+// 依赖节是四个（todo §6.4）：optional-only 声明不是「未声明」。
+const MANIFEST_FIELDS = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']
 
 /** npm-workspaces 提升布局：列车装在 monorepo 根的 node_modules，插件包自身
  *  没有（实测：dsh-editor-socket packages/socket）。从仓库根向上找最近的
@@ -79,10 +82,13 @@ function hasClassicCompilerApi(candidate) {
 }
 
 function loadTypeScript() {
+  // design.md §2.3.1：单仓检查优先加载插件包自身安装的 typescript，脱离插件仓
+  // 或遇到尚未暴露经典 Compiler API 的 typescript@7.0.x（Go 原生重写版版本存根）
+  // 时，自动回退至工具侧与宿主水位对齐的 5.x/6.x 编译器内核。
   const anchors = [
-    import.meta.url,
     pathToFileURL(join(REPO_ROOT, 'package.json')).href,
     pathToFileURL(join(process.cwd(), 'package.json')).href,
+    import.meta.url,
   ]
   const nativeStubs = new Set()
   for (const anchor of anchors) {
@@ -101,19 +107,27 @@ function loadTypeScript() {
   throw new Error(`cannot resolve package "typescript" from ${REPO_ROOT} or ${fileURLToPath(import.meta.url)}`)
 }
 
-const ts = loadTypeScript()
+// 三态退出码（D8）：编译器环境失守是「问题空间外、未能完成验证」= exit 2，
+// 不得与问题空间内的契约违约（exit 1）混淆——裸抛栈只是把 2 伪装成 1。
+let ts
+try {
+  ts = loadTypeScript()
+} catch (error) {
+  console.error(`analyze-dsh-coupling: ${error instanceof Error ? error.message : String(error)}`)
+  process.exit(2)
+}
 
 const args = process.argv.slice(2)
 const known = new Set(['--write', '--check', '--json'])
 const unknownArgs = args.filter(argument => !known.has(argument))
 if (unknownArgs.length > 0) {
   console.error(`unknown argument(s): ${unknownArgs.join(' ')}; usage: analyze-dsh-coupling.mjs [--write | --check | --json]`)
-  process.exit(1)
+  process.exit(2)
 }
 const activeModes = ['--write', '--check', '--json'].filter(flag => args.includes(flag))
 if (activeModes.length > 1) {
   console.error(`${activeModes.join(' and ')} are mutually exclusive; usage: analyze-dsh-coupling.mjs [--write | --check | --json]`)
-  process.exit(1)
+  process.exit(2)
 }
 const MODE = args.includes('--write') ? 'write' : args.includes('--check') ? 'check' : args.includes('--json') ? 'json' : 'report'
 
@@ -535,10 +549,11 @@ function elementOf(segments) {
     : [...segments.slice(0, -1), `${segments[segments.length - 1]}[]`]
 }
 
-function analyzeFile(path, root, state) {
+function analyzeFile(path, root, state, program = null, checker = null) {
   const text = readFileSync(path, 'utf8')
-  const source = ts.createSourceFile(path, text, ts.ScriptTarget.ESNext, true,
-    path.endsWith('.mjs') ? ts.ScriptKind.JS : ts.ScriptKind.TS)
+  const source = program?.getSourceFile(path)
+    ?? ts.createSourceFile(path, text, ts.ScriptTarget.ESNext, true,
+      path.endsWith('.mjs') ? ts.ScriptKind.JS : ts.ScriptKind.TS)
   const file = `${root}/${relative(join(REPO_ROOT, root), path).replaceAll('\\', '/')}`
   const siteOf = node => `${file}:${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1}`
 
@@ -566,7 +581,7 @@ function analyzeFile(path, root, state) {
   const packagesOfAnnotation = annotation => {
     const packages = new Set()
     for (const [name, specifier] of localNames) {
-      if (new RegExp(`\\b${name}\\b`).test(annotation)) packages.add(specifier)
+      if (identifierBoundaryPattern(name).test(annotation)) packages.add(specifier)
     }
     for (const match of annotation.matchAll(/import\(\s*['"](@deepseek-ai\/[^'"]+)['"]\s*\)/g)) {
       packages.add(match[1])
@@ -992,10 +1007,50 @@ function analyzeFile(path, root, state) {
       if (ts.isPropertyAccessExpression(current)) {
         const target = resolve(current)
         if (target !== null) {
+          // design.md §2.2.2：TypeChecker 控制流收窄分析（checker.getTypeAtLocation）
+          // 对比各属性读取点在控制流分析下的收窄后类型（flowType）与声明类型（declType），
+          // 对纯语法 AST 白名单未覆盖的收窄形态（自定义类型谓词 isX(x)、TS 4.4 布尔别名条件、
+          // instanceof、typeof、in 等）自动合成等强守卫并降级别名捕获点非空钉。
+          const typeHasFlag = (type, flag) => {
+            if (!type) return false
+            if ((type.flags & flag) !== 0) return true
+            if (typeof type.isUnion === 'function' && type.isUnion()) {
+              return type.types.some(part => (part.flags & flag) !== 0)
+            }
+            return false
+          }
+          const checkerNarrowedGuardOf = (nodeToCheck, exprText) => {
+            if (checker === null) return null
+            try {
+              const unwrappedNode = unwrap(nodeToCheck)
+              const flowType = checker.getTypeAtLocation(unwrappedNode)
+              if (!flowType || (flowType.flags & (ts.TypeFlags.Any | ts.TypeFlags.Never | ts.TypeFlags.Unknown)) !== 0) {
+                return null
+              }
+              const sym = checker.getSymbolAtLocation(unwrappedNode)
+              const declNode = sym?.valueDeclaration ?? sym?.declarations?.[0]
+              if (sym === undefined || declNode === undefined) return null
+              const declType = checker.getTypeOfSymbolAtLocation(sym, declNode)
+              if (!declType || (declType.flags & (ts.TypeFlags.Any | ts.TypeFlags.Never | ts.TypeFlags.Unknown)) !== 0) {
+                return null
+              }
+              const strippedUndefined = typeHasFlag(declType, ts.TypeFlags.Undefined)
+                && !typeHasFlag(flowType, ts.TypeFlags.Undefined)
+              const strippedNull = typeHasFlag(declType, ts.TypeFlags.Null)
+                && !typeHasFlag(flowType, ts.TypeFlags.Null)
+              if (strippedUndefined && strippedNull) return { expr: exprText, kind: 'definedBoth' }
+              if (strippedUndefined) return { expr: exprText, kind: 'definedUndefined' }
+              if (strippedNull) return { expr: exprText, kind: 'definedNull' }
+            } catch {}
+            return null
+          }
+
           // An optional link (`exec.agent?.id`) narrows its own prefix; the
           // prefix's own bare record must carry that guard too (and stay
           // unpinned), or `agent` would be pinned despite the source's `?.`.
           const optional = []
+          const hasGuardForExpr = exprText =>
+            scope.guards.some(g => g.expr === exprText) || optional.some(g => g.expr === exprText)
           for (let link = current; ts.isPropertyAccessExpression(link); link = unwrap(link.expression)) {
             // `exec.agent?.id` 与 `exec.agent!.id` 都向链上前缀注入空值保护：
             // `?.` 语义上两种空都短路（definedBoth）；`!` 是作者显式断言
@@ -1015,6 +1070,26 @@ function analyzeFile(path, root, state) {
                     [{ expr: prefix.expr, ...guard }], scope.loop, false)
                 }
               }
+            } else {
+              const prefix = resolve(link.expression)
+              if (prefix !== null && !hasGuardForExpr(prefix.expr)) {
+                const checkerGuard = checkerNarrowedGuardOf(link.expression, prefix.expr)
+                if (checkerGuard !== null) {
+                  optional.push(checkerGuard)
+                  noteNullAwareExpr(prefix.expr)
+                  for (const key of prefix.keys) {
+                    recordFieldPath(key, prefix.segments.join('.'), prefix.rootType, siteOf(link),
+                      mergeGuards(scope.guards, [checkerGuard]), scope.loop, true)
+                  }
+                }
+              }
+            }
+          }
+          if (!hasGuardForExpr(target.expr)) {
+            const selfCheckerGuard = checkerNarrowedGuardOf(current, target.expr)
+            if (selfCheckerGuard !== null) {
+              optional.push(selfCheckerGuard)
+              noteNullAwareExpr(target.expr)
             }
           }
           const guards = mergeGuards(scope.guards, optional)
@@ -1216,6 +1291,11 @@ const REGISTRY_PATH = join(REPO_ROOT, 'tests/contracts/implicit-seams.ts')
 /** Types that carry no field guarantee: reading a member off them is a bet. */
 const UNTYPED_SHAPE = /^(?:unknown|any|object|\{\}|Record<\s*string\s*,\s*(?:unknown|any)\s*>)$/
 
+/** `{ type: string }` —— 只含原始形态成员的对象字面量注解（L0 带注解
+ *  解构的宽化形态，取舍②：`const { type }: { type: string } = event`）。
+ *  嵌套/复杂成员形态不入（closed subset）。 */
+const WIDENED_MEMBER_OBJECT = /^\{\s*[A-Za-z_$][\w$]*\s*(?:\??:)\s*(?:string|number|boolean|bigint|symbol)\s*(?:,\s*[A-Za-z_$][\w$]*\s*(?:\??:)\s*(?:string|number|boolean|bigint|symbol)\s*)*\}$/
+
 /** Calls that launder an untyped value (JSON text in, `Record<string, unknown>` out). */
 const UNTYPED_FACTORY = /^(?:JSON\.parse|asRecord|asParams)$/
 
@@ -1227,6 +1307,18 @@ function flatten(text, limit = 120) {
 
 function typeTextOf(typeNode, source) {
   return typeNode === undefined ? '' : flatten(typeNode.getText(source), 200)
+}
+
+/** 正则元字符转义（B6）：`$` 未转义会被当作行尾锚——`\b$KV\b` 永不匹配。 */
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/** 标识符出现边界（B6）：`\b` 以 `\w` 为界，`$` 不是 `\w`——`$kv` 形名字
+ *  永不命中（`\b$` 要求词边界邻接行尾锚），而 `kv` 会误中 `$kv`（不同
+ *  标识符）。显式字符类边界把 `$` 与 `_` 一并算作标识符字符。 */
+function identifierBoundaryPattern(name) {
+  return new RegExp(`(?<![A-Za-z0-9_$])${escapeRegExp(name)}(?![A-Za-z0-9_$])`)
 }
 
 /** `string`, `number`, `unknown[]`, `readonly Foo[]` — a shape that names no field. */
@@ -1276,12 +1368,41 @@ function accessPathOf(node, source) {
  * because one untyped local usually declares the next
  * (`const usage = asRecord(data?.['usage'])`).
  */
+function enclosingFunctionsOf(node, source) {
+  const names = []
+  let cur = node.parent
+  while (cur !== undefined) {
+    if ((ts.isFunctionDeclaration(cur) || ts.isMethodDeclaration(cur)
+      || ts.isGetAccessorDeclaration(cur) || ts.isSetAccessorDeclaration(cur))
+      && cur.name !== undefined) {
+      names.push(cur.name.getText(source))
+    } else if (ts.isArrowFunction(cur) || ts.isFunctionExpression(cur)) {
+      if (cur.name !== undefined) names.push(cur.name.getText(source))
+      const parent = cur.parent
+      if (parent !== undefined && (ts.isVariableDeclaration(parent)
+        || ts.isPropertyAssignment(parent) || ts.isPropertyDeclaration(parent))
+        && parent.name !== undefined && ts.isIdentifier(parent.name)) {
+        names.push(parent.name.text)
+      } else if (parent !== undefined && ts.isCallExpression(parent)
+        && ts.isPropertyAccessExpression(parent.expression)
+        && parent.expression.name.text === 'on'
+        && parent.arguments.length >= 1 && ts.isStringLiteral(parent.arguments[0])) {
+        names.push(`on(${parent.arguments[0].text})`)
+        names.push(parent.arguments[0].text)
+      }
+    }
+    cur = cur.parent
+  }
+  return names
+}
+
 function scanFileForSuspects(file, source) {
   const suspects = []
   const lineAt = node => source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1
   const endLineAt = node => source.getLineAndCharacterOfPosition(Math.max(node.getStart(source), node.getEnd() - 1)).line + 1
   const add = (kind, node, symbol) => suspects.push({
     kind, file, line: lineAt(node), endLine: endLineAt(node), symbol,
+    functions: enclosingFunctionsOf(node, source),
   })
 
   // --- lexical scopes + untyped provenance -------------------------------------
@@ -1331,7 +1452,7 @@ function scanFileForSuspects(file, source) {
   const hasUpstreamType = annotation => {
     if (annotation === '') return false
     for (const name of upstreamNames) {
-      if (new RegExp(`\\b${name}\\b`).test(annotation)) return true
+      if (identifierBoundaryPattern(name).test(annotation)) return true
     }
     return /import\(\s*['"]@deepseek-ai\//.test(annotation)
   }
@@ -1426,14 +1547,22 @@ function scanFileForSuspects(file, source) {
           trackedEntry.set(entry, true)
           changed = true
         }
-      } else if (!isUntypedShape(varAnnotation) && isPrimitiveShape(varAnnotation)) {
+      } else if (!isUntypedShape(varAnnotation)
+        && (isPrimitiveShape(varAnnotation) || WIDENED_MEMBER_OBJECT.test(varAnnotation.replace(/\s+/g, ' ').trim()))) {
         if (widenedEntry.get(entry) !== true) {
           widenedEntry.set(entry, true)
           changed = true
         }
       } else if (isUntypedShape(varAnnotation)) {
+        // 取舍②形态 2：`const kind: any = event.type` —— 上游读被显式宽化
+        // 注解抹掉字段契约。untypedEntry 驱动字段读取嫌疑（1a，既有），
+        // widenedEntry 驱动判别比较嫌疑（1c）：两者都是登记面。
         if (untypedEntry.get(entry) !== true) {
           untypedEntry.set(entry, true)
+          changed = true
+        }
+        if (widenedEntry.get(entry) !== true) {
+          widenedEntry.set(entry, true)
           changed = true
         }
       }
@@ -1503,6 +1632,35 @@ function scanFileForSuspects(file, source) {
     return entry !== undefined && widenedEntry.get(entry) === true
   }
 
+  /** 取舍②形态 1：判别读经括号化 as 断言后无字段契约可依。两个子形态：
+   *  `(event as any).type` / `((x as unknown) as T).type` —— 断言到非上游、
+   *  非原生的形态（上游类型断言有真探针，不进登记面）；以及
+   *  `(event.type as string)` —— 断言到原生形态（string/number/…），仅收
+   *  断言体本身是字段读（`x.f` / `x['f']`）的形态，裸局部名断言不涉上游
+   *  字段，不入。 */
+  const isWidenedCastRead = node => {
+    let cursor = unwrapValue(node)
+    for (;;) {
+      if (ts.isPropertyAccessExpression(cursor)) { cursor = unwrapValue(cursor.expression); continue }
+      if (ts.isElementAccessExpression(cursor)) { cursor = unwrapValue(cursor.expression); continue }
+      break
+    }
+    if (!(ts.isAsExpression(cursor) || ts.isTypeAssertionExpression(cursor))) return false
+    const castType = typeTextOf(cursor.type, source)
+    if (isPrimitiveShape(castType)) {
+      const asserted = unwrapValue(cursor.expression)
+      return ts.isPropertyAccessExpression(asserted) || ts.isElementAccessExpression(asserted)
+    }
+    return !hasUpstreamType(castType) && !isPrimitiveShape(castType)
+  }
+
+  /** 取舍②的三种 L0 宽化判别读（todo §6.5）：widenedEntry 覆盖形态 2
+   *  （`const kind: any = event.type`）与形态 3（`const { type }:
+   *  { type: string } = event`）及原生形态注解变量（`const t: string =
+   *  event.type`）；形态 1（括号化断言）由 isWidenedCastRead 单独认。 */
+  const isWidenedDiscriminantRead = node =>
+    isWidenedIdentifier(node) || isWidenedCastRead(node)
+
   const visit = node => {
     // Suspect 1a: a field read on a value with no field contract.
     if (ts.isElementAccessExpression(node) && node.argumentExpression !== undefined
@@ -1520,20 +1678,23 @@ function scanFileForSuspects(file, source) {
         || (!hasUpstreamType(typeTextOf(node.type, source)) && trackedValue(unwrap(node.expression))))) {
       add('untyped-field', node, `as ${flatten(node.type.getText(source), 100)}`)
     }
-    // Suspect 1c: string literal discriminant comparison against a widened variable (`const t: string = event.type`).
+    // Suspect 1c: string literal discriminant comparison against a widened read
+    // (`const t: string = event.type`; 取舍②的三种 L0 宽化形态同此处置——
+    // 进登记面，不生成强类型判别探针）。
     if (ts.isBinaryExpression(node) && EQUALITY.has(node.operatorToken.kind)) {
       for (const [left, right] of [[node.left, node.right], [node.right, node.left]]) {
         const literal = unwrapValue(right)
-        if (!ts.isStringLiteralLike(literal) || !isWidenedIdentifier(left)) continue
+        if (!ts.isStringLiteralLike(literal) || !isWidenedDiscriminantRead(left)) continue
         add('untyped-field', node, flatten(node.getText(source), 100))
       }
     }
     if (ts.isSwitchStatement(node)) {
       const expr = unwrapValue(node.expression)
-      if (isWidenedIdentifier(expr)) {
+      if (isWidenedDiscriminantRead(expr)) {
+        const switchRead = ts.isIdentifier(expr) ? expr.text : flatten(expr.getText(source), 60)
         for (const clause of node.caseBlock.clauses) {
           if (ts.isCaseClause(clause) && ts.isStringLiteralLike(clause.expression)) {
-            add('untyped-field', clause.expression, `${expr.text} === ${clause.expression.getText(source)}`)
+            add('untyped-field', clause.expression, `${switchRead} === ${clause.expression.getText(source)}`)
           }
         }
       }
@@ -1598,16 +1759,88 @@ function implicitSuspects() {
 
 /**
  * One acknowledgement, e.g. `src/plugin.ts:199`, `src/plugin.ts:110-133`,
- * `src/store.ts:24,30`, `src/plugin.ts:/STARTED_SUBAGENT/`, or
- * a bare `src/foo.ts` for "everything in this file". An optional ` — reason`
+ * `src/store.ts:24,30`, `src/plugin.ts:/STARTED_SUBAGENT/`,
+ * `src/plugin.ts#apply:raw.secretField` (function name + expression feature),
+ * `{ file: 'src/plugin.ts', fn: 'apply', expr: 'raw.secretField', kind?: 'untyped-field' }`,
+ * or a bare `src/foo.ts` for "everything in this file". An optional ` — reason`
  * suffix is for humans and is stripped before matching.
  */
+function buildExprPredicate(rawExpr) {
+  if (rawExpr === undefined || rawExpr === '') return () => true
+  const trimmed = rawExpr.trim()
+  const asPattern = /^\/(.*)\/$/.exec(trimmed)
+  if (asPattern !== null) {
+    const pattern = new RegExp(asPattern[1], 'i')
+    return suspect => pattern.test(suspect.symbol)
+  }
+  return suspect => suspect.symbol.includes(trimmed)
+}
+
 function acknowledgementMatcher(raw) {
+  if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)) {
+    const file = typeof raw.file === 'string' ? raw.file.trim() : ''
+    if (file === '') {
+      throw new Error(`invalid acknowledgement object (missing string 'file'): ${JSON.stringify(raw)}`)
+    }
+    const fnName = typeof raw.fn === 'string' && raw.fn.trim() !== '' ? raw.fn.trim() : null
+    const kindName = typeof raw.kind === 'string' && raw.kind.trim() !== '' ? raw.kind.trim() : null
+    const exprMatch = buildExprPredicate(typeof raw.expr === 'string' ? raw.expr : undefined)
+    const spec = `${file}${fnName !== null ? `#${fnName}` : ''}${typeof raw.expr === 'string' ? `:${raw.expr}` : ''}`
+    return {
+      spec,
+      scannable: file.startsWith('src/'),
+      match: suspect => (suspect.file === file || suspect.file.startsWith(`${file}/`))
+        && (fnName === null || (suspect.functions ?? []).includes(fnName))
+        && (kindName === null || suspect.kind === kindName)
+        && exprMatch(suspect),
+    }
+  }
+  if (typeof raw !== 'string') {
+    throw new Error(`invalid acknowledgement entry '${String(raw)}'`)
+  }
   const spec = raw.split(' — ')[0].trim()
   const colon = spec.indexOf(':')
-  if (colon === -1) return { spec, scannable: spec.startsWith('src/'), match: suspect => suspect.file === spec }
-  const file = spec.slice(0, colon)
+  // `src/foo.ts#fnName`（不含冒号：匹配该文件指定函数内的嫌疑）
+  if (colon === -1) {
+    const hash = spec.indexOf('#')
+    if (hash !== -1) {
+      const file = spec.slice(0, hash).trim()
+      const fnName = spec.slice(hash + 1).trim()
+      if (file === '' || fnName === '') {
+        throw new Error(`invalid function acknowledgement '${raw}'`)
+      }
+      return {
+        spec,
+        scannable: file.startsWith('src/'),
+        match: suspect => suspect.file === file && (suspect.functions ?? []).includes(fnName),
+      }
+    }
+    return {
+      spec,
+      scannable: spec.startsWith('src/'),
+      match: suspect => suspect.file === spec || suspect.file.startsWith(`${spec.replace(/\/$/, '')}/`),
+    }
+  }
+  const left = spec.slice(0, colon).trim()
   const rest = spec.slice(colon + 1).trim()
+  // `src/foo.ts#fnName:exprFeature` 或 `src/foo.ts#fnName:/pattern/`
+  const hash = left.indexOf('#')
+  if (hash !== -1) {
+    const file = left.slice(0, hash).trim()
+    const fnName = left.slice(hash + 1).trim()
+    if (file === '' || fnName === '' || rest === '') {
+      throw new Error(`invalid function+expression acknowledgement '${raw}'`)
+    }
+    const exprMatch = buildExprPredicate(rest)
+    return {
+      spec,
+      scannable: file.startsWith('src/'),
+      match: suspect => suspect.file === file
+        && (suspect.functions ?? []).includes(fnName)
+        && exprMatch(suspect),
+    }
+  }
+  const file = left
   const asPattern = /^\/(.*)\/$/.exec(rest)
   if (asPattern !== null) {
     const pattern = new RegExp(asPattern[1], 'i')
@@ -1740,9 +1973,20 @@ function suspectSection(suspects, registry) {
 // --- orchestration --------------------------------------------------------------
 
 const manifestPath = join(REPO_ROOT, 'package.json')
-const manifest = existsSync(manifestPath)
-  ? JSON.parse(readFileSync(manifestPath, 'utf8'))
-  : {}
+// 前置失守显式失败（D8）：清单是声明归属（declaredIn）的唯一事实源——缺失
+// 静默降级为 {} 会把所有引用读成「未声明」，损坏静默吞掉会把归属面整体
+// 丢失；两者都是未能完成扫描（exit 2），不是扫描结果。
+if (!existsSync(manifestPath)) {
+  console.error(`analyze-dsh-coupling: no package.json under ${REPO_ROOT} — the manifest attributes imports to dependency sections; run the scan from the plugin package root`)
+  process.exit(2)
+}
+let manifest
+try {
+  manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+} catch (error) {
+  console.error(`analyze-dsh-coupling: package.json is not valid JSON (${error instanceof Error ? error.message : String(error)}) — fix the manifest, then rescan`)
+  process.exit(2)
+}
 const state = {
   packages: {},
   injectedServices: new Set(),
@@ -1754,10 +1998,41 @@ const state = {
   augmentations: {},
 }
 
+// design.md §2.2.2：调用 TypeScript 编译器对生产源码（src/）与仓内手写独立 .d.ts
+// 构建隔离的 ts.Program，结合 AST 语法树遍历与 TypeChecker 类型分析（控制流收窄
+// 与合并后的 Context 符号表查询）。
+function buildScanProgram() {
+  const srcRoot = join(REPO_ROOT, 'src')
+  const srcFiles = existsSync(srcRoot)
+    ? listSourceFiles(srcRoot).filter(f => f.endsWith('.ts'))
+    : []
+  const ambientFiles = listDtsFiles(REPO_ROOT)
+  const rootNames = [...new Set([...ambientFiles, ...srcFiles])]
+  if (rootNames.length === 0) return { program: null, checker: null }
+  try {
+    const program = ts.createProgram(rootNames, {
+      module: ts.ModuleKind.NodeNext,
+      moduleResolution: ts.ModuleResolutionKind.NodeNext,
+      target: ts.ScriptTarget.ES2023,
+      strict: true,
+      strictNullChecks: true,
+      noEmit: true,
+      skipLibCheck: true,
+    })
+    return { program, checker: program.getTypeChecker() }
+  } catch {
+    return { program: null, checker: null }
+  }
+}
+
+const { program: scanProgram, checker: scanChecker } = buildScanProgram()
+
 for (const root of ROOTS) {
   const rootPath = join(REPO_ROOT, root)
   if (existsSync(rootPath)) {
-    for (const path of listSourceFiles(rootPath)) analyzeFile(path, root, state)
+    for (const path of listSourceFiles(rootPath)) {
+      analyzeFile(path, root, state, root === 'src' ? scanProgram : null, root === 'src' ? scanChecker : null)
+    }
   }
 }
 
@@ -1822,6 +2097,49 @@ function collectAnchoredContextMembers() {
   const members = new Set(CORDIS_BUILTIN_CONTEXT_MEMBERS)
   for (const memberName of Object.keys(state.augmentations['@deepseek-ai/cordis']?.Context ?? {})) {
     members.add(memberName)
+  }
+
+  // design.md §2.2.2：通过隔离 ts.Program 的 TypeChecker 直接查询合并后的
+  // Context 符号表，提取生产源码显式导入与仓内声明扩展在 Context 上的锚定属性。
+  if (scanProgram !== null && scanChecker !== null) {
+    try {
+      for (const sf of scanProgram.getSourceFiles()) {
+        const isCordisDts = sf.fileName.replaceAll('\\', '/').includes('/@deepseek-ai/cordis/')
+        const visitCtx = node => {
+          if (isCordisDts
+            && ((ts.isInterfaceDeclaration(node) && node.name.text === 'Context')
+              || (ts.isClassDeclaration(node) && node.name?.text === 'Context'))
+            && node.name !== undefined) {
+            const sym = scanChecker.getSymbolAtLocation(node.name)
+            if (sym !== undefined) {
+              const ctxType = scanChecker.getDeclaredTypeOfSymbol(sym)
+              for (const prop of scanChecker.getPropertiesOfType(ctxType)) {
+                members.add(prop.getName())
+              }
+            }
+          }
+          if (ts.isModuleDeclaration(node) && ts.isStringLiteral(node.name)
+            && node.name.text === '@deepseek-ai/cordis'
+            && node.body !== undefined && ts.isModuleBlock(node.body)) {
+            for (const stmt of node.body.statements) {
+              if (((ts.isInterfaceDeclaration(stmt) && stmt.name.text === 'Context')
+                || (ts.isClassDeclaration(stmt) && stmt.name?.text === 'Context'))
+                && stmt.name !== undefined) {
+                const sym = scanChecker.getSymbolAtLocation(stmt.name)
+                if (sym !== undefined) {
+                  const ctxType = scanChecker.getDeclaredTypeOfSymbol(sym)
+                  for (const prop of scanChecker.getPropertiesOfType(ctxType)) {
+                    members.add(prop.getName())
+                  }
+                }
+              }
+            }
+          }
+          ts.forEachChild(node, visitCtx)
+        }
+        visitCtx(sf)
+      }
+    } catch {}
   }
 
   const scanDts = (filePath, pkg, collectRefs) => {
@@ -2189,22 +2507,60 @@ function summaryLine(document) {
     + `${discriminants} discriminant paths, ${document.testHooks.length} test touch points`
 }
 
-function writeStampedContract() {
-  const stamped = {
+/** 头部溯源元数据（B4）：`--write` 落盘与 `--json` stdout 是同一契约的两种
+ *  投影，头部（版本 / 生成器 / 时间戳）必须同构，下游不会因入口不同而看
+ *  到不同形状的文档。 */
+function stampContract(body) {
+  return {
     schemaVersion: SCHEMA_VERSION,
     generator: { dshSeam: dshSeamProvenance(), typescript: ts.version },
     generatedAt: new Date().toISOString(),
-    ...data,
+    ...body,
   }
-  writeFileSync(COUPLING_URL, `${JSON.stringify(stamped, null, 2)}\n`)
+}
+
+function writeStampedContract() {
+  writeFileSync(COUPLING_URL, `${JSON.stringify(stampContract(data), null, 2)}\n`)
   console.log(`coupling.json written (${dshSeamProvenance()}, typescript ${ts.version}): ${summaryLine(data)}`)
+}
+
+/** 「合法 JSON」≠「合法契约对象」（D8 前置校验）：null / 数组 / 标量 / 缺
+ *  fieldPaths 对象都不是可比对或可覆写的契约——静默按空契约比较会把前置
+ *  失守伪装成大规模「漂移」判红。返回 null 表示合法，否则返回形状名。 */
+function contractShapeError(document) {
+  if (typeof document !== 'object' || document === null || Array.isArray(document)) {
+    return document === null ? 'null' : Array.isArray(document) ? 'array' : typeof document
+  }
+  if (typeof document.fieldPaths !== 'object' || document.fieldPaths === null) {
+    return 'object without fieldPaths'
+  }
+  return null
 }
 
 if (MODE === 'write') {
   let existing = null
-  try {
-    existing = JSON.parse(readFileSync(COUPLING_URL, 'utf8'))
-  } catch {}
+  if (existsSync(COUPLING_URL)) {
+    // P1-2 / B10（动作安全）：磁盘上已有目标文件时，覆写是破坏性动作——
+    // 损坏、非契约对象或外来源 schemaVersion（可能是更新工具的产物）都必
+    // 须拒绝覆写（exit 2），保住现场让用户显式处置，而不是静默重盖章。
+    let disk
+    try {
+      disk = JSON.parse(readFileSync(COUPLING_URL, 'utf8'))
+    } catch (error) {
+      console.error(`REFUSED: existing coupling.json is not valid JSON (${error instanceof Error ? error.message : String(error)}) — fix or remove it, then rerun --write`)
+      process.exit(2)
+    }
+    const notContract = contractShapeError(disk)
+    if (notContract !== null) {
+      console.error(`REFUSED: existing coupling.json is valid JSON but not a coupling contract (${notContract}) — remove it deliberately, then rerun --write`)
+      process.exit(2)
+    }
+    if (typeof disk.schemaVersion === 'number' && disk.schemaVersion !== SCHEMA_VERSION) {
+      console.error(`REFUSED: existing coupling.json carries schema version ${disk.schemaVersion} (this dsh-seam supports ${SCHEMA_VERSION}) — upgrade dsh-seam or remove the foreign-version file deliberately`)
+      process.exit(2)
+    }
+    existing = disk
+  }
   const contractUnchanged = existing !== null
     && JSON.stringify(contractOf(existing)) === JSON.stringify(data)
   if (contractUnchanged && existing.schemaVersion === SCHEMA_VERSION) {
@@ -2215,17 +2571,29 @@ if (MODE === 'write') {
     writeStampedContract()
   }
 } else if (MODE === 'check') {
+  // 三态退出码（D8）：契约文件缺失 / 损坏 / 非契约对象 / schema 不支持都
+  // 是「未能完成比对」的前置失守（exit 2）；exit 1 只保留给契约合法可读、
+  // 与当前源码比对后的判红（漂移 / 未认领嫌疑）。
+  if (!existsSync(COUPLING_URL)) {
+    console.error(`coupling.json not found at ${COUPLING_URL} — run the default mode for a review draft, then --write to generate and commit it`)
+    process.exit(2)
+  }
   let committed
   try {
     committed = JSON.parse(readFileSync(COUPLING_URL, 'utf8'))
-  } catch {
-    console.error('coupling.json 缺失或不可读：先跑默认模式 review 草表，再 --write 生成并提交')
-    process.exit(1)
+  } catch (error) {
+    console.error(`coupling.json is not valid JSON (${error instanceof Error ? error.message : String(error)}) — regenerate it with --write`)
+    process.exit(2)
+  }
+  const notContract = contractShapeError(committed)
+  if (notContract !== null) {
+    console.error(`coupling.json is valid JSON but not a coupling contract (${notContract}) — regenerate it with --write`)
+    process.exit(2)
   }
   if (committed.schemaVersion !== undefined && committed.schemaVersion !== SCHEMA_VERSION) {
     console.error(`coupling.json schema version ${committed.schemaVersion} 不受当前 dsh-seam 支持`
       + `（可识别版本 ${SCHEMA_VERSION}）：用 dsh-seam scan --write 重新生成，或升级 dsh-seam`)
-    process.exit(1)
+    process.exit(2)
   }
   if (committed.schemaVersion === undefined) {
     console.log('~ legacy coupling.json（无 schemaVersion）：重新 --write 一次即可记录生成器与时间戳溯源')
@@ -2272,8 +2640,10 @@ if (MODE === 'write') {
     console.log('NOTE implicit-contract audit inactive (no seam registry): '
       + `${suspects.length} suspect(s) listed above are advisory at Level 1 — bind them via Level 2 (dsh-seam sync) to gate`)
   } else if (suspectReport.registryError !== null) {
+    // 三态退出码（D8）：登记表存在但不可加载是「无法完成验证」的前置失守
+    // （exit 2）——静默转空表会让零 suspect 的仓假绿，判 1 则与真实违约混淆。
     console.error(`FAIL cannot verify implicit-contract suspects: ${suspectReport.registryError}`)
-    process.exit(1)
+    process.exit(2)
   } else if (suspectReport.unaccounted > 0) {
     console.error(`FAIL ${suspectReport.unaccounted} unacknowledged implicit-contract suspect(s) listed above — ` +
       'bind each to a seam in tests/contracts/implicit-seams.ts or mark it internal')
@@ -2282,7 +2652,9 @@ if (MODE === 'write') {
 
   if (drifted.length > 0) process.exit(1)
 } else if (MODE === 'json') {
-  console.log(JSON.stringify(data, null, 2))
+  // B4：--json 携带与 --write 落盘一致的头部元数据（schemaVersion /
+  // generator / generatedAt），契约体随后——同一契约、同一形状。
+  console.log(JSON.stringify(stampContract(data), null, 2))
 } else {
   console.log(report(data))
   const suspects = implicitSuspects()

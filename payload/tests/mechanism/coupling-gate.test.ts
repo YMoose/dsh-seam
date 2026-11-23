@@ -48,6 +48,10 @@ const ACKNOWLEDGING_REGISTRY = `export const IMPLICIT_SEAMS = [
 
 function fixtureRoot(registrySource: string): string {
   const root = mkdtempSync(join(tmpdir(), 'dsh-coupling-'))
+  // package.json 是扫描的必备输入（D7：缺失 = 前置失守 → exit 2），夹具必须如实提供。
+  writeFileSync(join(root, 'package.json'), `${JSON.stringify({
+    name: 'fixture-coupling', version: '0.0.0', private: true, type: 'module',
+  }, null, 2)}\n`)
   mkdirSync(join(root, 'src'), { recursive: true })
   mkdirSync(join(root, 'tests/contracts'), { recursive: true })
   writeFileSync(join(root, 'src/suspect.ts'), SUSPECT_SOURCE)
@@ -96,7 +100,10 @@ test('Level 1 (no seam registry): --check lists suspects by name but stays green
     // an unverifiable report must never read as "all acknowledged".
     writeFileSync(join(root, 'tests/contracts/implicit-seams.ts'), 'export const IMPLICIT_SEAMS = [')
     const broken = runScript(['--check'], root)
-    assert.equal(broken.status, 1, `${broken.stdout}\n${broken.stderr}`)
+    // D7 三态收敛：登记表损坏是「问题空间外未能完成验证」（exit 2），
+    // 不是契约违约（exit 1）——exit 1 只保留给合法可读契约的判红。
+    assert.equal(broken.status, 2,
+      'an unloadable registry is a precondition failure (exit 2), not an in-scope verdict')
     assert.match(broken.stdout + broken.stderr, /cannot verify implicit-contract suspects/)
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -126,8 +133,8 @@ test('a registry exporting a non-array IMPLICIT_SEAMS is corrupt and fails --che
     assert.equal(written.status, 0, `${written.stdout}\n${written.stderr}`)
     writeFileSync(join(root, 'tests/contracts/implicit-seams.ts'), 'export const IMPLICIT_SEAMS = {}\n')
     const broken = runScript(['--check'], root)
-    assert.equal(broken.status, 1,
-      'a structurally corrupt registry must fail, not silently degrade to an empty one')
+    assert.equal(broken.status, 2,
+      'a structurally corrupt registry is a precondition failure (exit 2), not silently an empty one')
     assert.match(broken.stdout + broken.stderr, /cannot verify implicit-contract suspects|IMPLICIT_SEAMS/)
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -565,7 +572,7 @@ export function inspect(ev: import('@deepseek-ai/dsh-session').SessionEvent): vo
 }
 `)
     const conflicting = runScript(['--write', '--check'], root)
-    assert.equal(conflicting.status, 1, 'passing --write and --check together must fail')
+    assert.equal(conflicting.status, 2, 'passing --write and --check together is a usage error (exit 2)')
     assert.match(conflicting.stderr, /mutually exclusive/)
 
     const written = runScript(['--write'], root)
@@ -725,7 +732,9 @@ test('cli.mjs enforces path containment, pre-deletion hash verification, and ato
     writeFileSync(secondFile, `${readFileSync(secondFile, 'utf8')}\n// local edit\n`)
 
     const conflicted = runCli(['sync', '--into', dirA])
-    assert.equal(conflicted.status, 1, `${conflicted.stdout}\n${conflicted.stderr}`)
+    // 三态退出码：本地修改冲突是「消费仓现场与清单不符」的输入失守（exit 2），
+    // 不是受管文件内容的判红（exit 1）。
+    assert.equal(conflicted.status, 2, `${conflicted.stdout}\n${conflicted.stderr}`)
     assert.match(conflicted.stderr, /REFUSED:.*bump-upstream\.mjs/)
     assert.equal(existsSync(firstFile), false, 'preflight must reject before writing earlier files')
   } finally {
@@ -750,7 +759,7 @@ test('cli.mjs enforces path containment, pre-deletion hash verification, and ato
     writeFileSync(obsoletePath, 'locally modified content\n')
 
     const refused = runCli(['sync', '--into', dirB])
-    assert.equal(refused.status, 1, `${refused.stdout}\n${refused.stderr}`)
+    assert.equal(refused.status, 2, 'a locally modified de-managed file is an input precondition failure (exit 2)')
     assert.match(refused.stderr, /REFUSED:.*obsolete\.mjs.*no longer managed/)
     assert.equal(readFileSync(obsoletePath, 'utf8'), 'locally modified content\n')
   } finally {
@@ -772,11 +781,11 @@ test('cli.mjs enforces path containment, pre-deletion hash verification, and ato
     writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
 
     const checked = runCli(['check', '--into', dirC])
-    assert.equal(checked.status, 1, `${checked.stdout}\n${checked.stderr}`)
+    assert.equal(checked.status, 2, 'an out-of-bounds managed path is corrupt input (exit 2)')
     assert.match(checked.stderr, /REFUSED: managed path escapes consumer root/)
 
     const synced = runCli(['sync', '--into', dirC])
-    assert.equal(synced.status, 1, `${synced.stdout}\n${synced.stderr}`)
+    assert.equal(synced.status, 2, 'an out-of-bounds managed path is corrupt input (exit 2)')
     assert.match(synced.stderr, /REFUSED: managed path escapes consumer root/)
   } finally {
     rmSync(dirC, { recursive: true, force: true })
@@ -788,11 +797,11 @@ test('cli.mjs enforces path containment, pre-deletion hash verification, and ato
     writeFileSync(join(dirD, '.dsh-seam.json'), '{corrupt')
 
     const checked = runCli(['check', '--into', dirD])
-    assert.equal(checked.status, 1, `${checked.stdout}\n${checked.stderr}`)
+    assert.equal(checked.status, 2, 'a corrupt manifest is unreadable input (exit 2)')
     assert.match(checked.stderr, /REFUSED: corrupt \.dsh-seam\.json/)
 
     const synced = runCli(['sync', '--into', dirD])
-    assert.equal(synced.status, 1, `${synced.stdout}\n${synced.stderr}`)
+    assert.equal(synced.status, 2, 'a corrupt manifest is unreadable input (exit 2)')
     assert.match(synced.stderr, /REFUSED: corrupt \.dsh-seam\.json/)
   } finally {
     rmSync(dirD, { recursive: true, force: true })
@@ -804,7 +813,7 @@ test('cli.mjs enforces path containment, pre-deletion hash verification, and ato
   try {
     writeFileSync(join(dirE, '.dsh-seam.json'), JSON.stringify({ source: {}, files: {} }))
     const emptyChecked = runCli(['check', '--into', dirE])
-    assert.equal(emptyChecked.status, 1, `${emptyChecked.stdout}\n${emptyChecked.stderr}`)
+    assert.equal(emptyChecked.status, 2, 'an empty manifest is an incomplete input (exit 2)')
     assert.match(emptyChecked.stderr, /empty \.dsh-seam\.json/)
 
     rmSync(join(dirE, '.dsh-seam.json'))
@@ -1950,11 +1959,12 @@ export function handleEvent(evt: SessionEvent): void {
 `)
     writePackage('gamma', 0) // 非 DSH 插件包：出现在发现表里但永不执行
 
-    // 1) 默认（无 --recursive）：根零耦合 → 透明引导，不代替执行
+    // 1) 默认（无 --recursive）：根零耦合 → 透明引导（0 目标空跑 = 未能完成
+    //    验证，exit 2，绝不冒充绿色），不代替执行
     const guided = spawnSync(process.execPath, [repoCli, 'scan', '--root', monorepo], {
       encoding: 'utf8', timeout: 60_000,
     })
-    assert.equal(guided.status, 0, `${guided.stdout}\n${guided.stderr}`)
+    assert.equal(guided.status, 2, `${guided.stdout}\n${guided.stderr}`)
     assert.match(guided.stdout, /NOTE: this root declares no @deepseek-ai\/\* dependency, but 2 workspace package\(s\) do:/)
     assert.match(guided.stdout, /- packages[\\/]alpha \(2 @deepseek-ai dep\(s\)\)/)
     assert.ok(!existsSync(join(alpha, 'coupling.json')), 'guidance must not execute or write anything')
@@ -2178,7 +2188,7 @@ test('verify refuses a coupling.json stamped with an unknown schema version', as
       timeout: 30_000,
       env: { ...process.env, DSH_SEAM_ROOT: root },
     })
-    assert.equal(fail.status, 1, 'an unknown schema version must refuse to run')
+    assert.equal(fail.status, 2, 'an unknown schema version is an unsupported input (precondition failure, exit 2), not a red verdict')
     assert.match(fail.stdout + fail.stderr, /schema version/i)
 
     // The Level 2 suite path (engine.loadCoupling) enforces the same gate.
@@ -2259,11 +2269,11 @@ export function apply(app: Context): void {
       'a pnpm-only monorepo must not read as an empty workspace')
     assert.match(verified.stdout, /packages[\\/]alpha.*[1-9][0-9]*\/[1-9][0-9]* probes compile clean/)
 
-    // 3) 无 --recursive 时同样给出透明引导
+    // 3) 无 --recursive 时同样给出透明引导（0 目标空跑 → exit 2）
     const guided = spawnSync(process.execPath, [repoCli, 'scan', '--root', monorepo], {
       encoding: 'utf8', timeout: 60_000,
     })
-    assert.equal(guided.status, 0, `${guided.stdout}\n${guided.stderr}`)
+    assert.equal(guided.status, 2, `${guided.stdout}\n${guided.stderr}`)
     assert.match(guided.stdout, /NOTE: this root declares no @deepseek-ai\/\* dependency, but 1 workspace package\(s\) do:/)
   } finally {
     rmSync(monorepo, { recursive: true, force: true })
@@ -2303,5 +2313,543 @@ export function apply(app: Context): void {
     assert.ok(existsSync(join(single, 'coupling.json')))
   } finally {
     rmSync(single, { recursive: true, force: true })
+  }
+})
+
+test('verify --recursive --upstream: the discovery table precedes any network step; an empty discovery is an explicit exit-2 halt', () => {
+  const repoCli = fileURLToPath(new URL('../../../cli.mjs', import.meta.url))
+  if (!existsSync(repoCli)) return
+
+  // 场景 1（todo §6.3）：--upstream 的装配耗时在网络（npm pack）。发现表是
+  // 用户判断「到底发现了哪些包」的唯一依据，迟于网络步骤打印等于没有——
+  // 唯一候选包只声明 cordis（isPlugin 判定成立），闭包却无任何 DSH 系列包，
+  // 装配必在触网前的闭包步显式失败；此时表必须已经在 stdout 上。
+  const monorepo = mkdtempSync(join(tmpdir(), 'dsh-upstream-disc-'))
+  try {
+    writeFileSync(join(monorepo, 'package.json'), JSON.stringify({
+      name: 'fixture-mono', version: '0.0.0', private: true, workspaces: ['packages/*'],
+    }))
+    const cordisDir = join(monorepo, 'node_modules/@deepseek-ai/cordis')
+    mkdirSync(cordisDir, { recursive: true })
+    writeFileSync(join(cordisDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/cordis', version: '4.1.0', types: 'index.d.ts' }))
+    writeFileSync(join(cordisDir, 'index.d.ts'), 'export class Context { logger: { info(msg: string): void } }\n')
+    const alpha = join(monorepo, 'packages/alpha')
+    mkdirSync(join(alpha, 'src'), { recursive: true })
+    writeFileSync(join(alpha, 'package.json'), JSON.stringify({
+      name: 'fixture-alpha', version: '0.0.0', type: 'module', dependencies: { '@deepseek-ai/cordis': '4.1.0' },
+    }))
+    writeFileSync(join(alpha, 'src/plugin.ts'), `
+import type { Context } from '@deepseek-ai/cordis'
+export function apply(app: Context): void {
+  app.logger.info('boot')
+}
+`)
+    const verified = spawnSync(process.execPath, [repoCli, 'verify', '--repo', monorepo, '--recursive', '--upstream', '1.0.0'], {
+      encoding: 'utf8', timeout: 60_000,
+    })
+    const out = `${verified.stdout}\n${verified.stderr}`
+    assert.match(verified.stdout, /packages[\\/]alpha\s+1 @deepseek-ai dep\(s\) -> scan\/verify/,
+      'the discovery table must print before any upstream (network) step can fail')
+    assert.match(out, /no @deepseek-ai\/dsh/, 'the closure failure still names the empty package set')
+    assert.equal(verified.status, 2, 'an assembly halt outside the problem scope is exit 2, not a red verdict')
+
+    // 场景 2：workspaces 声明存在但零候选包——空跑绝不冒充绿色
+    // （三态退出码：0 目标 = 未能完成验证 → 2）。
+    const empty = mkdtempSync(join(tmpdir(), 'dsh-upstream-empty-'))
+    try {
+      writeFileSync(join(empty, 'package.json'), JSON.stringify({
+        name: 'fixture-empty', version: '0.0.0', private: true, workspaces: ['packages/*'],
+      }))
+      const emptyRun = spawnSync(process.execPath, [repoCli, 'verify', '--repo', empty, '--recursive', '--upstream', '1.0.0'], {
+        encoding: 'utf8', timeout: 60_000,
+      })
+      const emptyOut = `${emptyRun.stdout}\n${emptyRun.stderr}`
+      assert.match(emptyRun.stdout, /no workspace packages found/,
+        'the transparent empty-discovery table still prints before halting')
+      assert.equal(emptyRun.status, 2, `0 plugin packages under --recursive is an explicit empty-run halt, got exit ${emptyRun.status}:\n${emptyOut}`)
+    } finally {
+      rmSync(empty, { recursive: true, force: true })
+    }
+  } finally {
+    rmSync(monorepo, { recursive: true, force: true })
+  }
+})
+
+test('a package declared only in optionalDependencies is recorded as declared there (manifest dependency fields are four)', () => {
+  // todo §6.4：analyze 的 MANIFEST_FIELDS 漏 optionalDependencies——optional
+  // 声明的包在 coupling.json 里 declaredIn 为空数组，读起来像「源码引用了
+  // 未声明的包」，与依赖节真相（四个）不符。
+  const root = mkdtempSync(join(tmpdir(), 'dsh-optional-decl-'))
+  try {
+    writeFileSync(join(root, 'package.json'), `${JSON.stringify({
+      name: 'fx-optional-decl', private: true, type: 'module',
+      optionalDependencies: { '@deepseek-ai/dsh-foo': '^2.0.0' },
+    }, null, 2)}\n`)
+    const fooDir = join(root, 'node_modules/@deepseek-ai/dsh-foo')
+    mkdirSync(fooDir, { recursive: true })
+    writeFileSync(join(fooDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-foo', version: '2.0.0', types: 'index.d.ts' }))
+    writeFileSync(join(fooDir, 'index.d.ts'), 'export interface AgentHandle { id: string }\n')
+    mkdirSync(join(root, 'src'), { recursive: true })
+    writeFileSync(join(root, 'src/index.ts'),
+      "import type { AgentHandle } from '@deepseek-ai/dsh-foo'\n"
+      + 'export function render(handle: AgentHandle): string { return handle.id }\n')
+    const scanned = runScript(['--write'], root)
+    assert.equal(scanned.status, 0, `${scanned.stdout}\n${scanned.stderr}`)
+    const coupling = JSON.parse(readFileSync(join(root, 'coupling.json'), 'utf8')) as {
+      packages: Record<string, { declaredIn: string[] }>
+    }
+    assert.deepEqual(coupling.packages['@deepseek-ai/dsh-foo']?.declaredIn, ['optionalDependencies'],
+      'optional-only declarations must be recorded in declaredIn, not read as undeclared')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// ---- D6 取舍②形态 1：原生类型断言判别（`(event.type as string) === 'private/a'`） ----
+//
+// 判别字段读经括号化 as 断言降到原生类型（string 等）后，此前既不进
+// discriminants（宽化面上无强类型探针——那会伪造通过）也不进 implicitSuspects
+// （isWidenedCastRead 排除了原始形态断言）——0 suspect、0 discriminant、
+// 0 fieldPath，--check 静默通过，判别契约断裂只能靠线上事故发现。
+
+test('native-type assertion discriminants land in the suspect list, never as typed probes', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-native-cast-'))
+  try {
+    writeFileSync(join(root, 'package.json'), `${JSON.stringify({
+      name: 'fx-native-cast', private: true, type: 'module',
+      devDependencies: { '@deepseek-ai/dsh-demo': '0.1.0' },
+    }, null, 2)}\n`)
+    const demoDir = join(root, 'node_modules/@deepseek-ai/dsh-demo')
+    mkdirSync(demoDir, { recursive: true })
+    writeFileSync(join(demoDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-demo', version: '0.1.0', types: 'index.d.ts' }))
+    writeFileSync(join(demoDir, 'index.d.ts'), `
+export class Context {
+  on(event: 'demo/event', callback: (payload: unknown) => void): void
+}
+`)
+    mkdirSync(join(root, 'src'), { recursive: true })
+    writeFileSync(join(root, 'src/plugin.ts'), `
+import type { Context } from '@deepseek-ai/dsh-demo'
+
+export function apply(ctx: Context): void {
+  ctx.on('demo/event', (event) => {
+    if ((event.type as string) === 'private/a') { void 1 }
+    if ((event.type as string) !== 'private/b') { void 2 }
+    if ((event.type as string) == 'private/c') { void 3 }
+    if ((event.type as string) != 'private/e') { void 5 }
+    switch (event.type as string) {
+      case 'private/d': void 4
+    }
+  })
+}
+`)
+    // 强类型判别/字段探针禁入：宽化读不合成 typed probes。
+    const scanned = runScript(['--json'], root)
+    assert.equal(scanned.status, 0, `scanner failed:\n${scanned.stdout}\n${scanned.stderr}`)
+    const coupling = JSON.parse(scanned.stdout) as {
+      discriminants: Record<string, Record<string, unknown>>
+      fieldPaths: Record<string, Record<string, unknown>>
+    }
+    assert.deepEqual(coupling.discriminants, {},
+      'native-cast discriminant reads must not synthesize typed discriminant probes')
+    assert.ok(coupling.fieldPaths['@deepseek-ai/dsh-demo']?.['type'] === undefined,
+      'native-cast discriminant reads must not synthesize typed field probes')
+
+    // 登记面（Level 2，空清单）：四种相等运算符与 switch case 全部具名列出并判红。
+    mkdirSync(join(root, 'tests/contracts'), { recursive: true })
+    writeFileSync(join(root, 'tests/contracts/implicit-seams.ts'), EMPTY_REGISTRY)
+    assert.equal(runScript(['--write'], root).status, 0, 'fixture must scan cleanly first')
+    const checked = runScript(['--check'], root)
+    const output = `${checked.stdout}\n${checked.stderr}`
+    assert.equal(checked.status, 1, `unacknowledged native-cast suspects must fail --check:\n${output}`)
+    assert.match(output, /unacknowledged implicit-contract suspect/)
+    for (const literal of ['private/a', 'private/b', 'private/c', 'private/d', 'private/e']) {
+      assert.match(output, new RegExp(`as string.*===.*'${literal}'|'${literal}'`),
+        `the native-cast comparison against '${literal}' must be named`)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// ---- D7：三态退出码收敛（analyze-dsh-coupling.mjs） ----
+//
+// 问题空间外的 halt（用法错误 / 契约文件缺失·损坏·schema 不支持 / 清单
+// 损坏 / 编译器环境失守）一律 exit 2；exit 1 只保留给「契约合法可读、
+// 与当前源码比对判红」的问题空间内裁决。
+
+test('usage errors exit 2: unknown arguments and mutually exclusive modes', () => {
+  const root = fixtureRoot(EMPTY_REGISTRY)
+  try {
+    const unknown = runScript(['--frobnicate'], root)
+    assert.equal(unknown.status, 2, 'an unknown argument is a usage error, not a verdict')
+    assert.match(unknown.stderr, /unknown argument/)
+    const modes = runScript(['--write', '--json'], root)
+    assert.equal(modes.status, 2, 'mutually exclusive modes are a usage error')
+    assert.match(modes.stderr, /mutually exclusive/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('--check exits 2 when coupling.json is missing, corrupt, not a contract object, or an unsupported schema', () => {
+  const root = fixtureRoot('')
+  try {
+    const missing = runScript(['--check'], root)
+    assert.equal(missing.status, 2, 'a missing contract is a precondition failure, not a red verdict')
+    assert.match(missing.stderr, /coupling\.json/)
+
+    writeFileSync(join(root, 'coupling.json'), '{ not json')
+    const corrupt = runScript(['--check'], root)
+    assert.equal(corrupt.status, 2, 'a corrupt contract must not be parsed into a verdict')
+    assert.match(corrupt.stderr, /coupling\.json/)
+
+    for (const [label, content] of [
+      ['null', 'null'],
+      ['an array', '[]'],
+      ['a scalar', '"nope"'],
+      ['missing fieldPaths', '{"schemaVersion": 1}'],
+    ] as const) {
+      writeFileSync(join(root, 'coupling.json'), content)
+      const invalid = runScript(['--check'], root)
+      assert.equal(invalid.status, 2, `coupling.json being ${label} is a precondition failure (exit 2)`)
+      assert.match(invalid.stderr, /coupling\.json/)
+    }
+
+    writeFileSync(join(root, 'coupling.json'), JSON.stringify({
+      schemaVersion: 99,
+      packages: {}, fieldPaths: {}, discriminants: {},
+      srcHooks: [], testHooks: [], ctxAccesses: {}, injectedServices: [],
+    }))
+    const unsupported = runScript(['--check'], root)
+    assert.equal(unsupported.status, 2, 'an unsupported schema version halts before any comparison')
+    assert.match(unsupported.stderr, /schema/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('--write refuses to overwrite corrupt, non-contract, or schema-mismatched coupling.json (exit 2, nothing written)', () => {
+  const root = fixtureRoot('')
+  try {
+    const refusals = [
+      ['corrupt JSON', '{ not json'],
+      ['an array', '[]'],
+      ['null', 'null'],
+      ['a number', '42'],
+    ] as const
+    for (const [label, content] of refusals) {
+      writeFileSync(join(root, 'coupling.json'), content)
+      const refused = runScript(['--write'], root)
+      assert.equal(refused.status, 2, `--write over an existing coupling.json that is ${label} must refuse (exit 2)`)
+      assert.match(refused.stderr, /refus|coupling\.json/i)
+      assert.equal(readFileSync(join(root, 'coupling.json'), 'utf8'), content,
+        `the refusal must leave the ${label} file byte-identical`)
+    }
+
+    // P1-2 / B10 对称拒绝：磁盘上的高版本 schemaVersion: 99 可能是更新工具
+    //（或未来 dsh-seam）的产物——本工具不能读懂它，更不能覆写它。
+    writeFileSync(join(root, 'coupling.json'), JSON.stringify({
+      schemaVersion: 99,
+      packages: {}, fieldPaths: {}, discriminants: {},
+      srcHooks: [], testHooks: [], ctxAccesses: {}, injectedServices: [],
+    }))
+    const mismatched = runScript(['--write'], root)
+    assert.equal(mismatched.status, 2, 'a numeric foreign schemaVersion must not be silently restamped')
+    assert.match(mismatched.stderr, /schema/)
+    assert.match(readFileSync(join(root, 'coupling.json'), 'utf8'), /"schemaVersion":\s*99/,
+      'the refused overwrite must leave the foreign-version file byte-identical')
+
+    // 对照组：无 schemaVersion 的 legacy 文件照旧补戳（既有语义不回退）。
+    rmSync(join(root, 'coupling.json'))
+    const first = runScript(['--write'], root)
+    assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`)
+    const stamped = JSON.parse(readFileSync(join(root, 'coupling.json'), 'utf8')) as { schemaVersion?: number }
+    assert.equal(stamped.schemaVersion, 1, 'a fresh write records the supported schema version')
+    writeFileSync(join(root, 'coupling.json'), JSON.stringify({ ...stamped, schemaVersion: undefined }))
+    const legacy = runScript(['--write'], root)
+    assert.equal(legacy.status, 0, `a legacy (unstamped) contract must be restamped, not refused:\n${legacy.stdout}\n${legacy.stderr}`)
+    const restamped = JSON.parse(readFileSync(join(root, 'coupling.json'), 'utf8')) as { schemaVersion?: number }
+    assert.equal(restamped.schemaVersion, 1, 'the restamp records the supported schema version')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a missing or corrupt package.json exits 2 instead of silently degrading to {}', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-manifest-guard-'))
+  try {
+    mkdirSync(join(root, 'src'), { recursive: true })
+    writeFileSync(join(root, 'src/index.ts'), 'export const x = 1\n')
+    const missing = runScript(['--json'], root)
+    assert.equal(missing.status, 2, 'a missing manifest is a precondition failure, not an empty scan')
+    assert.match(missing.stderr, /package\.json/)
+
+    writeFileSync(join(root, 'package.json'), '{ broken')
+    const corrupt = runScript(['--json'], root)
+    assert.equal(corrupt.status, 2, 'a corrupt manifest must not surface as a raw SyntaxError crash')
+    assert.match(corrupt.stderr, /package\.json/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('an unresolvable typescript exits 2 naming the resolution failure', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-no-typescript-'))
+  let isolated: string | undefined
+  try {
+    mkdirSync(join(root, 'src'), { recursive: true })
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'fx-no-ts', private: true, type: 'module' }))
+    writeFileSync(join(root, 'src/index.ts'), 'export const x = 1\n')
+    // 复制脚本到与任何 node_modules 完全隔离的目录：三个解析锚点
+    //（脚本位置 / 仓库根 / cwd）全部落空 → 显式 exit 2 而非裸栈崩溃。
+    isolated = mkdtempSync(join(tmpdir(), 'dsh-no-typescript-script-'))
+    copyFileSync(SCRIPT, join(isolated, 'analyze-dsh-coupling.mjs'))
+    const env = { ...process.env, DSH_SEAM_ROOT: root }
+    delete (env as Record<string, string | undefined>).NODE_PATH
+    const result = spawnSync(process.execPath, [join(isolated, 'analyze-dsh-coupling.mjs'), '--json'], {
+      encoding: 'utf8', timeout: 60_000, cwd: root, env,
+    })
+    assert.equal(result.status, 2, 'an unresolvable compiler is an environment failure (exit 2):\n'
+      + `${result.stdout}\n${result.stderr}`)
+    assert.match(result.stderr, /typescript/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+    if (isolated !== undefined) rmSync(isolated, { recursive: true, force: true })
+  }
+})
+
+test('scan --json stamps the same provenance header as --write (B4)', () => {
+  const root = fixtureRoot('')
+  try {
+    const out = runScript(['--json'], root)
+    assert.equal(out.status, 0, `${out.stdout}\n${out.stderr}`)
+    const doc = JSON.parse(out.stdout) as {
+      schemaVersion?: number
+      generator?: { dshSeam?: string; typescript?: string }
+      generatedAt?: string
+      packages?: unknown
+    }
+    assert.equal(doc.schemaVersion, 1, '--json must carry the schema version header')
+    assert.equal(typeof doc.generator?.dshSeam, 'string', 'generator.dshSeam is stamped')
+    assert.ok((doc.generator?.dshSeam ?? '').length > 0, 'generator.dshSeam is non-empty')
+    assert.match(doc.generator?.typescript ?? '', /^\d/, 'generator.typescript names the compiler version')
+    assert.ok(typeof doc.generatedAt === 'string' && !Number.isNaN(Date.parse(doc.generatedAt)),
+      'generatedAt is an ISO timestamp')
+    assert.ok(doc.packages !== undefined, 'the contract body still follows the header')
+
+    // 头部与 --write 落盘同构：剔除元数据键后两者必须是同一份契约体。
+    const writtenRun = runScript(['--write'], root)
+    assert.equal(writtenRun.status, 0, `${writtenRun.stdout}\n${writtenRun.stderr}`)
+    const written = JSON.parse(readFileSync(join(root, 'coupling.json'), 'utf8')) as Record<string, unknown>
+    const strip = (doc: Record<string, unknown>): Record<string, unknown> =>
+      Object.fromEntries(Object.entries(doc).filter(([key]) => !['schemaVersion', 'generator', 'generatedAt'].includes(key)))
+    assert.deepEqual(strip(doc), strip(written),
+      '--json and the written coupling.json must project the same contract body')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// ---- D6 B6：`$` 前缀标识符的注解归属 -----------------------------------------
+//
+// `$` 是正则元字符（行尾锚）且不属于 `\w`：`\b$Event\b` 对 `$Event` 注解永不
+// 命中（字段读取与判别探针整体丢归属）；反向 `\bEvent\b` 又会误中 `$Event`
+//（不同标识符，归属到错误的包）。修复 = 元字符转义 + 显式 JS 标识符字符类
+// 边界 `(?<![A-Za-z0-9_$])name(?![A-Za-z0-9_$])`。
+
+test('B6: $-prefixed import names keep — and do not steal — annotation attribution', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-b6-dollar-'))
+  try {
+    writeFileSync(join(root, 'package.json'), `${JSON.stringify({
+      name: 'fx-b6-dollar', private: true, type: 'module',
+      devDependencies: { '@deepseek-ai/dsh-demo': '0.1.0', '@deepseek-ai/dsh-other': '0.1.0' },
+    }, null, 2)}\n`)
+    for (const [specifier, dts] of [
+      ['@deepseek-ai/dsh-demo', 'export interface $Event { type: string }\n'
+        + 'export class Context {\n'
+        + "  on(event: 'demo/event', callback: (payload: $Event) => void): void\n"
+        + '}\n'],
+      ['@deepseek-ai/dsh-other', 'export interface Event { kind: string }\n'],
+    ] as const) {
+      const dir = join(root, 'node_modules', specifier)
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: specifier, version: '0.1.0', types: 'index.d.ts' }))
+      writeFileSync(join(dir, 'index.d.ts'), dts)
+    }
+    mkdirSync(join(root, 'src'), { recursive: true })
+    writeFileSync(join(root, 'src/plugin.ts'), `
+import type { Context, $Event } from '@deepseek-ai/dsh-demo'
+import type { Event } from '@deepseek-ai/dsh-other'
+
+export function apply(ctx: Context): void {
+  ctx.on('demo/event', (payload: $Event) => {
+    if (payload.type === 'demo/call') { void payload.type }
+  })
+}
+
+export function control(value: Event): string {
+  return value.kind
+}
+`)
+    const scanned = runScript(['--json'], root)
+    assert.equal(scanned.status, 0, `scanner failed:\n${scanned.stdout}\n${scanned.stderr}`)
+    const coupling = JSON.parse(scanned.stdout) as {
+      fieldPaths: Record<string, Record<string, { rootType: string }>>
+      discriminants: Record<string, Record<string, string[]>>
+    }
+    const demoType = coupling.fieldPaths['@deepseek-ai/dsh-demo']?.['type']
+    assert.ok(demoType !== undefined,
+      'a read under a $-named annotation must keep its package attribution (B6):\n'
+      + JSON.stringify(coupling.fieldPaths))
+    assert.equal(demoType.rootType, '$Event', 'the rootType keeps the $-named imported type itself')
+    assert.deepEqual(coupling.discriminants['@deepseek-ai/dsh-demo']?.['type'], ['demo/call'],
+      'the typed discriminant probe is attributed to the package that declared $Event')
+    assert.ok(coupling.fieldPaths['@deepseek-ai/dsh-other']?.['kind'] !== undefined,
+      'plain-name annotations keep working (control)')
+    assert.equal(coupling.fieldPaths['@deepseek-ai/dsh-other']?.['type'], undefined,
+      'a plain name must not cross-hit a $-prefixed annotation (the old \\bEvent\\b would match "$Event")')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// ---- D6 取舍②形态 2/3：`: any` 局部宽化与带注解解构的 L0 判别读 ---------------
+//
+// `const kind: any = event.type; kind === 'private/a'` 与 `const { type }:
+// { type: string } = event; type === 'private/b'` 此前既不进 discriminants
+//（宽化面上合成强类型探针会伪造通过）也不进 implicitSuspects——判别契约
+// 断裂零记录，--check 静默通过。处置：进登记面（suspects 判红），不生成
+// 强类型探针。
+
+test('any-annotated local and annotated-destructuring discriminants are suspects, never typed probes', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-widened-local-'))
+  try {
+    writeFileSync(join(root, 'package.json'), `${JSON.stringify({
+      name: 'fx-widened-local', private: true, type: 'module',
+      devDependencies: { '@deepseek-ai/dsh-demo': '0.1.0' },
+    }, null, 2)}\n`)
+    const demoDir = join(root, 'node_modules/@deepseek-ai/dsh-demo')
+    mkdirSync(demoDir, { recursive: true })
+    writeFileSync(join(demoDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-demo', version: '0.1.0', types: 'index.d.ts' }))
+    writeFileSync(join(demoDir, 'index.d.ts'), `
+export class Context {
+  on(event: 'demo/event', callback: (payload: unknown) => void): void
+}
+`)
+    mkdirSync(join(root, 'src'), { recursive: true })
+    writeFileSync(join(root, 'src/plugin.ts'), `
+import type { Context } from '@deepseek-ai/dsh-demo'
+
+export function apply(ctx: Context): void {
+  ctx.on('demo/event', (event) => {
+    const kind: any = event.type
+    if (kind === 'private/a') { void 1 }
+    const { type }: { type: string } = event
+    if (type === 'private/b') { void 2 }
+  })
+}
+`)
+    // 强类型判别/字段探针禁入：宽化局部不合成 typed probes。
+    const scanned = runScript(['--json'], root)
+    assert.equal(scanned.status, 0, `scanner failed:\n${scanned.stdout}\n${scanned.stderr}`)
+    const coupling = JSON.parse(scanned.stdout) as {
+      discriminants: Record<string, Record<string, unknown>>
+      fieldPaths: Record<string, Record<string, unknown>>
+    }
+    assert.deepEqual(coupling.discriminants, {},
+      'widened local/destructured discriminants must not synthesize typed discriminant probes')
+    for (const key of ['@deepseek-ai/dsh-demo', 'event:demo/event']) {
+      assert.ok(coupling.fieldPaths[key]?.['type'] === undefined,
+        `widened local/destructured discriminants must not synthesize typed field probes (${key})`)
+    }
+
+    // 登记面（Level 2，空清单）：两条形态具名列出并判红。
+    mkdirSync(join(root, 'tests/contracts'), { recursive: true })
+    writeFileSync(join(root, 'tests/contracts/implicit-seams.ts'), EMPTY_REGISTRY)
+    assert.equal(runScript(['--write'], root).status, 0, 'fixture must scan cleanly first')
+    const checked = runScript(['--check'], root)
+    const output = `${checked.stdout}\n${checked.stderr}`
+    assert.equal(checked.status, 1, `unacknowledged widened-local suspects must fail --check:\n${output}`)
+    assert.match(output, /unacknowledged implicit-contract suspect/)
+    assert.match(output, /kind === 'private\/a'/, 'form 2: the any-annotated local discriminant is named')
+    assert.match(output, /type === 'private\/b'/, 'form 3: the annotated-destructuring discriminant is named')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('implicit-seams.ts matches suspects by function name and AST expression feature without binding line numbers (design.md §2.3.2)', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-fn-expr-ack-'))
+  try {
+    writeFileSync(join(root, 'package.json'), `${JSON.stringify({
+      name: 'fx-fn-expr-ack', private: true, type: 'module',
+    }, null, 2)}\n`)
+    mkdirSync(join(root, 'src'), { recursive: true })
+    mkdirSync(join(root, 'tests/contracts'), { recursive: true })
+    const body = `
+import type { Context } from '@deepseek-ai/cordis'
+
+export function apply(ctx: Context): void {
+  const raw = JSON.parse('{}')
+  void raw.secretField
+}
+
+export function helper(ctx: Context): void {
+  const payload = JSON.parse('{}')
+  void (payload as { token?: string }).token
+}
+`
+    writeFileSync(join(root, 'src/plugin.ts'), body)
+    // 使用「文件#函数名:表达式特征」与结构化对象 { file, fn, expr } 两种非行号认领语法
+    writeFileSync(join(root, 'tests/contracts/implicit-seams.ts'), `
+export const IMPLICIT_SEAMS = [
+  {
+    id: 'apply-raw-secret',
+    description: 'acknowledge raw.secretField inside apply by function + expression feature',
+    usedAt: 'src/plugin.ts#apply',
+    auditSection: '§1',
+    probe: 'runtime test',
+    acknowledged: ['src/plugin.ts#apply:raw.secretField'],
+  },
+  {
+    id: 'helper-cast-token',
+    description: 'acknowledge cast inside helper by structured function + expression feature',
+    usedAt: 'src/plugin.ts#helper',
+    auditSection: '§2',
+    probe: 'runtime test',
+    acknowledged: [{ file: 'src/plugin.ts', fn: 'helper', expr: 'token' }],
+  },
+]
+`)
+    assert.equal(runScript(['--write'], root).status, 0)
+    const checked1 = runScript(['--check'], root)
+    assert.equal(checked1.status, 0, `function+expression acknowledgement must pass --check:\n${checked1.stdout}\n${checked1.stderr}`)
+
+    // 在文件顶部插入 20 行空行/注释导致行号大幅偏移后，无需修改 implicit-seams.ts 仍应稳定匹配通过
+    const shifted = `${'// padding line\n'.repeat(20)}${body}`
+    writeFileSync(join(root, 'src/plugin.ts'), shifted)
+    assert.equal(runScript(['--write'], root).status, 0)
+    const checkedShifted = runScript(['--check'], root)
+    assert.equal(checkedShifted.status, 0,
+      `line-shift must not break function+expression acknowledgement:\n${checkedShifted.stdout}\n${checkedShifted.stderr}`)
+
+    // 反例：若将认领的函数名改为另一个函数 wrongFn，则嫌疑必须失配并报错 exit 1
+    writeFileSync(join(root, 'tests/contracts/implicit-seams.ts'), `
+export const IMPLICIT_SEAMS = [
+  {
+    id: 'apply-raw-secret',
+    description: 'wrong function name must not match',
+    usedAt: 'src/plugin.ts#wrongFn',
+    auditSection: '§1',
+    probe: 'runtime test',
+    acknowledged: ['src/plugin.ts#wrongFn:raw.secretField'],
+  },
+]
+`)
+    const checkedWrongFn = runScript(['--check'], root)
+    assert.equal(checkedWrongFn.status, 1, 'mismatched function name must not acknowledge the suspect')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })

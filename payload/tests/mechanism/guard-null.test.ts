@@ -204,3 +204,48 @@ test('tradeoff-1 lock: a strict undefined guard is replayed strictly (never loos
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('TypeChecker control-flow narrowing (design.md §2.2.2): type predicates, aliased conditions, and in/typeof guards synthesize exact guards', () => {
+  // 纯 AST 白名单无法识别自定义类型谓词 `isSession(x)`、TS 4.4 布尔别名条件
+  // `const hasLogger = ctx.logger !== undefined; if (hasLogger)` 以及 `typeof` / `in`
+  // 复合收窄；接入 ts.Program + TypeChecker（checker.getTypeAtLocation）后，
+  // 扫描器对比访问点收窄后类型与声明类型，自动提取等强守卫并降级别名捕获点非空钉。
+  const source = [
+    "import type { Context, Session } from '@deepseek-ai/cordis'",
+    '',
+    'function isLiveSession(s: Session | null): s is Session {',
+    '  return s !== null',
+    '}',
+    '',
+    'export function viaTypePredicate(ctx: Context): string {',
+    '  if (isLiveSession(ctx.session)) {',
+    '    return ctx.session.id',
+    '  }',
+    '  return "none"',
+    '}',
+    '',
+    'export function viaAliasedCondition(ctx: Context): void {',
+    '  const logger = ctx.logger',
+    '  const hasLogger = logger !== undefined',
+    '  if (hasLogger) {',
+    '    logger.info("aliased")',
+    '  }',
+    '}',
+    '',
+  ].join('\n')
+  const root = writeFixture('Logger | undefined', 'Session | null', source)
+  try {
+    const scanned = run(ANALYZE, root, ['--write'])
+    assert.equal(scanned.status, 0, `scan failed:\n${scanned.stdout}\n${scanned.stderr}`)
+    assert.ok(kindsOf(root, 'session.id').includes('definedNull'),
+      'custom type predicate `s is Session` on `Session | null` must synthesize definedNull via TypeChecker')
+    assert.ok(kindsOf(root, 'logger.info').includes('definedUndefined'),
+      'TS 4.4 aliased condition `const hasLogger = ctx.logger !== undefined; if (hasLogger)` must synthesize definedUndefined via TypeChecker')
+
+    const verified = run(VERIFY, root)
+    assert.equal(verified.status, 0,
+      `TypeChecker-narrowed accesses must verify green without false-positive TS2322:\n${verified.stdout}\n${verified.stderr}`)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
