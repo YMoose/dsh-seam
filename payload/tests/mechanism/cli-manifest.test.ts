@@ -16,7 +16,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -169,7 +169,7 @@ test('sync refuses loudly when no commit can be resolved (never writes unknown)'
     cpSync(repoPayload, join(source, 'payload'), { recursive: true })
     writeFileSync(join(source, 'package.json'), JSON.stringify({ name: 'dsh-seam', version: '0.0.0', type: 'module' }))
     const failed = runCli(repoCli, ['sync', '--into', consumer, '--source', source], source)
-    assert.equal(failed.status, 1, 'sync must fail when the source commit cannot be resolved')
+    assert.equal(failed.status, 2, 'sync must fail as exit 2 when the source commit cannot be resolved (precondition, not a verdict)')
     assert.match(failed.out, /commit|ref/i)
     assert.equal(existsSync(join(consumer, '.dsh-seam.json')), false, 'no manifest may be written on failure')
   } finally {
@@ -232,7 +232,7 @@ test('outdated reports upstream state via ls-remote and never blocks (decision 7
     assert.equal(stale.status, 0, stale.out)
     assert.match(stale.out, /moved|behind|update/i)
     assert.match(stale.out, /v0\.3\.0/)
-    assert.ok(!/latest tag snapshot/.test(stale.out), 'non-semver tags must not be treated as versions')
+    assert.ok(!/latest tag: snapshot/.test(stale.out), 'non-semver tags must not be treated as versions')
 
     // 上游不可达：只提示跳过，exit 0（advisory 不具备阻断权力）
     const manifestPath = join(consumer, '.dsh-seam.json')
@@ -243,15 +243,133 @@ test('outdated reports upstream state via ls-remote and never blocks (decision 7
     assert.equal(unreachable.status, 0, unreachable.out)
     assert.match(unreachable.out, /skip/i)
 
-    // 无清单：用法错误才允许非零退出
+    // 无清单：用法错误/前置失守按三态退出码判 exit 2
     const empty = mkdtempSync(join(tmpdir(), 'dsh-empty-'))
     try {
       const usage = runCli(cli, ['outdated'], empty)
-      assert.equal(usage.status, 1)
+      assert.equal(usage.status, 2, 'a missing manifest is a precondition failure (exit 2), not an in-scope verdict')
     } finally {
       rmSync(empty, { recursive: true, force: true })
     }
   } finally {
     for (const dir of [source, consumer, cliOnly, bare]) rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// 三态退出码（AGENTS「信号源归因」）：用法/输入/前置失守 = 问题空间外 → exit 2；
+// check 比对出的受管文件漂移/缺失才是问题空间内的判红 → exit 1（上方用例已锁）。
+test('usage errors and corrupt/escaping/empty manifests fail as exit 2 (preconditions, not verdicts)', () => {
+  if (!existsSync(repoCli) || !existsSync(repoPayload)) return
+  // 用法错误：check 只接受 --into；未知顶层命令同样是用法错误
+  const usageDir = mkdtempSync(join(tmpdir(), 'dsh-usage-'))
+  try {
+    const badOption = runCli(repoCli, ['check', '--into', usageDir, '--bogus'], usageDir)
+    assert.equal(badOption.status, 2, 'an unknown option is a usage error (exit 2)')
+    assert.match(badOption.out, /unknown option/)
+    const badCommand = runCli(repoCli, ['frobnicate'], usageDir)
+    assert.equal(badCommand.status, 2, 'an unknown command is a usage error (exit 2)')
+  } finally {
+    rmSync(usageDir, { recursive: true, force: true })
+  }
+
+  const consumer = mkdtempSync(join(tmpdir(), 'dsh-gates-'))
+  const manifestPath = join(consumer, '.dsh-seam.json')
+  const writeManifest = (manifest: unknown) => writeFileSync(manifestPath, typeof manifest === 'string' ? manifest : `${JSON.stringify(manifest, null, 2)}\n`)
+  try {
+    // 损坏 JSON：输入失守，fail closed 而非触发全新安装
+    writeManifest('{corrupt')
+    const corrupt = runCli(repoCli, ['check', '--into', consumer], consumer)
+    assert.equal(corrupt.status, 2, 'a corrupt manifest is a precondition failure (exit 2)')
+    assert.match(corrupt.out, /REFUSED: corrupt \.dsh-seam\.json/)
+
+    // 结构非法（files 非对象）
+    writeManifest({ source: {}, files: [] })
+    const malformed = runCli(repoCli, ['check', '--into', consumer], consumer)
+    assert.equal(malformed.status, 2, 'a malformed manifest is a precondition failure (exit 2)')
+    assert.match(malformed.out, /expected a JSON object with a "files" map/)
+
+    // files 为空：0 受管目标 = 未能完成检查
+    writeManifest({ source: {}, files: {} })
+    const emptyFiles = runCli(repoCli, ['check', '--into', consumer], consumer)
+    assert.equal(emptyFiles.status, 2, 'an empty files map is an empty run (exit 2), never a hollow green')
+    assert.match(emptyFiles.out, /empty \.dsh-seam\.json/)
+
+    // 受管路径越界：绝不触碰消费仓根之外
+    writeManifest({ source: {}, files: { '../escape.txt': '0'.repeat(64) } })
+    const escaped = runCli(repoCli, ['check', '--into', consumer], consumer)
+    assert.equal(escaped.status, 2, 'a path-escaping manifest entry is a precondition failure (exit 2)')
+    assert.match(escaped.out, /REFUSED: managed path escapes consumer root/)
+  } finally {
+    rmSync(consumer, { recursive: true, force: true })
+  }
+})
+
+test('sync refuses to overwrite locally modified managed files (exit 2, manifest untouched)', () => {
+  if (!existsSync(repoCli) || !existsSync(repoPayload)) return
+  const { source, bare } = buildSourceRepo('https://github.com/example/dsh-seam-fixture.git')
+  const consumer = mkdtempSync(join(tmpdir(), 'dsh-consumer-'))
+  try {
+    assert.equal(runCli(repoCli, ['sync', '--into', consumer, '--source', source], source).status, 0)
+    const manifestPath = join(consumer, '.dsh-seam.json')
+    const manifestBefore = readFileSync(manifestPath, 'utf8')
+    const driftedPath = join(consumer, 'scripts/verify-coupling.mjs')
+    const original = readFileSync(driftedPath, 'utf8')
+    writeFileSync(driftedPath, `${original}\n// local edit\n`)
+
+    const refused = runCli(repoCli, ['sync', '--into', consumer, '--source', source], source)
+    assert.equal(refused.status, 2, 'refusing to overwrite local modifications is a precondition halt (exit 2), not an in-scope verdict')
+    assert.match(refused.out, /REFUSED:.*locally modified/)
+    assert.equal(readFileSync(driftedPath, 'utf8'), `${original}\n// local edit\n`, 'the local edit must survive untouched')
+    assert.equal(readFileSync(manifestPath, 'utf8'), manifestBefore, 'a refused sync must not rewrite the manifest')
+  } finally {
+    for (const dir of [source, consumer, bare]) rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// verify --upstream 的 manifest 注入模块 registry 门（design 2.8）：纯注入
+// 形态（零 lockstep 包 + client.inject 声明）只做存在性检查，用受控 PATH 的
+// 假 npm 离线锁三态归因——E404 是 registry 的「不存在」判定（问题空间内，
+// exit 1）；npm 缺失/网络故障是「什么都没查成」（问题空间外，exit 2）。
+test('verify --upstream inject gate: E404 exits 1 (registry verdict), npm/network failure exits 2', () => {
+  if (!existsSync(repoCli)) return
+  const repo = mkdtempSync(join(tmpdir(), 'dsh-inject-cli-'))
+  const bin = mkdtempSync(join(tmpdir(), 'dsh-inject-bin-'))
+  try {
+    writeFileSync(join(repo, 'package.json'), `${JSON.stringify({
+      name: 'fx-inject-cli', private: true, type: 'module',
+      dsh: { client: { inject: ['@deepseek-ai/dsh-client-fx'] } },
+    })}\n`)
+    mkdirSync(join(repo, 'src'), { recursive: true })
+    writeFileSync(join(repo, 'src', 'index.ts'), 'export const x = 1\n')
+
+    const runVerify = (env: Record<string, string>) => {
+      const result = spawnSync(process.execPath, [repoCli, 'verify', '--repo', repo, '--upstream', '1.0.0'], {
+        encoding: 'utf8', timeout: 60_000, env: { ...process.env, ...env },
+      })
+      return { status: result.status, out: `${result.stdout ?? ''}\n${result.stderr ?? ''}` }
+    }
+
+    // E404（上游删包/改名）：registry 的明确判定 → exit 1
+    writeFileSync(join(bin, 'npm'), '#!/bin/sh\necho "npm error code E404" >&2\nexit 1\n')
+    chmodSync(join(bin, 'npm'), 0o755)
+    const notFound = runVerify({ PATH: `${bin}:${process.env.PATH ?? ''}` })
+    assert.equal(notFound.status, 1, `E404 is an in-scope registry verdict (exit 1):\n${notFound.out}`)
+    assert.match(notFound.out, /not found on the npm registry/)
+    assert.match(notFound.out, /rename|unpublish/i)
+
+    // npm 缺失（PATH 摘除，shell 127）：环境失守，什么都没查成 → exit 2
+    const noNpm = runVerify({ PATH: '/nonexistent-dsh-seam-bin' })
+    assert.equal(noNpm.status, 2, `a missing npm is an environment failure (exit 2):\n${noNpm.out}`)
+    assert.match(noNpm.out, /cannot run npm/)
+    assert.doesNotMatch(noNpm.out, /not found on the npm registry/, 'an environment failure must not read as a registry verdict')
+
+    // 网络故障（非 404 的 npm 非零退出）：同样什么都没查成 → exit 2
+    writeFileSync(join(bin, 'npm'), '#!/bin/sh\necho "npm error code ETIMEDOUT" >&2\nexit 1\n')
+    const network = runVerify({ PATH: `${bin}:${process.env.PATH ?? ''}` })
+    assert.equal(network.status, 2, `a network failure is an environment failure (exit 2):\n${network.out}`)
+    assert.match(network.out, /cannot query/)
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+    rmSync(bin, { recursive: true, force: true })
   }
 })

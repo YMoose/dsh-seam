@@ -173,11 +173,17 @@ function probeAdopted(repo, cli, level) {
     failures.push(`${name} [scan --check]: exit=${check.status} ${check.out.slice(0, 200)}`)
   }
 
-  // 3. verify：结果为观测（borrowed/exempt 属正常放行；第三方红脸不判失败）
+  // 3. verify：结果为观测（borrowed/exempt 属正常放行；第三方红脸不判失败）。
+  //    三态退出码分流：exit 1 = 问题空间内的兼容性红脸（观测）；exit 2 = 装配/
+  //    环境前置失守（无 npm、网络故障、0 目标空跑）——巡检自身没能完成，硬失败。
   const verified = run(cli, ['verify', '--repo', repo])
   const verifyLine = (verified.out.match(/^[^\n]*probes[^\n]*$/gm) ?? [])
     .map(line => line.replace(/^[^:]*:\s*/, '').trim()).join(' | ') || '(no probes line)'
-  if (verified.status !== 0) notes.push(`verify exit=${verified.status}（观测）`)
+  if (verified.status === 2) {
+    failures.push(`${name} [verify]: exit=2（前置失守：装配/npm/网络或 0 目标空跑，非契约观测） ${verified.out.slice(0, 200)}`)
+  } else if (verified.status !== 0) {
+    notes.push(`verify exit=${verified.status}（观测）`)
+  }
 
   // 4. Level 2 专属：受管清单在案 + 离线完整性门禁 + 上游 staleness 提示
   let level2 = ''
@@ -206,20 +212,30 @@ function probeAdopted(repo, cli, level) {
 function probeUnadopted(repo, cli) {
   const name = repo.split('/').pop()
   const deps = hasDshDeps(repo)
-  const recursive = deps && workspacePluginDirs(repo).length > 0
   const failures = []
   const notes = []
 
+  // 巡检层前置记 skip（三态退出码的前置短路）：L0 闭环以「已装 @deepseek-ai
+  // 依赖」为前提；未装依赖的语料仓不该再跑 verify——单包 verify 对 monorepo
+  // 虚拟根会因 --recursive 引导注记 exit 2，那是「未加 --recursive」的前置
+  // 失守形态而非语料观测，基线/闭环在此形态下没有可比对的锚。
+  if (!deps) {
+    return { row: [name, 'skip', 'no @deepseek-ai deps installed — L0 closed loop does not apply', '—'], failures, notes }
+  }
+
+  const recursive = workspacePluginDirs(repo).length > 0
   const verifyArgs = recursive ? ['verify', '--repo', repo, '--recursive'] : ['verify', '--repo', repo]
   const baseline = run(cli, verifyArgs)
   const linesOf = text => (text.match(/^[^\n]*probes[^\n]*$/gm) ?? [])
     .map(line => line.replace(/^[^:]*:\s*/, '').trim())
   const resultOf = text => linesOf(text).join(' | ') || '(no probes line)'
 
-  if (!deps) {
-    const row = [name, 'skip', baseline.status === 0 ? 'verify skip ✓ (exit 0)' : `verify exit=${baseline.status}`, '—']
-    if (baseline.status !== 0) notes.push('无 @deepseek-ai 依赖但 verify 非 0')
-    return { row, failures, notes }
+  // C4 三态门（基线侧）：exit 2 或输出无「probes compile clean」判定行 = 装配/
+  // 环境失守，不是绿/红观测——此时闭环没有可比对的锚，直接计巡检失败；若放行，
+  // 两侧同为 '(no probes line)' 会让第 5 步比对恒真，空契约退化不可见。
+  if (baseline.status === 2 || !baseline.out.includes('probes compile clean')) {
+    failures.push(`${name} [baseline]: exit=${baseline.status}（前置失守或无判定行，基线不可用） ${baseline.out.slice(0, 200)}`)
+    return { row: [name, 'FAILED', 'baseline verify', '✖'], failures, notes }
   }
 
   const scanArgs = extra => recursive
@@ -265,6 +281,11 @@ function probeUnadopted(repo, cli) {
     //    ephemeral vs coupling.json，只比对退出码与结果部分）
     step = 'verify stamped'
     const after = run(cli, verifyArgs)
+    // C4 三态门（戳记侧）：与基线同规则——exit 2 或无判定行 = 失守而非观测，
+    //    不得进入比对（否则 '(no probes line)' 恒真吞掉装配失败）。
+    if (after.status === 2 || !after.out.includes('probes compile clean')) {
+      throw new Error(`stamped verify produced no verdict line (exit ${after.status}): ${after.out.slice(0, 200)}`)
+    }
     if (after.status !== baseline.status || resultOf(after.out) !== resultOf(baseline.out)) {
       throw new Error(`stamped verify diverged from baseline:\n  baseline: exit=${baseline.status} ${resultOf(baseline.out)}\n  stamped:  exit=${after.status} ${resultOf(after.out)}`)
     }

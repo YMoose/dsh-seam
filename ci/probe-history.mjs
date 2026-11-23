@@ -205,6 +205,17 @@ function discover() {
 
 /* ---------------- check：CI 断言 ---------------- */
 function check() {
+  // C1 本仓依赖自愈（与 probe-corpus.mjs 顶部同构）：check 模式同样直接跑在
+  // CI 检出上，typescript 缺位时 verify 的探针编译会静默回退到语料仓 pin 的
+  // 版本（^7.0.2 无经典 Compiler API 或干脆不含）而崩；装不上就大声失败。
+  if (!existsSync(join(DSH_SEAM, 'node_modules', 'typescript'))) {
+    console.log('dsh-seam dependencies missing — running npm ci (pins the verified typescript toolchain)')
+    const installed = spawnSync('npm', ['ci', '--no-audit', '--no-fund'], { encoding: 'utf8', timeout: 300_000, cwd: DSH_SEAM, shell: true })
+    if ((installed.status ?? 1) !== 0) {
+      console.error(`cannot install dsh-seam dependencies:\n${installed.stdout}\n${installed.stderr}`)
+      process.exit(2)
+    }
+  }
   const listPath = resolve(argValue('--list') ?? join(DSH_SEAM, 'ci', 'plugins.json'))
   const reportPath = argValue('--report') === undefined ? null : resolve(argValue('--report'))
   const only = argValue('--only')?.split(',').map(s => s.trim()).filter(Boolean)
@@ -234,7 +245,9 @@ function check() {
       let installed = false
       const notes = []
       for (const [bin, args] of installCommand(repo)) {
-        const result = spawnSync(bin, args, { encoding: 'utf8', timeout: 600_000, cwd: repo,
+        // shell:true：npm/pnpm/yarn 在 Windows 均为垫片脚本，无 shell 直接 ENOENT
+        // （与 probe-corpus 的安装同构）。
+        const result = spawnSync(bin, args, { encoding: 'utf8', timeout: 600_000, cwd: repo, shell: true,
           env: { ...process.env, npm_config_ignore_scripts: 'true' } })
         if ((result.status ?? 1) === 0) { installed = true; break }
         notes.push(`${bin} ${args.join(' ')} -> exit ${result.status}`)
@@ -273,6 +286,12 @@ function check() {
       }
     }
   }
+  // C7：0 条案例命中 = 空回放——curated 断言一条都没执行，「全绿」会是空洞
+  // 真值；与语料 runner 的 0 选择同语义，报错并 exit 2（问题空间外）。
+  if (rows.length === 0) {
+    console.error(`no curated history cases matched (list: ${listPath}${only !== undefined ? `, --only: ${only.join(',')}` : ''}) — empty replay, nothing was asserted`)
+    process.exit(2)
+  }
   const lines = []
   lines.push('=== dsh-seam 历史适配回放（curated 断言） ===')
   for (const [label, verdict, detail, mark] of rows) lines.push(`${mark} ${label.padEnd(46)} ${verdict.padEnd(12)} ${detail}`)
@@ -280,8 +299,7 @@ function check() {
     lines.push(`\n${failures.length} failure(s):`)
     for (const failure of failures) lines.push(`  ✖ ${failure}`)
   }
-  if (rows.length === 0) lines.push('(no curated history cases configured)')
-  else lines.push(failures.length === 0 ? '\nall curated history assertions hold' : '')
+  lines.push(failures.length === 0 ? '\nall curated history assertions hold' : '')
   const text = lines.filter(line => line !== '').join('\n')
   console.log(text)
   if (reportPath !== null) writeFileSync(reportPath, `${text}\n`)

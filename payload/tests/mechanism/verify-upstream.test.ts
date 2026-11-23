@@ -175,4 +175,54 @@ if (existsSync(repoCli)) {
     assert.doesNotMatch(networkFailure, /update dsh\.client\.inject|rename|unpublish/i,
       'a network failure must not send the user editing their manifest')
   })
+
+  // --upstream 的包集合闭包（todo §6.1）：历史缺陷——closure 只看
+  // packages/fieldPaths/discriminants 三个 section，漏掉两类真实的 DSH 系列
+  // 引用：① coupling.augmentations 的目标包（模块增强无探针表面但有版本
+  // 语义，types-root 链接树漏链即增强静默丢失）；② 仓库 package.json 四个
+  // 依赖节里声明、但源码尚未锚定的 DSH 系列包（引擎解析树按 types-root
+  // 全集链接，漏装即 import 断裂）。显式 coupling.json 参数引用的包同样
+  // 必须并入。纯 fs/无网络的闭包计算供离线单测；npm pack 拉取本身仍属
+  // 联网层，不入机制测试。
+  test('upstreamPackageClosure covers augmentations, manifest dep sections, and explicit coupling.json arguments', async () => {
+    const cli = await import(pathToFileURL(repoCli).href) as {
+      upstreamPackageClosure?: (repoRoots: readonly string[], files?: readonly string[]) => {
+        names: readonly string[]
+        injectModules: ReadonlyMap<string, readonly string[]>
+      }
+    }
+    assert.equal(typeof cli.upstreamPackageClosure, 'function', 'cli.mjs must export upstreamPackageClosure (guarded main)')
+    const root = mkdtempSync(join(tmpdir(), 'dsh-upstream-closure-'))
+    try {
+      writeFileSync(join(root, 'package.json'), `${JSON.stringify({
+        name: 'fx-closure', private: true, type: 'module',
+        dependencies: { '@deepseek-ai/dsh': '^0.2.0' },
+        devDependencies: { react: '18.3.1' },
+        peerDependencies: { '@deepseek-ai/dsh-media': '*' },
+        optionalDependencies: { '@deepseek-ai/dsh-llm': '^0.2.0' },
+      }, null, 2)}\n`)
+      // 已提交契约：唯一 DSH 引用是 augmentations 目标（带深导入子路径，
+      // 必须归一化到根包名）；cordis 只进 packages——独立版本包不参与
+      // lockstep，绝不能进闭包。
+      writeFileSync(join(root, 'coupling.json'), `${JSON.stringify({
+        packages: { '@deepseek-ai/cordis': {} },
+        fieldPaths: {},
+        discriminants: {},
+        augmentations: { '@deepseek-ai/dsh-demo/types': {} },
+      }, null, 2)}\n`)
+      // 显式 coupling.json 参数引用另一个系列包。
+      const extra = join(root, 'extra-coupling.json')
+      writeFileSync(extra, `${JSON.stringify({ packages: { '@deepseek-ai/dsh-agent': {} } }, null, 2)}\n`)
+
+      const closure = cli.upstreamPackageClosure!([root], [extra])
+      assert.deepEqual(
+        closure.names,
+        ['@deepseek-ai/dsh', '@deepseek-ai/dsh-agent', '@deepseek-ai/dsh-demo', '@deepseek-ai/dsh-llm', '@deepseek-ai/dsh-media'],
+        'augmentation targets + all four manifest dep sections + explicit-file references must all be pinned; independent-version packages (cordis) must stay out',
+      )
+      assert.deepEqual([...closure.injectModules.keys()], [], 'no client.inject declarations -> empty inject map')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 }

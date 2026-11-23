@@ -158,28 +158,33 @@ function printDiscoveryTable(rootDir, discovery) {
   }
 }
 
-/** 默认（无 --recursive）时的透明引导：根自身不是插件包但子包里有候选。 */
+/** 默认（无 --recursive）时的透明引导：根自身不是插件包但子包里有候选。
+ *  返回是否实际打印——该形态等于「什么都没检查」的空跑（未加 --recursive
+ *  实际未验证任何插件子包），调用方按三态退出码以 exit 2 收场，绝不冒充绿色。 */
 function printGuidanceNote(discovery) {
   const pluginCandidates = discovery.candidates.filter(entry => entry.isPlugin)
-  if (discovery.rootDeclared || pluginCandidates.length === 0) return
+  if (discovery.rootDeclared || pluginCandidates.length === 0) return false
   console.log(`NOTE: this root declares no @deepseek-ai/* dependency, but ${pluginCandidates.length} workspace package(s) do:`)
   for (const candidate of pluginCandidates) console.log(`  - ${candidate.rel} (${candidate.count} @deepseek-ai dep(s))`)
   console.log('  rerun with --recursive, or point --root/--repo at the package directory (docs/design.md decision 15).')
+  return true
 }
 
 const sha256 = (buffer) => createHash('sha256').update(buffer).digest('hex')
 
 function resolveManagedPath(into, consumerRel) {
+  // 三态退出码：清单里的路径非法/越界是「输入损坏」的前置失守（问题空间外），
+  // exit 2 而非判红；红脸只留给 check 比对出的漂移/缺失。
   if (typeof consumerRel !== 'string' || consumerRel.trim() === '' || consumerRel.includes('\0')) {
     console.error(`REFUSED: invalid managed path in ${MANIFEST}: ${JSON.stringify(consumerRel)}`)
-    process.exit(1)
+    process.exit(2)
   }
   const root = resolve(into)
   const target = resolve(root, consumerRel)
   const rel = relative(root, target)
   if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
     console.error(`REFUSED: managed path escapes consumer root: ${consumerRel}`)
-    process.exit(1)
+    process.exit(2)
   }
   return target
 }
@@ -212,12 +217,12 @@ function readManifest(into) {
     parsed = JSON.parse(readFileSync(manifestPath, 'utf8'))
   } catch (error) {
     console.error(`REFUSED: corrupt ${MANIFEST} in ${resolve(into)}: ${String(error)}`)
-    process.exit(1)
+    process.exit(2)
   }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)
     || parsed.files === null || typeof parsed.files !== 'object' || Array.isArray(parsed.files)) {
     console.error(`REFUSED: malformed ${MANIFEST} in ${resolve(into)}: expected a JSON object with a "files" map`)
-    process.exit(1)
+    process.exit(2)
   }
   return parsed
 }
@@ -387,16 +392,16 @@ export function pickUpstreamVersion(target, versions) {
 
 function sync(into, source) {
   const entries = whitelist(source)
-  if (entries.length === 0) { console.error(`no payload files under ${join(source, 'payload')}`); process.exit(1) }
+  if (entries.length === 0) { console.error(`no payload files under ${join(source, 'payload')}`); process.exit(2) }
   const ref = gitHead(source)
   if (ref === null) {
     console.error(`REFUSED: cannot resolve the dsh-seam source commit (no .git HEAD and no tarball metadata in package.json) — sync from a git clone or a published tarball`)
-    process.exit(1)
+    process.exit(2)
   }
   const repo = resolveSourceRepo(source)
   if (repo === null) {
     console.error(`REFUSED: cannot resolve the dsh-seam source repository (no git origin and no repository/_resolved in package.json) — sync from a git clone or add a repository field`)
-    process.exit(1)
+    process.exit(2)
   }
   const previous = readManifest(into)
   const previousRef = typeof previous?.source?.ref === 'string' ? previous.source.ref
@@ -419,7 +424,7 @@ function sync(into, source) {
       if (previous?.files?.[consumerRel] !== current) {
         console.error(`REFUSED: ${consumerRel} is locally modified (matches neither the payload nor the last synced hash) — resolve first`)
         console.error(`  last synced: ${String(previous?.files?.[consumerRel])}\n  on disk now: ${current}`)
-        process.exit(1)
+        process.exit(2)
       }
     }
     writes.push({ consumerRel, target, content })
@@ -434,7 +439,7 @@ function sync(into, source) {
       if (current !== lastHash) {
         console.error(`REFUSED: ${consumerRel} is no longer managed, but is locally modified (does not match the last synced hash) — resolve first`)
         console.error(`  last synced: ${String(lastHash)}\n  on disk now: ${current}`)
-        process.exit(1)
+        process.exit(2)
       }
     }
     removals.push({ consumerRel, target })
@@ -458,11 +463,11 @@ function sync(into, source) {
  *  有阻断权力的检查只允许基于消费仓自身、离线且确定。 */
 function check(into) {
   const manifest = readManifest(into)
-  if (manifest === undefined) { console.error(`no ${MANIFEST} in ${resolve(into)} — run dsh-seam sync first`); process.exit(1) }
+  if (manifest === undefined) { console.error(`no ${MANIFEST} in ${resolve(into)} — run dsh-seam sync first`); process.exit(2) }
   const recordedEntries = Object.entries(manifest.files)
   if (recordedEntries.length === 0) {
     console.error(`  ✖ empty ${MANIFEST} in ${resolve(into)} — run dsh-seam sync`)
-    process.exit(1)
+    process.exit(2)
   }
   const problems = []
   for (const [consumerRel, hash] of recordedEntries) {
@@ -487,7 +492,7 @@ function check(into) {
  *  跳过，永远 exit 0；仅用法错误（无清单）允许非零退出。 */
 function outdated(into) {
   const manifest = readManifest(into)
-  if (manifest === undefined) { console.error(`no ${MANIFEST} in ${resolve(into)} — run dsh-seam sync first`); process.exit(1) }
+  if (manifest === undefined) { console.error(`no ${MANIFEST} in ${resolve(into)} — run dsh-seam sync first`); process.exit(2) }
   const repo = manifest.source?.repo
   const ref = manifest.source?.ref ?? manifest.source?.commit
   if (typeof repo !== 'string' || repo.trim() === '') {
@@ -529,10 +534,13 @@ function outdated(into) {
   }
 }
 
-function failUsage(message) {
+/** 用法/前置失守统一出口：默认 exit 2（问题空间外，未能完成验证——参数非法、
+ *  输入损坏、环境失守）；问题空间内的裁决性失败（如 registry E404 判定）由
+ *  调用方显式传 code = 1。 */
+function failUsage(message, code = 2) {
   if (message !== undefined) console.error(message)
   console.log(USAGE)
-  process.exit(1)
+  process.exit(code)
 }
 
 function parseSyncOrCheckOptions(args) {
@@ -608,19 +616,25 @@ function scanCommand(args) {
     const discovery = discoverPluginPackages(rootDir)
     printDiscoveryTable(rootDir, discovery)
     const pluginCandidates = discovery.candidates.filter(entry => entry.isPlugin)
-    if (pluginCandidates.length === 0) process.exit(0)
-    let failed = false
+    // 三态退出码：0 目标空跑 = 未能完成验证（exit 2），绝不冒充绿色。
+    if (pluginCandidates.length === 0) {
+      console.error(`recursive scan: 0 plugin packages found under ${rootDir} — nothing to scan (empty run)`)
+      process.exit(2)
+    }
+    let maxStatus = 0
     for (const candidate of pluginCandidates) {
       console.log(`==> scan ${candidate.rel}`)
       const result = runPayloadScript('scripts/analyze-dsh-coupling.mjs', forward, { DSH_SEAM_ROOT: candidate.dir })
-      if ((result.status ?? 1) !== 0) failed = true
+      maxStatus = Math.max(maxStatus, result.status ?? 2)
     }
-    console.log(`recursive scan: ${pluginCandidates.length} plugin package(s), ${failed ? 'RED' : 'green'}`)
-    process.exit(failed ? 1 : 0)
+    const verdict = maxStatus === 0 ? 'green' : maxStatus === 1 ? 'RED' : 'INCOMPLETE (exit 2)'
+    console.log(`recursive scan: ${pluginCandidates.length} plugin package(s), ${verdict}`)
+    process.exit(maxStatus)
   }
   const result = runPayloadScript('scripts/analyze-dsh-coupling.mjs', forward, { DSH_SEAM_ROOT: rootDir })
   const status = result.status ?? 1
-  if (status === 0) printGuidanceNote(discoverPluginPackages(rootDir))
+  // monorepo 虚拟根未加 --recursive：只打印引导不算完成检查（exit 2）。
+  if (status === 0 && printGuidanceNote(discoverPluginPackages(rootDir))) process.exit(2)
   process.exit(status)
 }
 
@@ -633,12 +647,22 @@ function rootPackageName(specifier) {
   return specifier.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0]
 }
 
-function dshSeriesPackagesOf(coupling) {
+/** 依赖节里声明、但源码尚未锚定的 DSH 系列包（todo §6.1）：引擎的
+ *  types-root 链接树按包全集符号链接（含模块增强合并），漏装即断裂。 */
+const MANIFEST_DEP_SECTIONS = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']
+
+function dshSeriesPackagesOf(coupling, manifest) {
   const names = new Set([
     ...Object.keys(coupling?.packages ?? {}),
     ...Object.keys(coupling?.fieldPaths ?? {}),
     ...Object.keys(coupling?.discriminants ?? {}),
+    ...Object.keys(coupling?.augmentations ?? {}),
   ].map(rootPackageName))
+  for (const section of MANIFEST_DEP_SECTIONS) {
+    const deps = manifest?.[section]
+    if (deps === null || typeof deps !== 'object') continue
+    for (const name of Object.keys(deps)) names.add(name)
+  }
   return [...names]
     .filter(name => name === '@deepseek-ai/dsh' || name.startsWith('@deepseek-ai/dsh-'))
     .sort()
@@ -694,25 +718,24 @@ export function verifyInjectModulesOnRegistry(modules, runView) {
   return null
 }
 
-/** 装配 --upstream 临时 types-root（design.md 2.5）：对 coupling 引用的全部
- *  DSH 系列包以同一版本 lockstep 拉取（npm pack 走 npm 自身配置——尊重
- *  registry 镜像、代理与登录态；tar 解包到 <dir>/@deepseek-ai/<pkg>），进程
- *  退出时清理。tag 输入先解析成具体版本号再使用（决策 16：tag 只用于跟随，
- *  判断一律具体版本）。任何一步失败都大声退出并保留原因。
- *  纯 manifest 形态（仅 client.inject 声明、零 lockstep 包）：存在性检查
- *  通过后返回 null——调用方以无 types-root 方式继续，verify 走自己的
- *  skip/零锚定判定路径（design.md 2.7/2.8）。 */
-function buildUpstreamTypesRoot(repoRoots, spec) {
+/** --upstream 的包集合闭包（todo §6.1，纯 fs/无网络，供离线单测）：
+ *  DSH 系列包 = 各目标仓 coupling（已提交契约优先，否则内存扫描）∪ 仓库
+ *  package.json 四个依赖节声明 ∪ 显式 coupling.json 参数引用；client.inject
+ *  模块单独成表（只做 registry 存在性检查，不参与 lockstep 装配）。 */
+export function upstreamPackageClosure(repoRoots, files) {
   const names = new Set()
+  const readCoupling = (path, label) => {
+    try {
+      return JSON.parse(readFileSync(path, 'utf8'))
+    } catch (error) {
+      failUsage(`cannot parse ${label}: ${error.message}`)
+    }
+  }
   for (const root of repoRoots) {
     const committed = join(root, 'coupling.json')
     let coupling = null
     if (existsSync(committed)) {
-      try {
-        coupling = JSON.parse(readFileSync(committed, 'utf8'))
-      } catch (error) {
-        failUsage(`cannot parse ${committed}: ${error.message}`)
-      }
+      coupling = readCoupling(committed, committed)
     } else {
       // Level 0 仓没有已提交契约：内存扫描取包集合（离线，不写盘）。
       const scanned = runPayloadScript('scripts/analyze-dsh-coupling.mjs', ['--json'], { DSH_SEAM_ROOT: root }, 'pipe')
@@ -722,7 +745,14 @@ function buildUpstreamTypesRoot(repoRoots, spec) {
       }
       coupling = JSON.parse(scanned.stdout)
     }
-    for (const name of dshSeriesPackagesOf(coupling)) names.add(name)
+    let manifest = null
+    try {
+      manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+    } catch { /* 无 package.json 或损坏：无声明可并入 */ }
+    for (const name of dshSeriesPackagesOf(coupling, manifest)) names.add(name)
+  }
+  for (const file of files ?? []) {
+    for (const name of dshSeriesPackagesOf(readCoupling(file, file), null)) names.add(name)
   }
   // manifest 注入模块（design.md 2.8）：纯 JS / manifest 注入形态的唯一可见
   // 耦合声明。不进 lockstep 装配（无探针消费、无版本语义），只做 registry
@@ -735,8 +765,24 @@ function buildUpstreamTypesRoot(repoRoots, spec) {
       injectModules.set(name, repos)
     }
   }
-  if (names.size === 0 && injectModules.size === 0) {
-    failUsage('--upstream found no @deepseek-ai/dsh-* packages in the coupling — nothing to pin (use --types-root to point at a prepared directory instead)')
+  return { names: [...names].sort(), injectModules }
+}
+
+/** 装配 --upstream 临时 types-root（design.md 2.5）：对 coupling 引用的全部
+ *  DSH 系列包以同一版本 lockstep 拉取（npm pack 走 npm 自身配置——尊重
+ *  registry 镜像、代理与登录态；tar 解包到 <dir>/@deepseek-ai/<pkg>），进程
+ *  退出时清理。tag 输入先解析成具体版本号再使用（决策 16：tag 只用于跟随，
+ *  判断一律具体版本）。任何一步失败都大声退出并保留原因。
+ *  纯 manifest 形态（仅 client.inject 声明、零 lockstep 包）：存在性检查
+ *  通过后返回 null——调用方以无 types-root 方式继续，verify 走自己的
+ *  skip/零锚定判定路径（design.md 2.7/2.8）。 */
+function buildUpstreamTypesRoot(repoRoots, spec, files) {
+  const { names, injectModules } = upstreamPackageClosure(repoRoots, files)
+  if (names.length === 0 && injectModules.size === 0) {
+    // 参数合法、目标仓只是没有 lockstep 面：装配未完成（问题空间外），
+    // exit 2 而非判红；补齐 --types-root 指引保留。
+    console.error('--upstream found no @deepseek-ai/dsh-* packages in the coupling — nothing to pin (use --types-root to point at a prepared directory instead)')
+    process.exit(2)
   }
   if (injectModules.size > 0) {
     const injectFailure = verifyInjectModulesOnRegistry(
@@ -745,11 +791,17 @@ function buildUpstreamTypesRoot(repoRoots, spec) {
       // 参数均为固定包名/版本，无注入面。
       name => spawnSync('npm', ['view', name, 'version', '--json'], { encoding: 'utf8', timeout: 60_000, shell: true }),
     )
-    if (injectFailure !== null) failUsage(injectFailure)
+    if (injectFailure !== null) {
+      // 三态归因（design 原则 8）：E404 是 registry 的「不存在」判定——问题空间
+      // 内的契约违约（上游删包/改名），exit 1；cannot run npm / cannot query 是
+      // 环境失守（无 npm、网络故障），什么都没查成，exit 2。
+      if (/is not found on the npm registry/.test(injectFailure)) failUsage(injectFailure, 1)
+      failUsage(injectFailure, 2)
+    }
     console.log(`==> upstream: manifest-injected module(s) verified present on the registry: ${[...injectModules.keys()].sort().join(', ')}`)
   }
-  if (names.size === 0) return null
-  const listed = [...names].sort()
+  if (names.length === 0) return null
+  const listed = names
   let version = spec
   if (!/^\d+\.\d+\.\d+(?:[-+].+)?$/.test(spec)) {
     const view = spawnSync('npm', ['view', listed[0], 'dist-tags', '--json'], { encoding: 'utf8', timeout: 60_000, shell: true })
@@ -856,14 +908,22 @@ function verifyCommand(args) {
   }
   const repoRoot = resolve(repo)
   let typesRootDir = typesRoot
+  // --recursive 的发现只做一次，且发现表先于任何网络步骤打印（todo §6.3）：
+  // --upstream 的装配耗时在网络上，表是「到底发现了哪些包」的唯一依据。
+  const recursiveDiscovery = recursive ? discoverPluginPackages(repoRoot) : null
+  if (recursiveDiscovery !== null) printDiscoveryTable(repoRoot, recursiveDiscovery)
   if (upstreamSpec !== undefined) {
     const targets = recursive
-      ? discoverPluginPackages(repoRoot).candidates.filter(entry => entry.isPlugin).map(entry => entry.dir)
+      ? recursiveDiscovery.candidates.filter(entry => entry.isPlugin).map(entry => entry.dir)
       : [repoRoot]
-    if (targets.length === 0) failUsage('--upstream found no plugin packages under --repo (--recursive discovery came back empty)')
+    if (targets.length === 0) {
+      console.error('--upstream found no plugin packages under --repo (--recursive discovery came back empty)')
+      process.exit(2)
+    }
     // null = 纯 manifest 形态：存在性检查已过、无 lockstep 面可装配，不带
-    // types-root 继续（verify 走 skip/零锚定判定）。
-    typesRootDir = buildUpstreamTypesRoot(targets, upstreamSpec) ?? undefined
+    // types-root 继续（verify 走 skip/零锚定判定）。显式 coupling.json 参数
+    // 引用的包同样并入闭包（todo §6.1）。
+    typesRootDir = buildUpstreamTypesRoot(targets, upstreamSpec, files) ?? undefined
   }
   const typesRootArgs = typesRootDir === undefined ? [] : ['--types-root', typesRootDir]
   if (files.length > 0) {
@@ -909,20 +969,24 @@ function verifyCommand(args) {
   }
 
   if (recursive) {
-    const discovery = discoverPluginPackages(repoRoot)
-    printDiscoveryTable(repoRoot, discovery)
-    const pluginCandidates = discovery.candidates.filter(entry => entry.isPlugin)
-    if (pluginCandidates.length === 0) process.exit(0)
-    let failed = false
+    const pluginCandidates = recursiveDiscovery.candidates.filter(entry => entry.isPlugin)
+    // 三态退出码：0 目标空跑 = 未能完成验证（exit 2），绝不冒充绿色。
+    if (pluginCandidates.length === 0) {
+      console.error(`recursive verify: 0 plugin packages found under ${repoRoot} — nothing to verify (empty run)`)
+      process.exit(2)
+    }
+    let maxStatus = 0
     for (const candidate of pluginCandidates) {
       console.log(`==> verify ${candidate.rel}`)
-      if (verifyRepoOnce(candidate.dir, candidate.rel) !== 0) failed = true
+      maxStatus = Math.max(maxStatus, verifyRepoOnce(candidate.dir, candidate.rel))
     }
-    console.log(`recursive verify: ${pluginCandidates.length} plugin package(s), ${failed ? 'RED' : 'green'}`)
-    process.exit(failed ? 1 : 0)
+    const verdict = maxStatus === 0 ? 'green' : maxStatus === 1 ? 'RED' : 'INCOMPLETE (exit 2)'
+    console.log(`recursive verify: ${pluginCandidates.length} plugin package(s), ${verdict}`)
+    process.exit(maxStatus)
   }
   const status = verifyRepoOnce(repoRoot)
-  if (status === 0) printGuidanceNote(discoverPluginPackages(repoRoot))
+  // monorepo 虚拟根未加 --recursive：只打印引导不算完成验证（exit 2）。
+  if (status === 0 && printGuidanceNote(discoverPluginPackages(repoRoot))) process.exit(2)
   process.exit(status)
 }
 
@@ -1027,6 +1091,6 @@ if (isMain) {
     baselineCommand(rest)
   } else {
     console.log(USAGE)
-    process.exit(command === '--help' || command === '-h' || command === undefined ? 0 : 1)
+    process.exit(command === '--help' || command === '-h' || command === undefined ? 0 : 2)
   }
 }

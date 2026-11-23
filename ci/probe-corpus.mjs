@@ -32,7 +32,8 @@ const CLI = join(DSH_SEAM, 'cli.mjs')
  *  不存在）与干脆不含 typescript 的仓，两种都会崩。装不上就大声失败，不静默降级。 */
 if (!existsSync(join(DSH_SEAM, 'node_modules', 'typescript'))) {
   console.log('dsh-seam dependencies missing — running npm ci (pins the verified typescript toolchain)')
-  const installed = spawnSync('npm', ['ci', '--no-audit', '--no-fund'], { encoding: 'utf8', timeout: 300_000, cwd: DSH_SEAM })
+  // shell:true：npm 在 Windows 是 .cmd 垫片，无 shell 直接 ENOENT（与 probe-history 的安装同构）。
+  const installed = spawnSync('npm', ['ci', '--no-audit', '--no-fund'], { encoding: 'utf8', timeout: 300_000, cwd: DSH_SEAM, shell: true })
   if ((installed.status ?? 1) !== 0) {
     console.error(`cannot install dsh-seam dependencies:\n${installed.stdout}\n${installed.stderr}`)
     process.exit(2)
@@ -91,7 +92,8 @@ for (const { repo: url, level } of selected) {
   let installNote = ''
   if (commands !== null) {
     for (const [bin, args] of commands) {
-      const r = spawnSync(bin, args, { encoding: 'utf8', timeout: 300_000, cwd: repo })
+      // shell:true：pnpm/yarn/npm 在 Windows 均为垫片脚本，无 shell 直接 ENOENT。
+      const r = spawnSync(bin, args, { encoding: 'utf8', timeout: 300_000, cwd: repo, shell: true })
       if ((r.status ?? 1) === 0) { installed = true; break }
       installNote = `${bin} ${args.join(' ')} -> exit ${r.status} ${String(r.stderr).trim().split('\n').at(-1)?.slice(0, 120) ?? ''}`
     }
