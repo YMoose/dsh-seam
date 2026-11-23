@@ -6,9 +6,14 @@
  * 注入 ctx.* 服务和不透明 JsonValue 读取会按明确规则豁免；import 错误会
  * 映射回相应的 rootType。运行前需要执行 `npx tsc -p tsconfig.test.json`。
  *
+ * 三态退出码（信号源归因）：exit 0 = 验证通过（含零依赖零耦合的显式 skip）；
+ * exit 1 = 问题空间内契约违约（探针红 / ambient .d.ts 断裂 / rootType 漂移）；
+ * exit 2 = 问题空间外未能完成验证（用法错误、输入门四查、白名单拦截、
+ * 依赖环境缺失、引擎/编译器不可用）。多目标按 max（2 > 1 > 0）聚合。
+ *
  * @module dsh-seam/scripts/verify-coupling
  */
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -28,23 +33,23 @@ let typesRootArgument
       typesRootArgument = args[index + 1]
       if (typesRootArgument === undefined || typesRootArgument === '' || typesRootArgument.startsWith('--')) {
         console.error('--types-root requires a directory argument')
-        process.exit(1)
+        process.exit(2)
       }
       index += 1
     } else if (argument.startsWith('--')) {
       console.error(`unknown option for verify-coupling: ${argument} (only --types-root is accepted here)`)
-      process.exit(1)
+      process.exit(2)
     } else {
       files.push(argument)
     }
   }
 }
-if (files.length === 0) { console.error('usage: verify-coupling.mjs [--types-root <dir>] <coupling.json> [...]'); process.exit(1) }
+if (files.length === 0) { console.error('usage: verify-coupling.mjs [--types-root <dir>] <coupling.json> [...]'); process.exit(2) }
 const rootOverride = process.env.DSH_SEAM_ROOT ?? process.env.DSH_LOG_ENHANCE_ROOT
 const typesRoot = typesRootArgument === undefined ? undefined : resolve(process.cwd(), typesRootArgument)
 if (typesRoot !== undefined && !existsSync(join(typesRoot, '@deepseek-ai'))) {
   console.error(`types-root ${typesRoot} contains no @deepseek-ai packages — nothing to verify against`)
-  process.exit(1)
+  process.exit(2)
 }
 
 /** types-root 里 DSH 系列包的 name@version 清单（报告标注用，版本即被测版本）。 */
@@ -64,38 +69,48 @@ function dshSeriesVersions(typesRootDir) {
 }
 
 async function loadEngine(rootHint) {
-  // 原生版 typescript@7（Go 实现）的根导出只有版本存根，没有经典 Compiler API；
-  // 引擎自身 import 的 typescript 若解析到它，会在 checkContract 深处炸成天书
-  // （ts.createProgram is not a function）。守卫必须先于 engine 候选加载：
-  // 本仓可解析的 typescript 全部缺少经典 API 时，显式报错点名版本与路径。
-  // （判定式与 analyze-dsh-coupling.mjs 的 hasClassicCompilerApi 同义：
-  //  payload 各脚本独立可执行，不走跨文件 import。）
+  // design.md §2.3.1：单仓检查优先加载插件包自身安装的 typescript，脱离插件仓
+  // 或遇到尚未暴露经典 Compiler API 的 typescript@7.0.x（Go 原生重写版版本存根）
+  // 时，自动回退至工具侧与宿主水位对齐的 5.x/6.x 编译器内核；若全部锚点均无
+  // 经典 Compiler API 的 typescript，显式报错返回 exit 2。
   const anchors = [
-    import.meta.url,
     ...(rootHint !== undefined ? [pathToFileURL(join(rootHint, 'package.json')).href] : []),
     pathToFileURL(join(process.cwd(), 'package.json')).href,
+    import.meta.url,
   ]
   const nativeStubs = new Set()
-  let classicFound = false
+  let ts
+  let tsUrl
+  let tsPath
   for (const anchor of anchors) {
     try {
       const requireFrom = createRequire(anchor)
       const candidate = requireFrom('typescript')
+      const resolvedPath = requireFrom.resolve('typescript')
       if (typeof candidate?.createProgram === 'function'
         && typeof candidate?.createSourceFile === 'function'
         && candidate?.SyntaxKind !== undefined) {
-        classicFound = true
+        ts = candidate
+        tsPath = resolvedPath
+        tsUrl = pathToFileURL(resolvedPath).href
         break
       }
-      nativeStubs.add(`typescript@${String(candidate?.version ?? 'unknown')} (${requireFrom.resolve('typescript')})`)
+      nativeStubs.add(`typescript@${String(candidate?.version ?? 'unknown')} (${resolvedPath})`)
     } catch {}
   }
-  if (!classicFound && nativeStubs.size > 0) {
-    console.error(`${[...nativeStubs].join(', ')}: this typescript has no classic Compiler API`
-      + ' (required by the seam engine) — the native 7.x build ships only a version stub.'
-      + ' Install the JS-based typescript (5.x/6.x) in this repository.')
-    process.exit(1)
+  if (ts === undefined || tsUrl === undefined) {
+    if (nativeStubs.size > 0) {
+      console.error(`${[...nativeStubs].join(', ')}: this typescript has no classic Compiler API`
+        + ' (required by the seam engine) — the native 7.x build ships only a version stub.'
+        + ' Install the JS-based typescript (5.x/6.x) in this repository.')
+      process.exit(2)
+    }
+    console.error('cannot locate package "typescript" to compile seam probes')
+    process.exit(2)
   }
+  const engineTsUrl = new URL('../tests/seam/engine.ts', import.meta.url)
+  const engineTsPath = fileURLToPath(engineTsUrl)
+  const engineTsMtime = existsSync(engineTsPath) ? statSync(engineTsPath).mtimeMs : 0
   const engineCandidates = [
     new URL('../dist-test/tests/seam/engine.js', import.meta.url),
     new URL('../tests/seam/engine.js', import.meta.url),
@@ -103,31 +118,32 @@ async function loadEngine(rootHint) {
     new URL('../tests/seam/engine.ts', import.meta.url),
   ]
   for (const candidate of engineCandidates) {
-    if (!existsSync(fileURLToPath(candidate))) continue
+    const candidatePath = fileURLToPath(candidate)
+    if (!existsSync(candidatePath)) continue
+    // P2：预编译 .js 候选不得比源 engine.ts 陈旧，且其静态 import 'typescript'
+    // 解析到的路径必须与插件优先锚点选出的 tsPath 一致，否则走动态转译重写 tsUrl。
+    if (candidatePath.endsWith('.js') && engineTsMtime > 0) {
+      try {
+        if (statSync(candidatePath).mtimeMs < engineTsMtime) continue
+      } catch {
+        continue
+      }
+    }
+    try {
+      const candidateTsPath = createRequire(candidate.href).resolve('typescript')
+      if (candidateTsPath !== tsPath) continue
+    } catch {
+      continue
+    }
     try {
       return await import(candidate.href)
     } catch {}
   }
-  const engineTsUrl = new URL('../tests/seam/engine.ts', import.meta.url)
-  if (!existsSync(fileURLToPath(engineTsUrl))) {
+  if (!existsSync(engineTsPath)) {
     console.error('cannot locate seam engine (tests/seam/engine.js or tests/seam/engine.ts)')
-    process.exit(1)
+    process.exit(2)
   }
-  let ts
-  let tsUrl
-  for (const anchor of anchors) {
-    try {
-      const req = createRequire(anchor)
-      ts = req('typescript')
-      tsUrl = pathToFileURL(req.resolve('typescript')).href
-      break
-    } catch {}
-  }
-  if (ts === undefined || tsUrl === undefined) {
-    console.error('cannot locate package "typescript" to compile seam probes')
-    process.exit(1)
-  }
-  const rawSource = readFileSync(fileURLToPath(engineTsUrl), 'utf8')
+  const rawSource = readFileSync(engineTsPath, 'utf8')
     .replace(/import\s+ts\s+from\s+['"]typescript['"]/g, `import ts from ${JSON.stringify(tsUrl)}`)
     .replace(/import\s+(?:type\s+)?\{[^}]*\}\s+from\s+['"]@deepseek-ai\/cordis['"]/g, 'class Context {}')
   for (const match of rawSource.matchAll(/^\s*import\s+(?!type\b)[^\n;]*?\bfrom\s+['"]([^'"]+)['"]/gm)) {
@@ -154,7 +170,154 @@ const { baseTypeNames, checkContract, findRepositoryRoot, probeSpecsFromCoupling
 const root = resolvedRootHint ?? findRepositoryRoot(undefined, { requireCoupling: false })
 const distTestDir = join(root, 'dist-test')
 const hadDistTest = existsSync(distTestDir)
-let failed = false
+
+// ---- D7 白名单（原则 5 的读路径前置）：契约文本会被原样合成进探针 TS 代码 ----
+//
+// coupling.json 是外部输入，而它的包名、属性访问链、rootType 与判别字面量
+// 都会直接拼进生成的探针源码（import 行、参数签名、成员访问、
+// `=== '<literal>'` 比较）。引号/分号/换行/括号在这里既是非法形态也是
+// 代码注入面，必须在进入引擎前以封闭白名单拦截——准入面与引擎实际合成
+// 的形态一一对应：@deepseek-ai 包名（含深导入子路径）、`event:<事件>`
+// 载荷键、点链标识符（含 `[]` 元素段）、判别字面量，以及 rootType 的
+// 标识符/点链/泛型/联合与唯一的带引号形态 `import('pkg').Type`。
+const PACKAGE_NAME_RE = /^@deepseek-ai\/[a-z0-9-]+(?:\/[a-zA-Z0-9._-]+)*$/
+const EVENT_KEY_RE = /^event:[A-Za-z0-9@][A-Za-z0-9_./#:@-]*$/
+const PATH_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*(?:\[\])?(?:\.[A-Za-z_$][A-Za-z0-9_$]*(?:\[\])?)*$/
+const IMPORT_SPEC_RE = /^[@A-Za-z0-9_.~/-]+$/
+const DISCRIMINANT_LITERAL_FORBIDDEN_RE = /['"`;(){}<>\n\r]/
+
+/** rootType 白名单：返回 null = 放行；返回字符串 = 具体拒因。
+ *  标识符/`.` 链/泛型实参/`|` 联合/`&` 交叉/`[]` 数组，外加唯一的
+ *  `import('specifier').Type` 引号形态（引号只允许出现在这里）。 */
+function rootTypeWhitelistError(rootType) {
+  if (typeof rootType !== 'string') {
+    return `rootType is ${rootType === null ? 'null' : Array.isArray(rootType) ? 'an array' : typeof rootType}, not a string`
+  }
+  let pos = 0
+  const ws = () => { while (pos < rootType.length && /\s/.test(rootType[pos])) pos += 1 }
+  const nameAt = () => /^[$_a-zA-Z][$_a-zA-Z0-9]*/.exec(rootType.slice(pos))?.[0] ?? null
+  const atom = () => {
+    ws()
+    if (rootType.startsWith('import(', pos)) {
+      pos += 'import('.length
+      ws()
+      const quote = rootType[pos]
+      if (quote !== "'" && quote !== '"') return 'import(...) needs a quoted specifier'
+      pos += 1
+      const end = rootType.indexOf(quote, pos)
+      if (end === -1) return 'import(...) specifier is not terminated'
+      const specifier = rootType.slice(pos, end)
+      pos = end + 1
+      ws()
+      if (rootType[pos] !== ')') return 'import(...) must close with )'
+      pos += 1
+      if (!IMPORT_SPEC_RE.test(specifier)) return `import('${specifier}') specifier contains characters outside a module specifier`
+      ws()
+      if (rootType[pos] !== '.') return 'import(...) must be followed by .Type'
+      pos += 1
+      ws()
+    }
+    const name = nameAt()
+    if (name === null) return `expected a type name near '${rootType.slice(pos, pos + 16)}'`
+    pos += name.length
+    for (;;) {
+      ws()
+      if (rootType[pos] !== '.') break
+      pos += 1
+      ws()
+      const part = nameAt()
+      if (part === null) return `expected a name after '.' in '${rootType}'`
+      pos += part.length
+    }
+    ws()
+    if (rootType[pos] === '<') {
+      pos += 1
+      for (;;) {
+        const nested = atom()
+        if (nested !== null) return nested
+        ws()
+        if (rootType[pos] === ',') { pos += 1; continue }
+        break
+      }
+      if (rootType[pos] !== '>') return `unclosed generic arguments in '${rootType}'`
+      pos += 1
+    }
+    ws()
+    while (rootType.startsWith('[]', pos)) { pos += 2; ws() }
+    return null
+  }
+  const first = atom()
+  if (first !== null) return first
+  ws()
+  while (rootType[pos] === '|' || rootType[pos] === '&') {
+    pos += 1
+    const next = atom()
+    if (next !== null) return next
+    ws()
+  }
+  return pos === rootType.length ? null : `unexpected text '${rootType.slice(pos, pos + 16)}' after a complete type`
+}
+
+/** 契约四张表（packages/fieldPaths/discriminants/augmentations）的白名单
+ *  校验：返回拒因数组（空数组 = 全部放行）。augmentation 成员名/类型文本
+ *  由引擎以 quote()/结构化方式合成，此处只校验目标包名。 */
+function couplingWhitelistErrors(coupling) {
+  const errors = []
+  for (const section of ['packages', 'fieldPaths', 'discriminants', 'augmentations']) {
+    const map = coupling[section]
+    if (map === undefined || map === null) continue
+    if (typeof map !== 'object' || Array.isArray(map)) {
+      errors.push(`${section} must be an object, not ${Array.isArray(map) ? 'an array' : typeof map}`)
+      continue
+    }
+    for (const [pkg, entries] of Object.entries(map)) {
+      if (!PACKAGE_NAME_RE.test(pkg) && !EVENT_KEY_RE.test(pkg)) {
+        errors.push(`${section} key ${JSON.stringify(pkg)} is not a whitelisted package name`
+          + ' (expected @deepseek-ai/<pkg>[/subpath] or an event:<name> payload key)')
+        continue
+      }
+      if (section !== 'fieldPaths' && section !== 'discriminants') continue
+      if (typeof entries !== 'object' || entries === null) continue
+      for (const [path, entry] of Object.entries(entries)) {
+        if (path !== '' && !PATH_IDENT_RE.test(path)) {
+          errors.push(`${section}[${JSON.stringify(pkg)}] path ${JSON.stringify(path)} is not a dotted identifier chain`)
+          continue
+        }
+        if (section === 'fieldPaths') {
+          const typeError = rootTypeWhitelistError(entry?.rootType)
+          if (typeError !== null) errors.push(`fieldPaths[${JSON.stringify(pkg)}][${JSON.stringify(path)}].rootType: ${typeError}`)
+        } else {
+          for (const literal of Array.isArray(entry) ? entry : []) {
+            if (typeof literal !== 'string' || DISCRIMINANT_LITERAL_FORBIDDEN_RE.test(literal)) {
+              errors.push(`discriminants[${JSON.stringify(pkg)}][${JSON.stringify(path)}] literal`
+                + ` ${JSON.stringify(literal)} contains code-synthesis characters (quotes/semicolons/newlines/brackets)`)
+            }
+          }
+        }
+      }
+    }
+  }
+  return errors
+}
+
+/** 目标包四个依赖段里声明的全部 @deepseek-ai/* 包名（读不到清单 = 空表）。 */
+function declaredDeepseekNames(packageRootDir) {
+  try {
+    const manifest = JSON.parse(readFileSync(join(packageRootDir, 'package.json'), 'utf8'))
+    const names = []
+    for (const section of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
+      for (const name of Object.keys(manifest[section] ?? {})) {
+        if (name.startsWith('@deepseek-ai/')) names.push(name)
+      }
+    }
+    return names
+  } catch {
+    return [] // 无 package.json 或损坏：无声明可依据
+  }
+}
+
+let maxStatus = 0
+let unexpectedFailure = null
 try {
 for (const argument of files) {
   const displayLabel = files.length === 1 && process.env.DSH_SEAM_LABEL !== undefined
@@ -168,7 +331,7 @@ for (const argument of files) {
   const couplingPath = resolve(process.cwd(), argument)
   if (!existsSync(couplingPath)) {
     console.error(`${displayLabel}: file not found — pass a coupling.json produced by 'dsh-seam scan --write'`)
-    failed = true
+    maxStatus = Math.max(maxStatus, 2)
     continue
   }
   let coupling
@@ -176,7 +339,7 @@ for (const argument of files) {
     coupling = JSON.parse(readFileSync(couplingPath, 'utf8'))
   } catch (error) {
     console.error(`${displayLabel}: not valid JSON (${error instanceof Error ? error.message : 'parse error'}) — regenerate with 'dsh-seam scan --write'`)
-    failed = true
+    maxStatus = Math.max(maxStatus, 2)
     continue
   }
   // 第四查（A4 后半）：「可解析」只保证合法 JSON，不保证是契约对象。
@@ -192,13 +355,22 @@ for (const argument of files) {
       : null
   if (notContract !== null) {
     console.error(`${displayLabel}: valid JSON but not a coupling contract (${notContract}) — regenerate with 'dsh-seam scan --write'`)
-    failed = true
+    maxStatus = Math.max(maxStatus, 2)
     continue
   }
   if (coupling.schemaVersion !== undefined && coupling.schemaVersion !== 1) {
     console.error(`${displayLabel}: coupling.json schema version ${coupling.schemaVersion} 不受当前 dsh-seam 支持`
       + '（可识别版本 1）：用 dsh-seam scan --write 重新生成，或升级 dsh-seam')
-    failed = true
+    maxStatus = Math.max(maxStatus, 2)
+    continue
+  }
+  // 第五查（D7）：代码合成白名单。契约文本会被拼进探针源码，任何越界
+  // 字符都是注入面——契约不被接受，验证未发生（exit 2），逐条具名拒因。
+  const whitelistErrors = couplingWhitelistErrors(coupling)
+  if (whitelistErrors.length > 0) {
+    console.error(`${displayLabel}: contract failed the code-synthesis whitelist (injection guard) — regenerate with 'dsh-seam scan --write'`)
+    for (const error of whitelistErrors) console.error(`  ✖ ${error}`)
+    maxStatus = Math.max(maxStatus, 2)
     continue
   }
   // L5（决策 15：目标单位 = 插件包根目录）：包根锚定 coupling.json 所在
@@ -210,6 +382,7 @@ for (const argument of files) {
   // 的临时目录、外部契约的旁路目录）回退全局 root，维持既有语义。
   const couplingDir = dirname(couplingPath)
   const packageRoot = existsSync(join(couplingDir, 'package.json')) ? couplingDir : root
+  const declaredNames = declaredDeepseekNames(packageRoot)
   // npm-workspaces 提升布局：@deepseek-ai/* 可能装在 monorepo 根的
   // node_modules（插件包自身没有），与 analyze 侧同规则向上查找。
   // --types-root 生效时类型由显式目录提供，不再要求本地安装 @deepseek-ai/*。
@@ -223,6 +396,23 @@ for (const argument of files) {
     }
   })()
   if (nodeModulesBase === null) {
+    // 依赖环境门（docs/target-discovery-exit2.md 场景 3）：目标包声明了
+    // @deepseek-ai/* 依赖、或契约本身记录了非空耦合（packages/fieldPaths/
+    // discriminants/augmentations 任一非空）时，验证需要 @deepseek-ai 类型
+    // 环境才能发生——缺装是 2.2.1 环境失守（exit 2），绝不是绿色 skip
+    // （「声明了依赖却没验任何东西」的假阴性）。零声明 + 零耦合的契约
+    // 保持显式 skip 判定（exit 0，verdict 行照常打印）。
+    const coupled = Object.keys(coupling.packages ?? {}).length > 0
+      || Object.keys(coupling.fieldPaths ?? {}).length > 0
+      || Object.keys(coupling.discriminants ?? {}).length > 0
+      || Object.keys(coupling.augmentations ?? {}).length > 0
+    if (declaredNames.length > 0 || coupled) {
+      console.error(`${displayLabel}: missing @deepseek-ai/* in node_modules — this target declares`
+        + ` ${declaredNames.length} @deepseek-ai package(s) / holds a non-empty contract, but no dependency tree is installed;`
+        + ' run npm install in the target repository, or pass --types-root <dir> to verify against an explicit types directory')
+      maxStatus = Math.max(maxStatus, 2)
+      continue
+    }
     console.log(`${displayLabel}: 0/0 probes compile clean (skipped: no @deepseek-ai/* packages installed)`)
     continue
   }
@@ -298,16 +488,8 @@ for (const argument of files) {
   // （纯 JS / manifest 注入形态，语料实证 dsh-media-desk）。声明数读仓库
   // 自己的 package.json（真相源）——coupling.packages 只在源码 import 时
   // 记录，纯 JS 仓恒为空，不能作为判定依据。提示为 advisory，不改变退出码。
-  const manifestDeps = readFileSync(join(packageRoot, 'package.json'), 'utf8')
-  let declaredDshCount = 0
-  try {
-    const manifest = JSON.parse(manifestDeps)
-    for (const section of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
-      for (const name of Object.keys(manifest[section] ?? {})) {
-        if (name === '@deepseek-ai/dsh' || name.startsWith('@deepseek-ai/dsh-')) declaredDshCount += 1
-      }
-    }
-  } catch { /* 无 package.json 或损坏：无声明可提示 */ }
+  const declaredDshCount = declaredNames
+    .filter(name => name === '@deepseek-ai/dsh' || name.startsWith('@deepseek-ai/dsh-')).length
   const zeroAnchorHint = outcome.segments.length === 0 && declaredDshCount > 0
     ? ` [no type-anchored surfaces: ${declaredDshCount} declared @deepseek-ai package(s) without explicit import/type usage — the type contract does not apply to pure-JS or manifest-injected coupling; runtime compatibility needs a runtime checker]`
     : ''
@@ -315,7 +497,7 @@ for (const argument of files) {
   console.log(`${displayLabel}: ${verdict.pass}/${outcome.segments.length} probes compile clean`
     + (verdict.borrowed > 0 ? `, ${verdict.borrowed} borrowed surface(s)` : '')
     + (verdict.exempt > 0 ? `, ${verdict.exempt} runtime-contract surface(s) exempt` : '')
-    + (ambientDiagnostics.length > 0 ? `, ${ambientDiagnostics.length} ambient .d.ts diagnostic(s) listed` : '')
+    + (ambientDiagnostics.length > 0 ? `, ${ambientDiagnostics.length} ambient .d.ts diagnostic(s) (gating)` : '')
     + zeroAnchorHint
     + (typesRoot !== undefined ? ` [types-root: ${dshSeriesVersions(typesRoot)}]` : ''))
   for (const entry of borrowed) {
@@ -329,15 +511,21 @@ for (const argument of files) {
     const sites = entry.count > 1 ? ` (${entry.count} sites)` : ''
     console.log(`  ~ exempt: ${entry.name} — ${entry.reason}${sites}`)
   }
-  // L2a ambient 诊断（决策 19 A0）：列出可见、不阻断——advisory 通道，
-  // 绝不进 report（report 非空即置 failed）。上游改名致声明断裂曾是
-  // 逐字节无差异的假绿；A1（阻断）等真实语料噪音数据再议。
+  // L2a ambient 诊断（决策 19 A1）：仓内 ambient `.d.ts` 引用上游已不存在的
+  // 符号属于问题空间内的契约违约——可见且阻断，与 L2b（源码内 declare module
+  // 断裂可见即红）裁决一致。真实语料回放确认无噪音误报后由 A0 升级。
   for (const problem of ambientDiagnostics) {
-    console.log(`  ~ ambient .d.ts diagnostic (listed, not gating): ${problem}`)
+    report.push(`ambient .d.ts diagnostic: ${problem}`)
   }
   for (const line of report) console.log(`  ✖ ${line}`)
-  if (report.length > 0) failed = true
+  // 单目标状态：report 非空（探针红 / ambient 断裂 / rootType 漂移）= 问题
+  // 空间内违约（1）；输入门/白名单/环境失守在上面已直接计入 2。
+  if (report.length > 0 || ambientDiagnostics.length > 0) maxStatus = Math.max(maxStatus, 1)
 }
+} catch (error) {
+  // 意外异常 = 验证未能完成（问题空间外），不是任何契约裁决——具名报错，
+  // 计入 2。退出码延后到 finally 清理之后统一生效，保持工作区零残留。
+  unexpectedFailure = error
 } finally {
   if (!hadDistTest && existsSync(distTestDir)) {
     try {
@@ -345,4 +533,8 @@ for (const argument of files) {
     } catch {}
   }
 }
-process.exit(failed ? 1 : 0)
+if (unexpectedFailure !== null) {
+  console.error(`verify-coupling: unexpected failure — ${unexpectedFailure instanceof Error ? unexpectedFailure.message : String(unexpectedFailure)}`)
+  process.exit(2)
+}
+process.exit(maxStatus)

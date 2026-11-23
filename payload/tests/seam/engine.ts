@@ -290,6 +290,148 @@ export const readText = (root: string, relativePath: string): string =>
  *  重新生成或升级；缺省（旧版文件）按当前版本语义继续执行。 */
 export const COUPLING_SCHEMA_VERSION = 1
 
+/* ------------------------------------------------------------------ *
+ * D7 契约白名单（原则 5 的读路径前置，与 verify-coupling.mjs 的前置校验
+ * 同一份规则）：coupling.json 是外部输入，而它的包名、属性访问链、rootType
+ * 与判别字面量都会直接拼进生成的探针源码（import 行、参数签名、成员访问、
+ * `=== '<literal>'` 比较）。引号/分号/换行/括号在这里既是非法形态也是代码
+ * 注入面，必须在进入引擎、合成任何探针源码之前以封闭白名单拦截——准入面
+ * 与引擎实际合成的形态一一对应：@deepseek-ai 包名（含深导入子路径）、
+ * `event:<事件>` 载荷键、点链标识符（含 `[]` 元素段）、判别字面量，以及
+ * rootType 的标识符/点链/泛型/联合与唯一的带引号形态 `import('pkg').Type`。
+ * ------------------------------------------------------------------ */
+
+const PACKAGE_NAME_RE = /^@deepseek-ai\/[a-z0-9-]+(?:\/[a-zA-Z0-9._-]+)*$/
+const EVENT_KEY_RE = /^event:[A-Za-z0-9@][A-Za-z0-9_./#:@-]*$/
+const PATH_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*(?:\[\])?(?:\.[A-Za-z_$][A-Za-z0-9_$]*(?:\[\])?)*$/
+const IMPORT_SPEC_RE = /^[@A-Za-z0-9_.~/-]+$/
+const DISCRIMINANT_LITERAL_FORBIDDEN_RE = /['"`;(){}<>\n\r]/
+
+/** rootType 白名单：返回 null = 放行；返回字符串 = 具体拒因。
+ *  标识符/`.` 链/泛型实参/`|` 联合/`&` 交叉/`[]` 数组，外加唯一的
+ *  `import('specifier').Type` 引号形态（引号只允许出现在这里）。 */
+function rootTypeWhitelistError(rootType: unknown): string | null {
+  if (typeof rootType !== 'string') {
+    return `rootType is ${rootType === null ? 'null' : Array.isArray(rootType) ? 'an array' : typeof rootType}, not a string`
+  }
+  let pos = 0
+  const ws = (): void => { while (pos < rootType.length && /\s/.test(rootType.charAt(pos))) pos += 1 }
+  const nameAt = (): string | null => /^[$_a-zA-Z][$_a-zA-Z0-9]*/.exec(rootType.slice(pos))?.[0] ?? null
+  const atom = (): string | null => {
+    ws()
+    if (rootType.startsWith('import(', pos)) {
+      pos += 'import('.length
+      ws()
+      const quote = rootType.charAt(pos)
+      if (quote !== "'" && quote !== '"') return 'import(...) needs a quoted specifier'
+      pos += 1
+      const end = rootType.indexOf(quote, pos)
+      if (end === -1) return 'import(...) specifier is not terminated'
+      const specifier = rootType.slice(pos, end)
+      pos = end + 1
+      ws()
+      if (rootType.charAt(pos) !== ')') return 'import(...) must close with )'
+      pos += 1
+      if (!IMPORT_SPEC_RE.test(specifier)) return `import('${specifier}') specifier contains characters outside a module specifier`
+      ws()
+      if (rootType.charAt(pos) !== '.') return 'import(...) must be followed by .Type'
+      pos += 1
+      ws()
+    }
+    const name = nameAt()
+    if (name === null) return `expected a type name near '${rootType.slice(pos, pos + 16)}'`
+    pos += name.length
+    for (;;) {
+      ws()
+      if (rootType.charAt(pos) !== '.') break
+      pos += 1
+      ws()
+      const part = nameAt()
+      if (part === null) return `expected a name after '.' in '${rootType}'`
+      pos += part.length
+    }
+    ws()
+    if (rootType.charAt(pos) === '<') {
+      pos += 1
+      for (;;) {
+        const nested = atom()
+        if (nested !== null) return nested
+        ws()
+        if (rootType.charAt(pos) === ',') { pos += 1; continue }
+        break
+      }
+      if (rootType.charAt(pos) !== '>') return `unclosed generic arguments in '${rootType}'`
+      pos += 1
+    }
+    ws()
+    while (rootType.startsWith('[]', pos)) { pos += 2; ws() }
+    return null
+  }
+  const first = atom()
+  if (first !== null) return first
+  ws()
+  while (rootType.charAt(pos) === '|' || rootType.charAt(pos) === '&') {
+    pos += 1
+    const next = atom()
+    if (next !== null) return next
+    ws()
+  }
+  return pos === rootType.length ? null : `unexpected text '${rootType.slice(pos, pos + 16)}' after a complete type`
+}
+
+/** 契约四张表（packages/fieldPaths/discriminants/augmentations）的白名单
+ *  校验：返回拒因数组（空数组 = 全部放行）。augmentation 成员名/类型文本
+ *  由引擎以 quote()/结构化方式合成，此处只校验目标包名。 */
+function couplingWhitelistErrors(coupling: Coupling): readonly string[] {
+  const errors: string[] = []
+  const sections = coupling as unknown as Record<string, unknown>
+  for (const section of ['packages', 'fieldPaths', 'discriminants', 'augmentations'] as const) {
+    const map = sections[section]
+    if (map === undefined || map === null) continue
+    if (typeof map !== 'object' || Array.isArray(map)) {
+      errors.push(`${section} must be an object, not ${Array.isArray(map) ? 'an array' : typeof map}`)
+      continue
+    }
+    for (const [pkg, entries] of Object.entries(map as Record<string, unknown>)) {
+      if (!PACKAGE_NAME_RE.test(pkg) && !EVENT_KEY_RE.test(pkg)) {
+        errors.push(`${section} key ${JSON.stringify(pkg)} is not a whitelisted package name`
+          + ' (expected @deepseek-ai/<pkg>[/subpath] or an event:<name> payload key)')
+        continue
+      }
+      if (section !== 'fieldPaths' && section !== 'discriminants') continue
+      if (typeof entries !== 'object' || entries === null) continue
+      for (const [path, entry] of Object.entries(entries as Record<string, unknown>)) {
+        if (path !== '' && !PATH_IDENT_RE.test(path)) {
+          errors.push(`${section}[${JSON.stringify(pkg)}] path ${JSON.stringify(path)} is not a dotted identifier chain`)
+          continue
+        }
+        if (section === 'fieldPaths') {
+          const typeError = rootTypeWhitelistError((entry as { rootType?: unknown } | null)?.rootType)
+          if (typeError !== null) errors.push(`fieldPaths[${JSON.stringify(pkg)}][${JSON.stringify(path)}].rootType: ${typeError}`)
+        } else {
+          for (const literal of Array.isArray(entry) ? entry : []) {
+            if (typeof literal !== 'string' || DISCRIMINANT_LITERAL_FORBIDDEN_RE.test(literal)) {
+              errors.push(`discriminants[${JSON.stringify(pkg)}][${JSON.stringify(path)}] literal`
+                + ` ${JSON.stringify(literal)} contains code-synthesis characters (quotes/semicolons/newlines/brackets)`)
+            }
+          }
+        }
+      }
+    }
+  }
+  return errors
+}
+
+/** D7 白名单校验：coupling 的包名、属性访问路径标识符、rootType 类型名与
+ *  判别字面量含引号/分号/换行/括号等代码注入字符时抛错。契约文本会被原样
+ *  合成进探针源码，`loadCoupling` 与 `checkContract` 都必须在合成前拦截。 */
+export function validateCouplingWhitelist(coupling: Coupling): void {
+  const errors = couplingWhitelistErrors(coupling)
+  if (errors.length > 0) {
+    throw new Error(`coupling.json whitelist violation (D7): ${errors.join('; ')}`)
+  }
+}
+
 /** 解析 `{root}/coupling.json`（显性层清单）。 */
 export function loadCoupling(root: string): Coupling {
   const parsed = JSON.parse(readText(root, 'coupling.json')) as Coupling & { schemaVersion?: unknown }
@@ -297,6 +439,7 @@ export function loadCoupling(root: string): Coupling {
     throw new Error(`coupling.json schema version ${String(parsed.schemaVersion)} is not supported `
       + `(dsh-seam understands ${COUPLING_SCHEMA_VERSION}); regenerate with \`dsh-seam scan --write\` or upgrade dsh-seam`)
   }
+  validateCouplingWhitelist(parsed)
   return parsed
 }
 
@@ -1290,9 +1433,9 @@ export interface ContractOutcome {
   }>
   /** 未归属到任何依赖项的诊断（生成脚架自身坏了）。 */
   readonly unattributed: readonly string[]
-  /** L2a ambient `.d.ts` 内的诊断（决策 19 A0）：在 verify 输出中列出
-   *  （可见、透明），但不计入失败、也不进 unattributed——静默丢弃会造成
-   *  上游断裂时输出逐字节无差异的假绿。是否升级阻断（A1）等语料噪音数据。 */
+  /** L2a ambient `.d.ts` 内的诊断（决策 19 A1）：在 verify 输出中列出
+   *  （可见、透明）并计入阻断（套件断言判红、verify exit 1）——静默丢弃
+   *  会造成上游断裂时输出逐字节无差异的假绿。 */
   readonly ambient: readonly string[]
   /** `coupling.json` 里有、但既没有检查代码也没有豁免的键。 */
   readonly unprobed: readonly string[]
@@ -1348,6 +1491,9 @@ function collectAmbientDtsFiles(root: string): readonly string[] {
 }
 
 export function checkContract(suite: SeamSuite): ContractRun {
+  // D7 白名单校验先于一切合成：契约文本（包名/路径/rootType/判别字面量）
+  // 会被原样拼进探针源码，注入形态必须在生成任何代码前拦截。
+  validateCouplingWhitelist(suite.coupling)
   /** 人工覆盖机制在此落地：overrides 替换自动生成的规格后再生效。 */
   const effective = suite.overrides === undefined
     ? suite
@@ -1360,34 +1506,23 @@ export function checkContract(suite: SeamSuite): ContractRun {
   const bySeam = new Map<string, string[]>()
   const unattributed: string[] = []
   const ambientProblems: string[] = []
-  if (generated.segments.size === 0 && Object.keys(effective.implicitFragments).length === 0) {
-    return {
-      generated,
-      outcome: {
-        segments: [],
-        unattributed,
-        ambient: ambientProblems,
-        unprobed: generated.unprobed,
-        stale: generated.stale,
-        mismatched: generated.mismatched,
-      },
-    }
-  }
-  const ambientDts = collectAmbientDtsFiles(suite.root)
-  const ambientSet = new Set(ambientDts.map(file => resolve(file)))
   /** 多版本验证（design.md 2.5）：--types-root 模式下探针写进一个临时目录，
    *  其 node_modules 为真目录：DSH 系列包逐个符号链接到显式类型目录，其余
    *  @deepseek-ai/*（cordis、schemastery 等独立版本包）链接到本仓安装——
    *  两类包同处一棵解析树，DSH 包对 cordis 的 `declare module` 事件增强
    *  （hook 探针的 keyof Events 依赖它）才能合并成功；单链接整目录时增强
    *  会静默丢失（真实仓集成验证逮住的缺陷）。preserveSymlinks 让解析身份
-   *  留在探针树内；临时目录随 finally 清理（只删链接，绝不碰两侧源目录）。 */
+   *  留在探针树内；临时目录随 finally 清理（只删链接，绝不碰两侧源目录）。
+   *  B8②：链接树的创建本身也在 try 内——建到一半抛错（typesRoot 缺
+   *  @deepseek-ai 子目录等）时 finally 仍必清临时目录，工作区零残留。 */
   probeSequence += 1
   const probeDir = suite.typesRoot === undefined
     ? join(suite.root, 'dist-test')
-    : (() => {
-      const dir = join(suite.root, 'dist-test', `dsh-types-${process.pid}-${probeSequence}`)
-      const scopeDir = join(dir, 'node_modules', '@deepseek-ai')
+    : join(suite.root, 'dist-test', `dsh-types-${process.pid}-${probeSequence}`)
+  const probeTs = join(probeDir, `seam-probe-${process.pid}-${probeSequence}.ts`)
+  try {
+    if (suite.typesRoot !== undefined) {
+      const scopeDir = join(probeDir, 'node_modules', '@deepseek-ai')
       mkdirSync(scopeDir, { recursive: true })
       const linkType = process.platform === 'win32' ? 'junction' : 'dir'
       for (const entry of readdirSync(join(suite.typesRoot, '@deepseek-ai'))) {
@@ -1408,12 +1543,24 @@ export function checkContract(suite: SeamSuite): ContractRun {
           symlinkSync(join(localBase, '@deepseek-ai', entry), join(scopeDir, entry), linkType)
         }
       }
-      return dir
-    })()
-  const probeTs = join(probeDir, `seam-probe-${process.pid}-${probeSequence}.ts`)
-  mkdirSync(dirname(probeTs), { recursive: true })
-  writeFileSync(probeTs, generated.source)
-  try {
+    }
+    if (generated.segments.size === 0 && Object.keys(effective.implicitFragments).length === 0) {
+      return {
+        generated,
+        outcome: {
+          segments: [],
+          unattributed,
+          ambient: ambientProblems,
+          unprobed: generated.unprobed,
+          stale: generated.stale,
+          mismatched: generated.mismatched,
+        },
+      }
+    }
+    const ambientDts = collectAmbientDtsFiles(suite.root)
+    const ambientSet = new Set(ambientDts.map(file => resolve(file)))
+    mkdirSync(dirname(probeTs), { recursive: true })
+    writeFileSync(probeTs, generated.source)
     const program = ts.createProgram([...ambientDts, probeTs],
       suite.typesRoot === undefined ? COMPILER_OPTIONS : { ...COMPILER_OPTIONS, preserveSymlinks: true })
     for (const diagnostic of ts.getPreEmitDiagnostics(program)) {
@@ -1425,7 +1572,7 @@ export function checkContract(suite: SeamSuite): ContractRun {
       const diagFile = resolve(diagnostic.file.fileName)
       // 主编译开了 skipLibCheck（防 node_modules 声明噪音），ambient `.d.ts`
       // 的诊断在此通道一律丢弃——语法与语义统一由下方第二个定向 program
-      // 收集（决策 19 A0），单一收集点避免重复计数。
+      // 收集（决策 19），单一收集点避免重复计数。
       if (ambientSet.has(diagFile)) continue
       if (diagFile !== resolve(probeTs)) {
         unattributed.push(`${text} (${diagnostic.file.fileName})`)
@@ -1448,12 +1595,13 @@ export function checkContract(suite: SeamSuite): ContractRun {
         if (filtered.length > 0) bySeam.set(seam, filtered)
       }
     }
-    // 决策 19 A0：ambient `.d.ts` 断裂可见。COMPILER_OPTIONS 的 skipLibCheck
-    // 在 checker 层面抑制 .d.ts 语义诊断（定向 getSemanticDiagnostics 也不出），
-    // 主循环看不见 L2a 断裂——静默曾使上游改名时 verify 输出逐字节无差异
-    // （假绿）。此处用第二个轻量 program 只装 ambient 文件、关 skipLibCheck：
-    // 只收落在 ambient 文件内的诊断（node_modules 上游声明自身的质量不在
-    // 本工具职责内）；A0 列出不阻断，A1（阻断）等真实语料噪音数据再议。
+    // 决策 19 A1：ambient `.d.ts` 断裂可见且阻断。COMPILER_OPTIONS 的
+    // skipLibCheck 在 checker 层面抑制 .d.ts 语义诊断（定向
+    // getSemanticDiagnostics 也不出），主循环看不见 L2a 断裂——静默曾使
+    // 上游改名时 verify 输出逐字节无差异（假绿）。此处用第二个轻量 program
+    // 只装 ambient 文件、关 skipLibCheck：只收落在 ambient 文件内的诊断
+    // （node_modules 上游声明自身的质量不在本工具职责内）；A0（只列出）
+    // 经真实语料回放确认无噪音误报后升级为 A1（列出并阻断）。
     if (ambientDts.length > 0) {
       const ambientProgram = ts.createProgram(ambientDts, { ...COMPILER_OPTIONS, skipLibCheck: false })
       for (const diagnostic of ts.getPreEmitDiagnostics(ambientProgram)) {
@@ -1542,6 +1690,16 @@ export function runContractSuite(suite: SeamSuite): ContractRun {
       outcome.unattributed.length,
       0,
       `unattributed diagnostics mean the generated scaffold broke:\n${outcome.unattributed.map(row => `  ${row}`).join('\n')}`,
+    )
+  })
+
+  test('[intro] ambient .d.ts files are free of diagnostics', () => {
+    // 决策 19 A1：仓内 ambient `.d.ts` 引用上游已不存在的符号是问题空间内
+    // 的契约违约（verify-coupling 同判红），套件路径必须同构裁决。
+    assert.equal(
+      outcome.ambient.length,
+      0,
+      `ambient .d.ts diagnostics are contract breakage (decision 19 A1):\n${outcome.ambient.map(row => `  ${row}`).join('\n')}`,
     )
   })
 
