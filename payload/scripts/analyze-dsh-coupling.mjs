@@ -1987,6 +1987,21 @@ try {
   console.error(`analyze-dsh-coupling: package.json is not valid JSON (${error instanceof Error ? error.message : String(error)}) — fix the manifest, then rescan`)
   process.exit(2)
 }
+
+/** 统一 DSH 插件包准入（Q1-1，与 cli.mjs / verify-coupling.mjs 同规则）：四个
+ *  依赖段声明任意 @deepseek-ai/* 包，或 package.json#dsh 宿主扩展声明对象
+ *  （dsh.client.inject / dsh.bundle.patch 等纯清单形态），或非空 engines.dsh。 */
+function isPluginManifest(pkg) {
+  for (const field of MANIFEST_FIELDS) {
+    const deps = pkg?.[field]
+    if (deps === null || typeof deps !== 'object') continue
+    for (const name of Object.keys(deps)) {
+      if (name.startsWith('@deepseek-ai/')) return true
+    }
+  }
+  if (pkg?.dsh !== null && typeof pkg?.dsh === 'object' && !Array.isArray(pkg?.dsh)) return true
+  return typeof pkg?.engines?.dsh === 'string' && pkg.engines.dsh.trim() !== ''
+}
 const state = {
   packages: {},
   injectedServices: new Set(),
@@ -2463,6 +2478,28 @@ function sectionDiff(before, after) {
 // --- driver ------------------------------------------------------------------------
 
 const data = canonical()
+
+// 统一准入（Q1-2，docs/target-discovery-exit2.md 场景 4）：源码与独立 .d.ts
+// 扫描完毕后，若目标 package.json 不满足统一插件包准入（四个依赖节无
+// @deepseek-ai/*、无 package.json#dsh / engines.dsh 清单字段），扫描出的
+// 静态耦合面又全空，且既无 tests/contracts/implicit-seams.ts 登记表、也无
+// 任何隐含依赖嫌疑（纯 L0 隐含夹具形态）——这是完全无关的目录，像 git
+// 一样拒绝：未能完成扫描（exit 2），--write 绝不落盘空 coupling.json。
+if (!isPluginManifest(manifest)
+  && Object.keys(data.packages).length === 0
+  && Object.keys(data.fieldPaths).length === 0
+  && Object.keys(data.discriminants).length === 0
+  && Object.keys(data.augmentations ?? {}).length === 0
+  && data.srcHooks.length === 0
+  && data.testHooks.length === 0
+  && !existsSync(REGISTRY_PATH)
+  && implicitSuspects().length === 0) {
+  console.error(`analyze-dsh-coupling: ${REPO_ROOT} is not a DSH plugin package`
+    + ' (no @deepseek-ai/* dependencies, dsh/engines.dsh manifest fields, or scanned coupling surfaces)'
+    + ' — run the scan from a DSH plugin package root: any @deepseek-ai/* dependency in package.json,'
+    + ' a package.json#dsh manifest field, or an engines.dsh version string')
+  process.exit(2)
+}
 
 /** coupling.json 头部溯源元数据（design.md 决策 8）：版本、生成器与时间戳
  *  不属于契约内容，漂移门禁与幂等写入都必须忽略它们。 */

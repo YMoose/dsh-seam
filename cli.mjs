@@ -45,9 +45,11 @@ const USAGE = `usage: dsh-seam <command> [options]
 
 // --- workspace 递归编排（docs/design.md 决策 15 / Phase 2.4）---------------
 // 目标单位始终是插件包根；--recursive 只是显式编排层：按根 package.json 的
-// workspaces 声明发现候选包，判定 = package.json 声明任意 @deepseek-ai/* 依赖，
-// 发现表逐包打印判定依据（透明、可审计），对每个插件包执行既有单包流程并聚合
-// 退出码。默认不递归；根自身零耦合但存在候选包时只具名引导，不代替执行。
+// workspaces 声明发现候选包，判定 = 统一插件包准入 isPluginManifest（四个
+// 依赖节声明任意 @deepseek-ai/* 包，或 package.json#dsh / engines.dsh 清单
+// 字段——Q1-1），发现表逐包打印判定依据（透明、可审计），对每个插件包执行
+// 既有单包流程并聚合退出码。默认不递归；根自身零耦合但存在候选包时只具名
+// 引导，不代替执行。
 
 /** package.json 各依赖节里声明的 @deepseek-ai/* 数量。 */
 function countDshDeps(pkg) {
@@ -60,6 +62,19 @@ function countDshDeps(pkg) {
     }
   }
   return count
+}
+
+/** 统一 DSH 插件包准入（Q1-1，单包模式与 --recursive 子包模式共用同一扇门）：
+ *  一个 package.json 对象是合法的 DSH 插件包清单，当且仅当满足以下 3 条之一：
+ *  ① 四个依赖段声明了至少 1 个 @deepseek-ai/* 包（countDshDeps(pkg) > 0）；
+ *  ② 有 package.json#dsh 宿主扩展声明对象（dsh.client.inject / dsh.bundle.patch
+ *    等纯清单形态，语料实证 dsh-nce——无任何 npm 依赖也仍是 DSH 插件）；
+ *  ③ 有非空 engines.dsh 版本串。
+ *  三者之外的目录完全无关本工具的问题空间，像 git 一样在入口拒绝（exit 2）。 */
+function isPluginManifest(pkg) {
+  if (countDshDeps(pkg) > 0) return true
+  if (pkg?.dsh !== null && typeof pkg?.dsh === 'object' && !Array.isArray(pkg?.dsh)) return true
+  return typeof pkg?.engines?.dsh === 'string' && pkg.engines.dsh.trim() !== ''
 }
 
 /** 展开 workspaces glob。支持 npm 最常见的 `<前缀>*` 尾部单段通配与无通配字面量；
@@ -131,17 +146,20 @@ function discoverPluginPackages(rootDir) {
       seen.add(dir)
       const rel = relative(rootDir, dir) || '.'
       let count = 0
-      let reason = 'no @deepseek-ai/* dependency — not a DSH plugin package'
+      let reason = 'no @deepseek-ai/* dependency or dsh manifest field — not a DSH plugin package'
+      let isPlugin = false
       try {
-        count = countDshDeps(JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')))
+        const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
+        count = countDshDeps(pkg)
+        isPlugin = isPluginManifest(pkg)
       } catch {
         reason = 'unreadable package.json — skipped'
       }
-      candidates.push({ dir, rel, count, isPlugin: count > 0, reason })
+      candidates.push({ dir, rel, count, isPlugin, reason })
     }
   }
   candidates.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0))
-  return { rootDeclared: countDshDeps(rootPkg) > 0, candidates }
+  return { rootDeclared: isPluginManifest(rootPkg), candidates }
 }
 
 function printDiscoveryTable(rootDir, discovery) {
@@ -151,9 +169,13 @@ function printDiscoveryTable(rootDir, discovery) {
     return
   }
   for (const candidate of discovery.candidates) {
-    const verdict = candidate.isPlugin
-      ? `${candidate.count} @deepseek-ai dep(s) -> scan/verify`
-      : `skip (${candidate.reason})`
+    // 判定依据逐包透明（Q1-1）：依赖声明命中保持计数；纯清单字段命中
+    // （count === 0 但凭 package.json#dsh / engines.dsh 准入）显式标注依据。
+    const verdict = !candidate.isPlugin
+      ? `skip (${candidate.reason})`
+      : candidate.count > 0
+        ? `${candidate.count} @deepseek-ai dep(s) -> scan/verify`
+        : '0 @deepseek-ai dep(s) (dsh manifest) -> scan/verify'
     console.log(`  ${candidate.rel}  ${verdict}`)
   }
 }
@@ -165,7 +187,11 @@ function printGuidanceNote(discovery) {
   const pluginCandidates = discovery.candidates.filter(entry => entry.isPlugin)
   if (discovery.rootDeclared || pluginCandidates.length === 0) return false
   console.log(`NOTE: this root declares no @deepseek-ai/* dependency, but ${pluginCandidates.length} workspace package(s) do:`)
-  for (const candidate of pluginCandidates) console.log(`  - ${candidate.rel} (${candidate.count} @deepseek-ai dep(s))`)
+  for (const candidate of pluginCandidates) {
+    console.log(`  - ${candidate.rel} (${candidate.count > 0
+      ? `${candidate.count} @deepseek-ai dep(s)`
+      : 'dsh manifest field: package.json#dsh / engines.dsh'})`)
+  }
   console.log('  rerun with --recursive, or point --root/--repo at the package directory (docs/design.md decision 15).')
   return true
 }
@@ -634,7 +660,9 @@ function scanCommand(args) {
   const result = runPayloadScript('scripts/analyze-dsh-coupling.mjs', forward, { DSH_SEAM_ROOT: rootDir })
   const status = result.status ?? 1
   // monorepo 虚拟根未加 --recursive：只打印引导不算完成检查（exit 2）。
-  if (status === 0 && printGuidanceNote(discoverPluginPackages(rootDir))) process.exit(2)
+  // Q1-2：引导不再依赖子脚本 status === 0——无耦合的虚拟根现在也会被
+  // 子脚本按「非 DSH 插件包」拒绝（exit 2），引导必须独立生效。
+  if (printGuidanceNote(discoverPluginPackages(rootDir))) process.exit(2)
   process.exit(status)
 }
 
@@ -986,7 +1014,9 @@ function verifyCommand(args) {
   }
   const status = verifyRepoOnce(repoRoot)
   // monorepo 虚拟根未加 --recursive：只打印引导不算完成验证（exit 2）。
-  if (status === 0 && printGuidanceNote(discoverPluginPackages(repoRoot))) process.exit(2)
+  // Q1-2：引导不再依赖子脚本 status === 0——无耦合的虚拟根现在也会被
+  // 子脚本按「非 DSH 插件包」拒绝（exit 2），引导必须独立生效。
+  if (printGuidanceNote(discoverPluginPackages(repoRoot))) process.exit(2)
   process.exit(status)
 }
 

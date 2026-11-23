@@ -281,7 +281,14 @@ test('coupling package references without node_modules fail as exit 2 even when 
   }
 })
 
-test('a zero-dep, zero-coupling contract keeps the explicit skip verdict and exit 0', () => {
+// Q1-2 / Q1-3（docs/target-discovery-exit2.md 场景 4 统一准入）：零声明 +
+// 零耦合不再是「显式 skip 绿」——统一准入判定先于环境判定：
+// ① 完全无关的非插件目录（无 @deepseek-ai/* 依赖、无 package.json#dsh、
+//    无 engines.dsh）像 git 一样拒绝：exit 2 具名报错，--write 绝不落盘
+//    空 coupling.json；
+// ② 凭 dsh / engines.dsh 清单字段准入的纯清单插件（dsh-nce 形态）是合法
+//    的零静态类型探针目标——显式边界提示 + exit 0，绝不是 skip。
+test('a completely unrelated non-plugin directory fails verify and scan --write as exit 2 (not a DSH plugin package)', () => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-env-gate-empty-'))
   try {
     writeFileSync(join(root, 'package.json'), `${JSON.stringify({
@@ -290,9 +297,40 @@ test('a zero-dep, zero-coupling contract keeps the explicit skip verdict and exi
     mkdirSync(join(root, 'src'), { recursive: true })
     const coupling = writeBareCoupling(root, false)
     const verified = runVerify(root, [coupling])
+    assert.equal(verified.status, 2,
+      `an unrelated directory holding a zero-coupling contract is not a verification target:\n${verified.stdout}\n${verified.stderr}`)
+    assert.match(verified.stderr, /not a DSH plugin package/, 'the refusal names the admission verdict')
+    assert.doesNotMatch(verified.stdout, /skipped/, 'a non-plugin target must never read as a clean skip')
+
+    // 扫描侧同一规则（Q1-2）：--write 拒绝，且绝不落盘空 coupling.json。
+    const scanned = spawnSync(process.execPath, [ANALYZE, '--write'], {
+      encoding: 'utf8', timeout: 60_000, cwd: root, env: { ...process.env, DSH_SEAM_ROOT: root },
+    })
+    assert.equal(scanned.status, 2, `scan --write on a non-plugin directory must refuse:\n${scanned.stdout}\n${scanned.stderr}`)
+    assert.match(scanned.stderr, /not a DSH plugin package/)
+    assert.equal(existsSync(join(root, 'coupling.json')), false, 'a refused scan must never write an empty coupling.json')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a manifest-only plugin (engines.dsh) with a zero-coupling contract stays green with the explicit hint', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-env-gate-manifest-'))
+  try {
+    writeFileSync(join(root, 'package.json'), `${JSON.stringify({
+      name: 'fixture-env-gate-manifest', private: true, type: 'module',
+      engines: { dsh: '^0.2.0' },
+    }, null, 2)}\n`)
+    mkdirSync(join(root, 'src'), { recursive: true })
+    const coupling = writeBareCoupling(root, false)
+    const verified = runVerify(root, [coupling])
     assert.equal(verified.status, 0,
-      `nothing declared and nothing coupled is an explicit skip, not a failure:\n${verified.stdout}\n${verified.stderr}`)
-    assert.match(verified.stdout, /0\/0 probes compile clean \(skipped: no @deepseek-ai\/\* packages installed\)/)
+      `a manifest-admitted plugin with zero static probes is a legal green target:\n${verified.stdout}\n${verified.stderr}`)
+    assert.match(verified.stdout, /0\/0 probes compile clean/, 'the verdict line keeps its familiar shape')
+    assert.match(verified.stdout, /no type-anchored surfaces/i, 'the hint names the empty anchor surface')
+    assert.match(verified.stdout, /manifest\/runtime-only coupling/, 'the hint names the manifest/runtime-only admission basis')
+    assert.match(verified.stdout, /does not apply/i, 'the hint states the type contract does not apply here')
+    assert.doesNotMatch(verified.stdout, /skipped/, 'this is an explicit zero-probe verdict, not a skip')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

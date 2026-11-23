@@ -29,10 +29,17 @@ if (existsSync(repoCli)) {
     return { status: result.status, out: `${result.stdout ?? ''}\n${result.stderr ?? ''}` }
   }
 
-  /** A repository with no @deepseek-ai coupling at all. */
+  /** A plugin repository whose coupling pins no dsh-series packages (cordis is
+   *  an independent-version package and never enters the upstream closure).
+   *  Q1 统一准入后，完全无 @deepseek-ai/* 面的目录会在闭包扫描处被更早地
+   *  按「非 DSH 插件包」拒绝——那条路径由 verify-input-gate 的对照测试锁定；
+   *  此处保留本测试原意：合法插件包、但 coupling 无任何 dsh-series 表面。 */
   function writePlainRepo(): string {
     const root = mkdtempSync(join(tmpdir(), 'dsh-upstream-plain-'))
-    writeFileSync(join(root, 'package.json'), `${JSON.stringify({ name: 'fx-plain', private: true, type: 'module' }, null, 2)}\n`)
+    writeFileSync(join(root, 'package.json'), `${JSON.stringify({
+      name: 'fx-plain', private: true, type: 'module',
+      devDependencies: { '@deepseek-ai/cordis': '^1.0.0' },
+    }, null, 2)}\n`)
     mkdirSync(join(root, 'src'), { recursive: true })
     writeFileSync(join(root, 'src', 'index.ts'), 'export const nothing = 1\n')
     return root

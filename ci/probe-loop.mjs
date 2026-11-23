@@ -64,9 +64,11 @@ export function installCommand(repo) {
 }
 
 /** workspace 插件子包判定：展开 package.json workspaces + pnpm-workspace.yaml 的
- *  glob（与 cli.mjs 的发现逻辑同源），存在「非根」且声明 @deepseek-ai 依赖的子目录
- *  时才走 --recursive；根单包仓（含 `packages: ['.']` 反爬升写法）仍按单根探测，
- *  否则只会得到根目录 0/0 的空洞绿。 */
+ *  glob（与 cli.mjs 的发现逻辑同源），存在「非根」且通过统一 DSH 插件包准入
+ *  （Q1-1：四个依赖段声明 @deepseek-ai/*，或 package.json#dsh / engines.dsh
+ *  清单字段——纯清单插件如 dsh-nce 同样入列）的子目录时才走 --recursive；
+ *  根单包仓（含 `packages: ['.']` 反爬升写法）仍按单根探测，否则只会得到
+ *  根目录 0/0 的空洞绿。 */
 export function workspacePluginDirs(repo) {
   const globs = []
   try {
@@ -104,11 +106,17 @@ export function workspacePluginDirs(repo) {
       if (isDir(join(base, name))) dirs.push(join(base, name))
     }
   }
-  const declaresDsh = pkg => ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']
-    .some(section => pkg?.[section] !== null && typeof pkg?.[section] === 'object'
-      && Object.keys(pkg[section]).some(name => name.startsWith('@deepseek-ai/')))
+  const isPluginManifest = pkg => {
+    // 与 cli.mjs 统一准入同规则（Q1-1）：依赖段 / package.json#dsh / engines.dsh。
+    const declaresDsh = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']
+      .some(section => pkg?.[section] !== null && typeof pkg?.[section] === 'object'
+        && Object.keys(pkg[section]).some(name => name.startsWith('@deepseek-ai/')))
+    if (declaresDsh) return true
+    if (pkg?.dsh !== null && typeof pkg?.dsh === 'object' && !Array.isArray(pkg?.dsh)) return true
+    return typeof pkg?.engines?.dsh === 'string' && pkg.engines.dsh.trim() !== ''
+  }
   return dirs.filter(dir => resolve(dir) !== resolve(repo)
-    && (() => { try { return declaresDsh(JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))) } catch { return false } })())
+    && (() => { try { return isPluginManifest(JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))) } catch { return false } })())
 }
 
 /** 收集 repo 下所有 coupling.json 绝对路径（跳过 node_modules/.git）。 */

@@ -316,6 +316,30 @@ function declaredDeepseekNames(packageRootDir) {
   }
 }
 
+/** 目标包根的 package.json 对象（读不到 = null，准入按无清单处理）。 */
+function readPackageManifest(packageRootDir) {
+  try {
+    return JSON.parse(readFileSync(join(packageRootDir, 'package.json'), 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+/** 统一 DSH 插件包准入（Q1-1，与 cli.mjs isPluginManifest 同规则）：四个依赖
+ *  段声明任意 @deepseek-ai/* 包，或 package.json#dsh 宿主扩展声明对象（如
+ *  dsh.client.inject / dsh.bundle.patch），或非空 engines.dsh 版本串。 */
+function isPluginManifest(pkg) {
+  for (const section of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
+    const deps = pkg?.[section]
+    if (deps === null || typeof deps !== 'object') continue
+    for (const name of Object.keys(deps)) {
+      if (name.startsWith('@deepseek-ai/')) return true
+    }
+  }
+  if (pkg?.dsh !== null && typeof pkg?.dsh === 'object' && !Array.isArray(pkg?.dsh)) return true
+  return typeof pkg?.engines?.dsh === 'string' && pkg.engines.dsh.trim() !== ''
+}
+
 let maxStatus = 0
 let unexpectedFailure = null
 try {
@@ -382,7 +406,21 @@ for (const argument of files) {
   // 的临时目录、外部契约的旁路目录）回退全局 root，维持既有语义。
   const couplingDir = dirname(couplingPath)
   const packageRoot = existsSync(join(couplingDir, 'package.json')) ? couplingDir : root
+  const packageManifest = readPackageManifest(packageRoot)
   const declaredNames = declaredDeepseekNames(packageRoot)
+  const coupled = Object.keys(coupling.packages ?? {}).length > 0
+    || Object.keys(coupling.fieldPaths ?? {}).length > 0
+    || Object.keys(coupling.discriminants ?? {}).length > 0
+    || Object.keys(coupling.augmentations ?? {}).length > 0
+  // 统一准入（Q1-2，docs/target-discovery-exit2.md 场景 4）：目标既不是合法
+  // DSH 插件包（四个依赖节无 @deepseek-ai/*、无 package.json#dsh / engines.dsh
+  // 清单字段），契约里也无任何 @deepseek-ai/* 耦合面——这是完全无关的目录，
+  // 像 git 一样拒绝：未能完成验证（exit 2），绝不走 skip 冒充绿色。
+  if (!isPluginManifest(packageManifest) && !coupled) {
+    console.error(`${displayLabel}: not a DSH plugin package (no @deepseek-ai/* dependencies, dsh/engines.dsh manifest fields, or coupling contract surfaces)`)
+    maxStatus = Math.max(maxStatus, 2)
+    continue
+  }
   // npm-workspaces 提升布局：@deepseek-ai/* 可能装在 monorepo 根的
   // node_modules（插件包自身没有），与 analyze 侧同规则向上查找。
   // --types-root 生效时类型由显式目录提供，不再要求本地安装 @deepseek-ai/*。
@@ -400,12 +438,7 @@ for (const argument of files) {
     // @deepseek-ai/* 依赖、或契约本身记录了非空耦合（packages/fieldPaths/
     // discriminants/augmentations 任一非空）时，验证需要 @deepseek-ai 类型
     // 环境才能发生——缺装是 2.2.1 环境失守（exit 2），绝不是绿色 skip
-    // （「声明了依赖却没验任何东西」的假阴性）。零声明 + 零耦合的契约
-    // 保持显式 skip 判定（exit 0，verdict 行照常打印）。
-    const coupled = Object.keys(coupling.packages ?? {}).length > 0
-      || Object.keys(coupling.fieldPaths ?? {}).length > 0
-      || Object.keys(coupling.discriminants ?? {}).length > 0
-      || Object.keys(coupling.augmentations ?? {}).length > 0
+    // （「声明了依赖却没验任何东西」的假阴性）。
     if (declaredNames.length > 0 || coupled) {
       console.error(`${displayLabel}: missing @deepseek-ai/* in node_modules — this target declares`
         + ` ${declaredNames.length} @deepseek-ai package(s) / holds a non-empty contract, but no dependency tree is installed;`
@@ -413,7 +446,13 @@ for (const argument of files) {
       maxStatus = Math.max(maxStatus, 2)
       continue
     }
-    console.log(`${displayLabel}: 0/0 probes compile clean (skipped: no @deepseek-ai/* packages installed)`)
+    // Q1-3：零声明 + 零耦合 + 已过统一准入（package.json#dsh / engines.dsh
+    // 纯清单形态，语料实证 dsh-nce）——本地没有 @deepseek-ai 类型环境也
+    // 是合法的零静态类型探针插件：显式边界提示 + exit 0（需要的是运行时
+    // 测试，静态类型契约不适用于该形态）。
+    console.log(`${displayLabel}: 0/0 probes compile clean`
+      + ' [no type-anchored surfaces: manifest/runtime-only coupling — the static type contract does not apply;'
+      + ' runtime compatibility requires a runtime test]')
     continue
   }
   const specs = probeSpecsFromCoupling(coupling)
@@ -493,12 +532,20 @@ for (const argument of files) {
   const zeroAnchorHint = outcome.segments.length === 0 && declaredDshCount > 0
     ? ` [no type-anchored surfaces: ${declaredDshCount} declared @deepseek-ai package(s) without explicit import/type usage — the type contract does not apply to pure-JS or manifest-injected coupling; runtime compatibility needs a runtime checker]`
     : ''
+  // Q1-3 的另一半：零声明 + 零耦合、凭 package.json#dsh / engines.dsh 准入的
+  // 纯清单插件在本地装有 @deepseek-ai/* 时（如 --types-root 或旁路安装），
+  // 探针数同样是 0/0——判定行与 nodeModulesBase === null 分支同一显式提示。
+  // （与 zeroAnchorHint 互斥：此处要求 declaredNames 为空。）
+  const manifestOnlyHint = outcome.segments.length === 0 && declaredNames.length === 0 && !coupled
+    ? ' [no type-anchored surfaces: manifest/runtime-only coupling — the static type contract does not apply; runtime compatibility requires a runtime test]'
+    : ''
   const ambientDiagnostics = outcome.ambient ?? []
   console.log(`${displayLabel}: ${verdict.pass}/${outcome.segments.length} probes compile clean`
     + (verdict.borrowed > 0 ? `, ${verdict.borrowed} borrowed surface(s)` : '')
     + (verdict.exempt > 0 ? `, ${verdict.exempt} runtime-contract surface(s) exempt` : '')
     + (ambientDiagnostics.length > 0 ? `, ${ambientDiagnostics.length} ambient .d.ts diagnostic(s) (gating)` : '')
     + zeroAnchorHint
+    + manifestOnlyHint
     + (typesRoot !== undefined ? ` [types-root: ${dshSeriesVersions(typesRoot)}]` : ''))
   for (const entry of borrowed) {
     const sites = entry.count > 1 ? ` (${entry.count} sites)` : ''

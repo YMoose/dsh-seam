@@ -1343,7 +1343,12 @@ export function apply(ctx: Context): void {
     rmSync(g5Dir, { recursive: true, force: true })
   }
 
-  // Part 3: G3 zero-@deepseek-ai repo passes cleanly without TS2307 noise.
+  // Part 3: G3 — a completely unrelated non-plugin directory is refused like git
+  // (Q1-2 unified admission: no @deepseek-ai/* dependency, no dsh/engines.dsh
+  // manifest field, zero scanned coupling surfaces → exit 2 with a named error),
+  // never a green 0/0 skip; --write must never materialize an empty coupling.json.
+  // The standalone engine check on an in-memory empty contract stays clean (no
+  // TS2307 noise) — the engine itself has no admission opinion.
   const emptyDir = mkdtempSync(join(tmpdir(), 'dsh-g3-empty-'))
   try {
     mkdirSync(join(emptyDir, 'src'), { recursive: true })
@@ -1351,14 +1356,20 @@ export function apply(ctx: Context): void {
     writeFileSync(join(emptyDir, 'src/index.ts'), 'export function run(): string { return "ok" }\n')
 
     const scanned = runScript(['--json'], emptyDir)
-    assert.equal(scanned.status, 0, `${scanned.stdout}\n${scanned.stderr}`)
-    const emptyCoupling = JSON.parse(scanned.stdout) as {
-      srcHooks: unknown[]
-      testHooks: unknown[]
-      fieldPaths: Record<string, unknown>
+    assert.equal(scanned.status, 2, `a non-plugin directory must be refused, not scanned:\n${scanned.stdout}\n${scanned.stderr}`)
+    assert.match(scanned.stderr, /not a DSH plugin package/)
+    assert.equal(existsSync(join(emptyDir, 'coupling.json')), false, 'a refused scan never writes an empty coupling.json')
+    const emptyCoupling = {
+      packages: {},
+      injectedServices: [] as unknown[],
+      srcHooks: [] as unknown[],
+      testHooks: [] as unknown[],
+      ctxAccesses: {} as Record<string, unknown>,
+      fieldPaths: {} as Record<string, unknown>,
+      discriminants: {} as Record<string, unknown>,
     }
 
-    // Both standalone engine contract check (no @deepseek-ai/cordis installed) and verify-coupling CLI must succeed.
+    // Both standalone engine contract check (no @deepseek-ai/cordis installed) and the refusal above must hold.
     const directRun = engine.checkContract({
       root: emptyDir,
       coupling: emptyCoupling,
@@ -1379,8 +1390,9 @@ export function apply(ctx: Context): void {
         encoding: 'utf8',
         timeout: 60_000,
       })
-      assert.equal(cliVerified.status, 0, `${cliVerified.stdout}\n${cliVerified.stderr}`)
-      assert.match(cliVerified.stdout, /0\/0 probes compile clean/)
+      assert.equal(cliVerified.status, 2,
+        `cli verify on a non-plugin directory must refuse (not a DSH plugin package):\n${cliVerified.stdout}\n${cliVerified.stderr}`)
+      assert.match(`${cliVerified.stdout}\n${cliVerified.stderr}`, /not a DSH plugin package/)
     }
   } finally {
     rmSync(emptyDir, { recursive: true, force: true })
