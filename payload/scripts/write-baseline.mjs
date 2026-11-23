@@ -13,6 +13,10 @@
  *
  * 重新生成基线必须是明确的人工操作，先阅读 docs/versioning.md §5。
  *
+ * 三态退出码：exit 0 = 基线写入成功；exit 2 = 未能完成（参数/用法错误、
+ * `node_modules/.package-lock.json` 缺失或 JSON 损坏、基线输出路径不可写）。
+ * 本脚本不做任何「问题空间内」裁决，因此没有 exit 1。
+ *
  * 测试重定向：DSH_SEAM_HIDDEN_LOCK / DSH_SEAM_BASELINE_OUT（均兼容旧名
  * DSH_LOG_ENHANCE_*）分别指定输入 lockfile 和输出 baseline；tests/baseline.test.ts
  * 使用这些夹具。
@@ -22,7 +26,14 @@
 
 import { readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+// 用法门：本脚本不接收任何命令行参数（输入/输出重定向走环境变量）。
+for (const argument of process.argv.slice(2)) {
+  console.error(`usage: write-baseline.mjs takes no arguments (got '${argument}')`
+    + ' — redirect the input lockfile with DSH_SEAM_HIDDEN_LOCK and the output with DSH_SEAM_BASELINE_OUT instead')
+  process.exit(2)
+}
 
 const SCOPE = 'node_modules/@deepseek-ai/'
 const baselineOutOverride = process.env.DSH_SEAM_BASELINE_OUT ?? process.env.DSH_LOG_ENHANCE_BASELINE_OUT
@@ -47,7 +58,22 @@ function sortDeep(value) {
 
 /** Read `{ name: { integrity, version } }` for every scoped package, keys sorted. */
 function readScopedPackages() {
-  const lock = JSON.parse(readFileSync(HIDDEN_LOCK_URL, 'utf8'))
+  // lockfile 读入门（exit 2）：缺失或 JSON 损坏属于「未能完成验证」，绝不让
+  // 裸栈崩溃流出（todo §审查遗留：write-baseline.mjs 读入损坏 JSON 抛原生栈）。
+  let lock
+  try {
+    lock = JSON.parse(readFileSync(HIDDEN_LOCK_URL, 'utf8'))
+  } catch (error) {
+    console.error(`cannot read the hidden lockfile ${fileURLToPath(HIDDEN_LOCK_URL)}`
+      + ` (${error instanceof Error ? error.message : String(error)})`
+      + ' — run npm install first so node_modules/.package-lock.json exists and is valid JSON')
+    process.exit(2)
+  }
+  if (typeof lock !== 'object' || lock === null || Array.isArray(lock)) {
+    console.error(`the hidden lockfile ${fileURLToPath(HIDDEN_LOCK_URL)} is not a lock object`
+      + ` (${Array.isArray(lock) ? 'an array' : lock === null ? 'null' : typeof lock}) — regenerate it with npm install`)
+    process.exit(2)
+  }
   const packages = {}
   for (const [key, entry] of Object.entries(lock.packages ?? {})) {
     if (!key.startsWith(SCOPE)) continue
@@ -67,5 +93,11 @@ const baseline = {
   packages: readScopedPackages(),
 }
 
-writeFileSync(BASELINE_URL, `${JSON.stringify(sortDeep(baseline), null, 2)}\n`)
+try {
+  writeFileSync(BASELINE_URL, `${JSON.stringify(sortDeep(baseline), null, 2)}\n`)
+} catch (error) {
+  console.error(`cannot write the baseline to ${fileURLToPath(BASELINE_URL)}`
+    + ` (${error instanceof Error ? error.message : String(error)}) — check the output directory exists`)
+  process.exit(2)
+}
 console.log(`baseline.json: ${Object.keys(baseline.packages).length} @deepseek-ai packages (node ${baseline.node})`)

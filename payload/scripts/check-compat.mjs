@@ -19,13 +19,25 @@
  * exit 1 when either boundary probe cannot be derived from the range text, so a
  * range rewrite can never turn these assertions into silent no-ops.
  *
+ * Exit 2: verification could not happen at all (outside the problem space) —
+ * argument/usage errors, a missing or unparseable package.json, or a failing
+ * `import('@deepseek-ai/dsh-app-boot')` (not installed / broken install).
+ * Environment failures must never impersonate a compatibility verdict.
+ *
  * @module dsh-seam/scripts/check-compat
  */
 
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+// 用法门：本脚本不接收任何命令行参数（清单重定向走 DSH_SEAM_MANIFEST）。
+for (const argument of process.argv.slice(2)) {
+  console.error(`usage: check-compat.mjs takes no arguments (got '${argument}')`
+    + ' — redirect the manifest with DSH_SEAM_MANIFEST instead')
+  process.exit(2)
+}
 
 /**
  * The manifest under test. `DSH_SEAM_MANIFEST` (with `DSH_LOG_ENHANCE_MANIFEST`
@@ -43,13 +55,24 @@ async function loadAppBoot() {
     pathToFileURL(resolve(process.cwd(), 'package.json')).href,
     import.meta.url,
   ]
+  let lastError = null
   for (const anchor of anchors) {
     try {
       const resolved = createRequire(anchor).resolve('@deepseek-ai/dsh-app-boot')
       return await import(pathToFileURL(resolved).href)
-    } catch {}
+    } catch (error) {
+      lastError = error
+    }
   }
-  return await import('@deepseek-ai/dsh-app-boot')
+  try {
+    return await import('@deepseek-ai/dsh-app-boot')
+  } catch (error) {
+    lastError = error
+  }
+  console.error(`cannot import '@deepseek-ai/dsh-app-boot'`
+    + ` (${lastError instanceof Error ? lastError.message : String(lastError)})`
+    + ' — run npm install in the repository holding the dsh-seam payload')
+  process.exit(2)
 }
 
 const {
@@ -57,6 +80,15 @@ const {
   getDshRuntimeVersion,
   pluginCompatibilityWarning,
 } = await loadAppBoot()
+
+if (typeof evaluatePluginCompatibility !== 'function'
+  || typeof getDshRuntimeVersion !== 'function'
+  || typeof pluginCompatibilityWarning !== 'function') {
+  console.error("'@deepseek-ai/dsh-app-boot' does not export the compatibility gate API"
+    + ' (evaluatePluginCompatibility / getDshRuntimeVersion / pluginCompatibilityWarning)'
+    + ' — install the version pinned by dsh-seam')
+  process.exit(2)
+}
 
 /** Render an issue with both the official human diagnostic and the raw record. */
 function detail(issue) {
@@ -109,7 +141,16 @@ function failUnparseableRange(range, probe, regex, expectation) {
   process.exit(1)
 }
 
-const manifest = JSON.parse(readFileSync(MANIFEST_URL, 'utf8'))
+// 清单读入门（exit 2）：package.json 缺失或 JSON 损坏属于「未能完成验证」，
+// 绝不让裸栈崩溃冒充任何兼容性结论。
+let manifest
+try {
+  manifest = JSON.parse(readFileSync(MANIFEST_URL, 'utf8'))
+} catch (error) {
+  console.error(`cannot read the manifest ${fileURLToPath(MANIFEST_URL)}`
+    + ` (${error instanceof Error ? error.message : String(error)}) — a readable package.json is required to run the gate`)
+  process.exit(2)
+}
 const runtimeVersion = getDshRuntimeVersion()
 // A wholly missing `engines` object used to die on the label interpolation
 // below (`Cannot read properties of undefined`) instead of the friendly
