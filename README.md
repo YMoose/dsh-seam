@@ -292,7 +292,7 @@ npm test
 ### 5.2 适用范围与职责划分（工具链 vs 插件仓）
 
 - **适用范围**：严格限定为 **Cordis 插件**（基本操作单位为声明了 `@deepseek-ai/*` 依赖的单个 DSH 插件 npm 包，见 [problem-scope.md §2.1](docs/problem-scope.md#21-装配层packagejson-与依赖树装配进-tsc-之前)）。未声明任何 `@deepseek-ai/*` 依赖的非插件普通目录、外围独立仓库、无 `@deepseek-ai/*` npm 依赖的纯静态清单仓库，或本地（含父级 workspace）未安装 `node_modules/@deepseek-ai`（且未通过 `--types-root` 或 `--upstream` 指定外部类型目录）的仓库，均会在数据收集或环境准备阶段判定为**未能完成验证（`exit 2`）**（见 [design.md §2.2.1](docs/design.md#221-定位待检插件包)、[§2.3.1](docs/design.md#231-准备环境)），绝不以空跑假阴性放行。
-- **与相邻工具及插件仓测试的分工（[problem-scope.md §2.3.2](docs/problem-scope.md#232-cordis-运行层内部的契约显隐递进与职责划分)）**：`dsh-seam` 在装配层与 `tsc` 编译层做静态契约裁决，并在测试套件模式下核对隐含依赖（L0 绕过点）是否均已覆盖、并绑定至产生真实容器/探针交互的用户定义测试；进入 Cordis 运行层后，**宿主通用装载与启动契约**（在真实宿主环境中安装插件、启动容器、解析 `inject` 时序与执行 `apply(ctx, config)` 挂载）可由外部通用运行时巡检工具（如社区项目 [dsh-plugin-health](https://github.com/EasonMWS/dsh-plugin-health)）跨仓批量裁决，而深入业务回调执行期的**业务事件流转、堆内存对象引用（`WeakMap` Identity）与 L0 运行时规则**则交由插件仓自身的运行时白盒测试完成最终裁决。
+- **与相邻工具及插件仓测试的分工（[problem-scope.md §2.3.2](docs/problem-scope.md#232-cordis-运行层内部的契约显隐递进与职责划分)）**：`dsh-seam` 在装配层与 `tsc` 编译层做静态契约裁决，并在测试套件模式下核对隐含依赖（L0 绕过点）是否均已覆盖、并绑定至产生真实的插件挂载或事件交互的用户定义测试；进入 Cordis 运行层后，**宿主通用装载与启动契约**（在真实宿主环境中安装插件、启动容器、解析 `inject` 时序与执行 `apply(ctx, config)` 挂载）可由外部通用运行时巡检工具（如社区项目 [dsh-plugin-health](https://github.com/EasonMWS/dsh-plugin-health)）跨仓批量裁决，而深入业务回调执行期的**业务事件流转、堆内存对象引用（`WeakMap` Identity）与 L0 运行时规则**则交由插件仓自身的运行时白盒测试完成最终裁决。
 - **文件所有权划分**：
 
 | 文件类别 | 具体文件 / 模块 | 所有权与职责边界 |
