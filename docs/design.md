@@ -191,7 +191,7 @@ digraph ConclusionSpace {
 
 #### 3.2.1 `coupling.json` 耦合面快照
 
-`coupling.json` 耦合面快照是耦合面数据中 `tsc` 编译层静态耦合数据与版本信息在磁盘上的持久化文件。作为跨仓共享文件，它遵循以下自包含与安全校验规范：
+`coupling.json` 耦合面快照是耦合面数据中的环境装配与版本溯源数据以及 `tsc` 编译层静态耦合数据在磁盘上的持久化文件。作为跨仓共享文件，它遵循以下自包含与安全校验规范：
 
 - 版本与生成器信息：记录 `schemaVersion`、`generator: { dshSeam, typescript }` 与 `generatedAt`（`scan --write` 落盘时保持幂等写入：静态耦合面数据内容未变时不重写文件刷新 `generatedAt` 时间戳），排障时可直接区分“上游接口变更”与“扫描工具或编译器升级”。验证引擎与写入命令遇到未知高版本 `schemaVersion` 时在前置阶段对称拒绝执行（`exit 2`）并提示升级工具（缺失该字段的旧版文件按当前语义兼容处理）。
 - 内容自包含：源码 `.ts` 内部的 `declare module` 接口扩展直接保存在 `coupling.json` 耦合面快照中，使跨仓验证无需回读源码即可还原插件的类型扩展。
@@ -216,8 +216,8 @@ DSH 耦合面测试库（`tests/seam/`）由 `dsh-seam sync` 从工具仓 `paylo
 3. 测试框架适配（优先适配 `Vitest`，兼容 `node:test`）：
    优先与 DSH 宿主及主流插件仓使用的 `Vitest` 管线结合（无需额外 `tsc -> dist-test` 编译步骤，也可与宿主官方客户端测试底座 `@deepseek-ai/dsh-client-test-runtime` 共用同一套 Vitest 管线），同时原生兼容零依赖的 Node.js `node:test` 管线。
 4. 提供协同官方测试包与耦合面数据的测试原语：
-   为避免在测试中伪造宿主业务逻辑导致与上游实际行为脱节，测试库基于真实的 `@deepseek-ai/cordis` 容器、插件仓已安装的官方测试包（`dsh-*-testkit` / `dsh-client-test-runtime`）与上游包，以及 `coupling.json` 耦合面数据，提供测试原语：
-   - 插件挂载（`mountPlugin`）：以空 Cordis 容器（`new Context()`）为基础，先按测试需要加载已安装的真实 `@deepseek-ai/dsh-*` 服务或官方测试包（如 `@deepseek-ai/dsh-agent-loop-testkit`。若测试无需真实上游服务则不加载），再由测试库对照 `coupling.json` 的 `injectedServices` 自动将容器内尚未加载的其余依赖服务补齐为带调用记录（`calls`）的测试 Mock 服务（未在 `stubs` 中声明的非注册方法调用直接报错，支持通过 `omit` 故意省略服务以验证缺失降级），最后执行 `inject` 预检并挂载被测插件，在测试结束时幂等执行 `dispose()`。
+   为避免在测试中伪造宿主业务逻辑导致与上游实际行为脱节，测试库基于真实的 `@deepseek-ai/cordis` `Context` 实例、插件仓已安装的官方测试包（`dsh-*-testkit` / `dsh-client-test-runtime`）与上游包，以及 `coupling.json` 耦合面数据，提供测试原语：
+   - 插件挂载（`mountPlugin`）：以空 `Context` 实例（`new Context()`）为基础，先按测试需要加载已安装的真实 `@deepseek-ai/dsh-*` 服务或官方测试包（如 `@deepseek-ai/dsh-agent-loop-testkit`。若测试无需真实上游服务则不加载），再由测试库对照 `coupling.json` 的 `injectedServices` 自动将尚未加载的其余依赖服务补齐为带调用记录（`calls`）的测试 Mock 服务（未在 `stubs` 中声明的非注册方法调用直接报错，支持通过 `omit` 故意省略服务以验证缺失降级），最后执行 `inject` 预检并挂载被测插件，在测试结束时幂等执行 `dispose()`。
    - 事件驱动与回调执行校验：既支持通过官方测试包执行真实场景动作（如发送消息、调用 `@deepseek-ai/dsh-tool-testkit` 的 `executeToolFixture` 执行工具）由真实上游模块自然产出事件，也支持在未加载对应上游模块时直接调用 `emit` / `parallel` / `waterfall` 派发事件，使得被测插件源码中的 `ctx.on(...)` 事件回调函数真正执行。测试库自动校验目标回调函数在测试中确实被触发执行（防止回调一次未跑而空跑通过），且一旦回调函数在执行中抛出异常即直接判测试失败。
 5. 测试运行期插件挂载与真实执行校验：
    在测试运行期，测试库读取 `coupling.json` 耦合面快照、当前 `node_modules` 环境与用户定义测试，执行真实 `new Context()` 插件挂载验证与用户定义的隐含依赖测试用例，并校验每条用户定义测试确实通过上述测试原语执行（拦截空函数 `() => {}` 假通过）。
@@ -227,6 +227,6 @@ DSH 耦合面测试库（`tests/seam/`）由 `dsh-seam sync` 从工具仓 `paylo
 用户定义测试指插件开发者借用 DSH 耦合面测试库原语编写、用于覆盖隐含依赖的运行时测试文件（如 `tests/seam.test.ts`）。当插件源码使用主动绕过静态类型检查的写法时，`tsc` 编译层无法在编译期证明其兼容性，需要插件开发者在用户定义测试中完成：
 
 1. 关联目标隐含依赖并编写运行时测试（`defineSeamTest`）：
-   提供隐含依赖的唯一标识，通过其关联源码中的对应隐含依赖并编写调用测试库原语的测试函数（也可按需声明跨函数判空豁免 `overrides`），供 `scan --check --implicit` 核对覆盖率，并在运行测试时执行断言。
+   提供隐含依赖的唯一标识，通过其关联源码中的对应隐含依赖并编写调用测试库原语的测试函数，供 `scan --check --implicit` 核对覆盖率，并在运行测试时执行断言。
 2. 调用测试库运行验证：
    在同一测试文件中调用耦合面测试库，传入上述隐含依赖测试，运行 `vitest` 或 `node --test` 时，测试库结合本仓 `coupling.json` 与当前运行环境，自动执行真实 `new Context()` 插件挂载验证与隐含依赖运行时测试，并校验每条测试均产生了真实的插件挂载或事件交互。

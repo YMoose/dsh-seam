@@ -200,8 +200,8 @@ npm test
 #### DSH 耦合面测试库（`tests/seam/`）：耦合面原语 + 测试运行期插件挂载与真实执行校验
 
 - **运行器解耦（优先适配 `Vitest`，兼容 `node:test`）**：耦合面测试库不硬编码绑定单一测试框架：优先与 DSH 宿主及主流插件仓使用的 **Vitest** 管线深度结合（无需额外 `tsc -> dist-test -> node --test` 编译步骤，并可在同一套测试中与宿主官方客户端测试底座 `@deepseek-ai/dsh-client-test-runtime` / `@testing-library/react` 组合），同时原生兼容零依赖的 Node.js **`node:test`** 管线。
-- **往上：高层耦合面测试原语（只做耦合面托盘，不伪造宿主业务实现）**：为避免在测试中伪造宿主业务逻辑导致与上游实际行为脱节，测试库基于真实的 `@deepseek-ai/cordis` 容器、插件仓已安装的官方测试包（`dsh-*-testkit` / `dsh-client-test-runtime`）与上游包，以及 `coupling.json` 耦合面数据，提供测试原语：
-  1. **插件挂载（`mountPlugin`）**：以空 Cordis 容器（`new Context()`）为基础，先按测试需要加载已安装的真实 `@deepseek-ai/dsh-*` 服务或官方测试包（如 `@deepseek-ai/dsh-agent-loop-testkit`。若测试无需真实上游服务则不加载），再由测试库对照 `coupling.json` 的 `injectedServices` 自动将容器内尚未加载的其余依赖服务补齐为带调用记录（`calls`）的测试 Mock 服务（未在 `stubs` 中声明的非注册方法调用直接报错，支持通过 `omit` 故意省略服务以验证缺失降级），最后执行 `inject` 预检并挂载被测插件，在测试结束时幂等执行 `dispose()`。
+- **往上：高层耦合面测试原语（只做耦合面托盘，不伪造宿主业务实现）**：为避免在测试中伪造宿主业务逻辑导致与上游实际行为脱节，测试库基于真实的 `@deepseek-ai/cordis` `Context` 实例、插件仓已安装的官方测试包（`dsh-*-testkit` / `dsh-client-test-runtime`）与上游包，以及 `coupling.json` 耦合面数据，提供测试原语：
+  1. **插件挂载（`mountPlugin`）**：以空 `Context` 实例（`new Context()`）为基础，先按测试需要加载已安装的真实 `@deepseek-ai/dsh-*` 服务或官方测试包（如 `@deepseek-ai/dsh-agent-loop-testkit`。若测试无需真实上游服务则不加载），再由测试库对照 `coupling.json` 的 `injectedServices` 自动将尚未加载的其余依赖服务补齐为带调用记录（`calls`）的测试 Mock 服务（未在 `stubs` 中声明的非注册方法调用直接报错，支持通过 `omit` 故意省略服务以验证缺失降级），最后执行 `inject` 预检并挂载被测插件，在测试结束时幂等执行 `dispose()`。
   2. **事件驱动与回调执行校验**：既支持通过官方测试包执行真实场景动作（如发送消息、调用 `@deepseek-ai/dsh-tool-testkit` 的 `executeToolFixture` 执行工具）由真实上游模块自然产出事件，也支持在未加载对应上游模块时直接调用 `emit` / `parallel` / `waterfall` 派发事件，使得被测插件源码中的 `ctx.on(...)` 事件回调函数真正执行。测试库自动校验目标回调函数在测试中确实被触发执行（防止回调一次未跑而空跑通过），且一旦回调函数在执行中抛出异常即直接判测试失败。该原语用于验证回调内部对上游载荷的 `as` 类型断言、`JsonValue` 读取或跨事件共享同一内存引用的 `WeakMap` 关联。
 - **往下：测试运行期插件挂载与真实执行校验（专注 Cordis 运行层）**：在测试运行期，测试库读取 `coupling.json` 耦合面快照、当前 `node_modules` 环境与用户定义测试，在测试框架中执行 Cordis 运行层检查（不重复做静态类型探针编译验证与隐含依赖覆盖核对——分别归 `verify` 与 `scan --check --implicit` 脚本）：
   1. **真实 `new Context()` 插件挂载与用户定义测试执行**：在真实 Cordis `new Context()` 上协同插件仓已安装的官方测试包（如 `dsh-*-testkit` / `dsh-client-test-runtime`），并根据耦合面数据记录的依赖服务（`injectedServices`）差集补齐边界测试 Mock 服务，挂载被测插件并运行用户定义测试（包括触发事件驱动插件回调、省略可选服务验证降级处理）；
@@ -279,7 +279,7 @@ npm test
 - **L1（源码显式 `import`）**：当前源码文件顶部显式写入 `import ... from '@deepseek-ai/...'`，`tsc` 直接加载对应上游包的 `.d.ts`；
 - **L2（本插件仓自身的类型扩展）**：插件在自身仓库内编写了 `declare module '@deepseek-ai/...'`，分为仓内手写的**独立 `.d.ts` 声明文件**（收集范围为插件包根目录 `*.d.ts`、`src/`、`types/`，不含构建产物目录）与 `.ts` 业务源码内部的**源码内联声明扩展**；
 - **L3（未显式导入的间接声明合并）**：类型扩展来自其他插件包或同仓其他文件（当前源码文件顶部并未显式 `import` 提供方），仅在整仓编译时借助全局声明合并间接可见；
-- **L4（跨插件动态注入服务）**：源码访问其他插件在运行时动态挂载到容器上的服务 `ctx.someService`（通常配合 `export const inject = ['someService']`）。
+- **L4（跨插件动态注入服务）**：源码访问其他插件在运行时动态挂载到 `Context` 上的服务 `ctx.someService`（通常配合 `export const inject = ['someService']`）。
 
 `dsh-seam` 对这五层类型来源按三类职责边界分别处理，做到既不漏报真实破坏、也不对 `Context` 未声明属性误报（对应的开发与代码红线见 [AGENTS.md](AGENTS.md)）：
 
@@ -292,7 +292,7 @@ npm test
 ### 5.2 适用范围与职责划分（工具链 vs 插件仓）
 
 - **适用范围**：严格限定为 **Cordis 插件**（基本操作单位为声明了 `@deepseek-ai/*` 依赖的单个 DSH 插件 npm 包，见 [problem-scope.md §2.1](docs/problem-scope.md#21-装配层packagejson-与依赖树装配进-tsc-之前)）。未声明任何 `@deepseek-ai/*` 依赖的非插件普通目录、外围独立仓库、无 `@deepseek-ai/*` npm 依赖的纯静态清单仓库，或本地（含父级 workspace）未安装 `node_modules/@deepseek-ai`（且未通过 `--types-root` 或 `--upstream` 指定外部类型目录）的仓库，均会在数据收集或环境准备阶段判定为**未能完成验证（`exit 2`）**（见 [design.md §2.2.1](docs/design.md#221-定位待检插件包)、[§2.3.1](docs/design.md#231-准备环境)），绝不以空跑假阴性放行。
-- **与相邻工具及插件仓测试的分工（[problem-scope.md §2.3.2](docs/problem-scope.md#232-cordis-运行层内部的契约显隐递进与职责划分)）**：`dsh-seam` 在装配层与 `tsc` 编译层做静态契约裁决，并在测试套件模式下核对隐含依赖（L0 绕过点）是否均已覆盖、并绑定至产生真实的插件挂载或事件交互的用户定义测试；进入 Cordis 运行层后，**宿主通用装载与启动契约**（在真实宿主环境中安装插件、启动容器、解析 `inject` 时序与执行 `apply(ctx, config)` 挂载）可由外部通用运行时巡检工具（如社区项目 [dsh-plugin-health](https://github.com/EasonMWS/dsh-plugin-health)）跨仓批量裁决，而深入业务回调执行期的**业务事件流转、堆内存对象引用（`WeakMap` Identity）与 L0 运行时规则**则交由插件仓自身的运行时白盒测试完成最终裁决。
+- **与相邻工具及插件仓测试的分工（[problem-scope.md §2.3.2](docs/problem-scope.md#232-cordis-运行层内部的职责划分)）**：`dsh-seam` 在装配层与 `tsc` 编译层做静态契约裁决，并在测试套件模式下辅助插件完成挂载与事件驱动，核对隐含依赖（L0 绕过点）是否均已被插件仓的运行时测试覆盖且触发了真实的插件挂载或事件交互；进入 Cordis 运行层后，**真实宿主环境下的安装与启动契约**（在真实完整宿主环境中安装并启动插件、装载 `dsh.client.inject` 前端模块）只需在真实宿主环境中实际安装并启动插件即可自动完成验证（如社区项目 [dsh-plugin-health](https://github.com/EasonMWS/dsh-plugin-health)），而**插件挂载、业务事件回调与 L0 隐含依赖**的具体业务场景构造与断言则由插件仓自身的运行时测试完成。
 - **文件所有权划分**：
 
 | 文件类别 | 具体文件 / 模块 | 所有权与职责边界 |
