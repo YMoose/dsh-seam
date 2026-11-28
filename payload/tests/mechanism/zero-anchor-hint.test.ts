@@ -60,7 +60,7 @@ test('verify names the empty type-anchor surface explicitly instead of a bare 0/
       encoding: 'utf8', timeout: 60_000, cwd: root, env: { ...process.env, DSH_SEAM_ROOT: root },
     })
     assert.equal(scanned.status, 0, `scanner failed:\n${scanned.stdout}\n${scanned.stderr}`)
-    const verified = spawnSync(process.execPath, [VERIFY, 'coupling.json'], {
+    const verified = spawnSync(process.execPath, [VERIFY], {
       encoding: 'utf8', timeout: 120_000, cwd: root, env: { ...process.env, DSH_SEAM_ROOT: root },
     })
     assert.equal(verified.status, 0, `a zero-anchor repo must stay green (advisory hint, not a failure):\n${verified.stdout}\n${verified.stderr}`)
@@ -145,7 +145,7 @@ test('repos with real type anchors never show the zero-anchor hint', () => {
       encoding: 'utf8', timeout: 60_000, cwd: root, env: { ...process.env, DSH_SEAM_ROOT: root },
     })
     assert.equal(scanned.status, 0, scanned.stderr)
-    const verified = spawnSync(process.execPath, [VERIFY, 'coupling.json'], {
+    const verified = spawnSync(process.execPath, [VERIFY], {
       encoding: 'utf8', timeout: 120_000, cwd: root, env: { ...process.env, DSH_SEAM_ROOT: root },
     })
     assert.equal(verified.status, 0, verified.stdout)
@@ -189,7 +189,7 @@ test('dsh-nce manifest-only plugin: scan --write and local verify stay exit 0 wi
     assert.equal(scanned.status, 0, `a manifest-only plugin is a legal scan target:\n${scanned.stdout}\n${scanned.stderr}`)
     assert.equal(existsSync(join(root, 'coupling.json')), true, 'scan --write still materializes the (empty) contract')
 
-    const verified = spawnSync(process.execPath, [VERIFY, 'coupling.json'], {
+    const verified = spawnSync(process.execPath, [VERIFY], {
       encoding: 'utf8', timeout: 120_000, cwd: root, env: { ...process.env, DSH_SEAM_ROOT: root },
     })
     assert.equal(verified.status, 0, `a manifest-only plugin with 0/0 probes is a legal green target:\n${verified.stdout}\n${verified.stderr}`)

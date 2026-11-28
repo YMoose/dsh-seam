@@ -100,7 +100,7 @@ test('scanner names the native typescript build instead of crashing on ts.Syntax
 test('verify names the native typescript build before loading the engine', () => {
   const root = writeConsumerFixture()
   try {
-    const output = runScript(join(root, 'scripts', 'verify-coupling.mjs'), ['coupling.json'], root)
+    const output = runScript(join(root, 'scripts', 'verify-coupling.mjs'), [], root)
     // 三态退出码：编译器环境失守（所有解析锚点只有原生存根）是「问题空间
     // 外、未能完成验证」= exit 2，不得与问题空间内的契约违约（exit 1）混淆。
     assert.match(output, /^exit=2$/m, 'the native stub must fail verification as an environment failure (exit 2)')

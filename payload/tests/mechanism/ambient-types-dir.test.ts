@@ -71,7 +71,7 @@ test('a L2a declaration under types/ must join the probe program: no broken root
   const root = writeFixture()
   try {
     for (const script of [ANALYZE, VERIFY]) {
-      const result = spawnSync(process.execPath, script === ANALYZE ? [script, '--write'] : [script, 'coupling.json'], {
+      const result = spawnSync(process.execPath, script === ANALYZE ? [script, '--write'] : [script], {
         encoding: 'utf8', timeout: 120_000, cwd: root, env: { ...process.env, DSH_SEAM_ROOT: root },
       })
       assert.equal(result.status, 0,

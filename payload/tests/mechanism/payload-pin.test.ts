@@ -97,14 +97,14 @@ test('event payload pin survives probe generation: nullable widening must fail v
       'an unguarded payload field read is pinned in the contract')
 
     // 基准：上游字段非空时全绿。
-    const baseline = spawnSync(process.execPath, [VERIFY, 'coupling.json'], {
+    const baseline = spawnSync(process.execPath, [VERIFY], {
       encoding: 'utf8', timeout: 120_000, cwd: root, env: { ...process.env, DSH_SEAM_ROOT: root },
     })
     assert.equal(baseline.status, 0, `baseline must be green:\n${baseline.stdout}\n${baseline.stderr}`)
 
     // 上游把非空字段改成可空：契约 pin=true，verify 必须红（Exclude 检查生效）。
     writeFileSync(join(root, 'node_modules', '@deepseek-ai', 'dsh-foo', 'index.d.ts'), dshFooDts('string | undefined'))
-    const widened = spawnSync(process.execPath, [VERIFY, 'coupling.json'], {
+    const widened = spawnSync(process.execPath, [VERIFY], {
       encoding: 'utf8', timeout: 120_000, cwd: root, env: { ...process.env, DSH_SEAM_ROOT: root },
     })
     assert.notEqual(widened.status, 0,

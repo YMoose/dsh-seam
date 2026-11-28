@@ -79,10 +79,12 @@ digraph ConclusionSpace {
    - 生成工具版本（`generator`）
 2. **问题空间三层耦合数据**（供执行裁决使用，对应 [problem-scope.md §2](problem-scope.md#2-生命周期切分问题空间层次)）：
    - 装配层：插件 `package.json` 配置与依赖版本数据
-   - `tsc` 编译层：静态类型接触面与 `Context` 未声明属性
+   - `tsc` 编译层：
+      - 静态类型接触面（显式导入、事件 hook、属性访问路径与前置守卫/非空约束、判别字面量、源码 `.ts` 内联 `declare module` 接口扩展）
+      - `Context` 未声明属性与依赖服务注入清单（`injectedServices`，静态层用于区分已在 `inject` 中声明/未声明的 `Context` 未声明属性，测试套件模式运行期供 `mountPlugin` 补齐测试 Mock 服务）
    - Cordis 运行层：源码中绕过静态类型检查的隐含依赖（及可选的用于覆盖它们的用户定义测试）
 
-> 内存交接与落盘为 `coupling.json` 耦合面快照作用类似 `package-lock.json`：可以记录插件在已知良好版本下的类型定义状态，记录各属性访问链的起点类型，以及哪些 `Context` 属性在当前版本下属于已声明属性（已由显式导入的模块扩充声明）、哪些原本就属于 `Context` 未声明属性。若无此快照，当本地先升级了 `node_modules` 再运行现场内存扫描时，被上游新版本删除的 `Context` 已声明属性会因失去旧版参照而被误当成“原本就属于 `Context` 未声明属性”放行。
+耦合面数据既可在内存中直接交接（零配置模式），也可将环境装配与版本溯源数据及 `tsc` 编译层静态耦合数据持久化为插件包根目录下的 `coupling.json` 耦合面快照。
 
 ### 2.2 收集数据
 
@@ -116,7 +118,7 @@ digraph ConclusionSpace {
 
 **未能完成验证（`exit 2`）的触发条件**
    - 磁盘 `coupling.json` 耦合面快照或配置文件缺失、JSON/TS 语法损坏或非合法对象结构（如 `coupling.json` 耦合面快照缺 `fieldPaths` 对象、开启隐含依赖门禁时用户定义测试缺失或损坏）。
-   - 外部输入的 `coupling.json` 耦合面快照中的包名、类型名与属性标识符未通过代码合成白名单校验。
+   - 磁盘 `coupling.json` 耦合面快照中的包名、类型名与属性标识符未通过代码合成白名单校验。
    - `scan --write` 检测到磁盘已有高于当前工具支持版本的 `schemaVersion`（对称拒绝覆写以防销毁未知字段）。
 
 ### 2.3 执行验证
@@ -130,10 +132,10 @@ digraph ConclusionSpace {
 **环境装配与编译器内核加载**
    - 向上查找本地 `node_modules` 与拼装跨版本混合符号链接树：
       1. 从插件包根目录向父目录定位最近的 `node_modules/@deepseek-ai`（兼容 workspace 依赖提升）。
-      2. 在 `--upstream <ver>` 或 `--types-root` 跨版本验证时，按耦合面数据汇总的目标 `@deepseek-ai/*` 依赖包集合（合并 `package.json` 依赖声明与静态耦合面中引用的上游包名，含命令行显式传入的 `coupling.json` 耦合面快照文件），调用 `npm` 子进程（统一启用 `shell: true` 兼容 Windows `npm.cmd` 与 POSIX）拉取目标版本 `@deepseek-ai/dsh-*` 业务包。
+      2. 在 `--upstream <ver>` 或 `--types-root` 跨版本验证时，按耦合面数据汇总的目标 `@deepseek-ai/*` 依赖包集合（合并插件包 `package.json` 依赖声明与静态耦合面中引用的上游包名），调用 `npm` 子进程（统一启用 `shell: true` 兼容 Windows `npm.cmd` 与 POSIX）拉取目标版本 `@deepseek-ai/dsh-*` 业务包。
       3. 通过符号链接将新拉取的 `@deepseek-ai/dsh-*` 与本地已安装的 `@deepseek-ai/cordis` 等独立版本号基础框架包拼装到同一棵临时 `node_modules/@deepseek-ai/` 目录树中，并开启 `preserveSymlinks`（在 `NodeNext` 模块解析下，`tsconfig.paths` 无法拦截外部依赖包内部的模块寻址；`@deepseek-ai/dsh-*` 的 `.d.ts` 中编写的 `declare module '@deepseek-ai/cordis'` 会从该业务包所在目录出发寻找同级 `node_modules/@deepseek-ai/cordis`，只有将两者拼入同一目录树且开启 `preserveSymlinks` 阻止软链解析回原真实路径，各业务包的声明合并才能挂载到同一个 `Context` 接口实例上）。
    - 校验 `schemaVersion`：读取磁盘 `coupling.json` 耦合面快照时，核对其 `schemaVersion` 是否受当前工具支持。
-   - 加载/回退编译器内核：为保证类型收窄语义及 `.d.ts` 语法兼容性与插件实际构建环境一致，单仓检查优先加载插件包自身安装的 `typescript`，脱离插件仓或遇到尚未暴露经典 Compiler API 的 `typescript@7.0.x`（Go 原生重写版，`7.0.x` 根导出仅为 4 行版本存根）时，自动回退至工具侧与宿主水位对齐的 5.x/6.x 编译器内核。
+   - 加载/回退编译器内核：为保证类型收窄语义及 `.d.ts` 语法兼容性与插件实际构建环境一致，单仓检查优先加载插件包自身安装的 `typescript`，插件包未安装或遇到尚未暴露经典 Compiler API 的 `typescript@7.0.x`（Go 原生重写版，`7.0.x` 根导出仅为 4 行版本存根）时，自动回退至工具侧与宿主水位对齐的 5.x/6.x 编译器内核。
 
 **未能完成验证（`exit 2`）的触发条件**
    - 未找到目标 `@deepseek-ai/*` 依赖环境：插件存在静态类型耦合或声明了 `@deepseek-ai/*` 依赖，但本地（含父级 workspace）未安装 `node_modules/@deepseek-ai`，且未通过 `--types-root` 或 `--upstream` 指定外部类型目录
@@ -183,19 +185,16 @@ digraph ConclusionSpace {
 
 ### 3.2 单文件契约模式
 
-此模式插件仓库维护一份 `coupling.json` 耦合面快照。这一步跨过了耦合面数据的落盘边界，补齐了无落盘时缺失的能力：
-- 记录已知良好版本下的类型定义状态（防止本地升级依赖后被上游删除的 `Context` 已声明属性因失去旧版参照而退化为 `Context` 未声明属性漏报），并在 CI 中由 `scan --check` 守护快照与源码同步；
-- 支持脱离插件源码与 `npm install` 直接做跨仓验证。
+此模式插件仓库在插件包根目录下维护一份 `coupling.json` 耦合面快照。这一步跨过了耦合面数据的落盘边界，补齐了无落盘时缺失的能力：锚定已知良好上游版本下的调用面与 `Context` 属性声明归属（防止先升级本地 `node_modules` 再验证时，被上游删除的 `Context` 已声明属性因失去旧版参照而退化为 `Context` 未声明属性被漏放），并在 CI 中由 `scan --check` 守护快照与源码同步，使上游耦合变更在 PR diff 中直接可见。
 
 在问题空间上，由于仍未引入插件自身的运行时测试断言，其裁决边界依然限制在静态层。
 
 #### 3.2.1 `coupling.json` 耦合面快照
 
-`coupling.json` 耦合面快照是耦合面数据中的环境装配与版本溯源数据以及 `tsc` 编译层静态耦合数据在磁盘上的持久化文件。作为跨仓共享文件，它遵循以下自包含与安全校验规范：
+`coupling.json` 耦合面快照是耦合面数据中的环境装配与版本溯源数据以及 `tsc` 编译层静态耦合数据在插件包根目录下的持久化文件，始终依托所在插件包根目录执行验证，与插件包内的 `package.json` 及手写独立 `.d.ts` 协同工作。快照遵循以下版本与安全校验规范：
 
 - 版本与生成器信息：记录 `schemaVersion`、`generator: { dshSeam, typescript }` 与 `generatedAt`（`scan --write` 落盘时保持幂等写入：静态耦合面数据内容未变时不重写文件刷新 `generatedAt` 时间戳），排障时可直接区分“上游接口变更”与“扫描工具或编译器升级”。验证引擎与写入命令遇到未知高版本 `schemaVersion` 时在前置阶段对称拒绝执行（`exit 2`）并提示升级工具（缺失该字段的旧版文件按当前语义兼容处理）。
-- 内容自包含：源码 `.ts` 内部的 `declare module` 接口扩展直接保存在 `coupling.json` 耦合面快照中，使跨仓验证无需回读源码即可还原插件的类型扩展。
-- 外部输入白名单校验：合成为探针代码前，对外部 `coupling.json` 耦合面快照中的包名、类型名与属性标识符做严格白名单校验，防止恶意文件注入任意代码。
+- 输入白名单校验：合成为探针代码前，对 `coupling.json` 耦合面快照中的包名、类型名与属性标识符做严格白名单校验，防止异常或被篡改的契约文件注入任意代码。
 
 ### 3.3 测试套件模式（接入 DSH 耦合面测试库 + 编写用户定义测试）
 

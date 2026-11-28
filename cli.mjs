@@ -9,9 +9,9 @@
  *     check    [--into <consumerDir>]                        —— 纯离线门禁：只比对受管文件哈希
  *     outdated [--into <consumerDir>]                        —— 联网提示上游新版本（advisory，永不阻断）
  *
- *   轨道 B（直接运行：Level 0 零配置体检 / Level 1 显式门禁 / 多契约批量校验）：
+ *   轨道 B（直接运行：Level 0 零配置体检 / Level 1 显式门禁 / monorepo 递归检查）：
  *     scan     [--root <repoDir>] [--write | --check [--implicit] | --json] [--recursive]
- *     verify   [--repo <repoDir>] [<coupling.json> ...] [--recursive] [--types-root <dir> | --upstream <ver|tag>]
+ *     verify   [--repo <repoDir>] [--recursive] [--types-root <dir> | --upstream <ver|tag>]
  *     bump     [--root <repoDir>] [--check | --print-only] [--keep-floor]
  *     compat   [--root <repoDir>] [--manifest <package.json>]
  *     baseline [--root <repoDir>]
@@ -38,7 +38,7 @@ const USAGE = `usage: dsh-seam <command> [options]
   check    [--into <consumerDir>]                                offline gate: managed files match the manifest hashes
   outdated [--into <consumerDir>]                                advisory upstream version notice (never blocks)
   scan     [--root <repoDir>] [--write | --check [--implicit] | --json] [--recursive]  scan source coupling (--check: coupling.json drift gate; --implicit: also gate tests/contracts/implicit-seams.ts)
-  verify   [--repo <repoDir>] [<coupling.json> ...] [--recursive] [--types-root <dir> | --upstream <ver|tag>]  verify coupling contracts (scans in-memory if no coupling.json; --types-root pins the upstream .d.ts set, --upstream fetches one from the registry)
+  verify   [--repo <repoDir>] [--recursive] [--types-root <dir> | --upstream <ver|tag>]  verify coupling contracts in a plugin package (scans in-memory if no coupling.json; --types-root pins the upstream .d.ts set, --upstream fetches one from the registry)
   bump     [--root <repoDir>] [--check | --print-only] [--keep-floor]  check or advance the @deepseek-ai/dsh-* dependency group
   compat   [--root <repoDir>] [--manifest <package.json>]        run the official @deepseek-ai/dsh-app-boot compatibility gate
   baseline [--root <repoDir>]                                    write baseline.json integrity fingerprint from node_modules`
@@ -752,10 +752,10 @@ export function verifyInjectModulesOnRegistry(modules, runView) {
 }
 
 /** --upstream 的包集合闭包（todo §6.1，纯 fs/无网络，供离线单测）：
- *  DSH 系列包 = 各目标仓 coupling（已提交契约优先，否则内存扫描）∪ 仓库
- *  package.json 四个依赖节声明 ∪ 显式 coupling.json 参数引用；client.inject
- *  模块单独成表（只做 registry 存在性检查，不参与 lockstep 装配）。 */
-export function upstreamPackageClosure(repoRoots, files) {
+ *  DSH 系列包 = 各目标插件包 coupling（已提交契约优先，否则内存扫描）∪ 插件包
+ *  package.json 四个依赖节声明；client.inject 模块单独成表（只做 registry
+ *  存在性检查，不参与 lockstep 装配）。 */
+export function upstreamPackageClosure(repoRoots) {
   const names = new Set()
   const readCoupling = (path, label) => {
     try {
@@ -784,9 +784,6 @@ export function upstreamPackageClosure(repoRoots, files) {
     } catch { /* 无 package.json 或损坏：无声明可并入 */ }
     for (const name of dshSeriesPackagesOf(coupling, manifest)) names.add(name)
   }
-  for (const file of files ?? []) {
-    for (const name of dshSeriesPackagesOf(readCoupling(file, file), null)) names.add(name)
-  }
   // manifest 注入模块（design.md 2.8）：纯 JS / manifest 注入形态的唯一可见
   // 耦合声明。不进 lockstep 装配（无探针消费、无版本语义），只做 registry
   // 存在性检查——上游改名/下架在装配阶段显式报错，而不是等用户面板空白。
@@ -809,8 +806,8 @@ export function upstreamPackageClosure(repoRoots, files) {
  *  纯 manifest 形态（仅 client.inject 声明、零 lockstep 包）：存在性检查
  *  通过后返回 null——调用方以无 types-root 方式继续，verify 走自己的
  *  skip/零锚定判定路径（design.md 2.7/2.8）。 */
-function buildUpstreamTypesRoot(repoRoots, spec, files) {
-  const { names, injectModules } = upstreamPackageClosure(repoRoots, files)
+function buildUpstreamTypesRoot(repoRoots, spec) {
+  const { names, injectModules } = upstreamPackageClosure(repoRoots)
   if (names.length === 0 && injectModules.size === 0) {
     // 参数合法、目标仓只是没有 lockstep 面：装配未完成（问题空间外），
     // exit 2 而非判红；补齐 --types-root 指引保留。
@@ -906,7 +903,6 @@ function verifyCommand(args) {
   let recursive = false
   let typesRoot
   let upstreamSpec
-  const files = []
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]
     if (arg === '--repo' || arg === '--root') {
@@ -930,11 +926,8 @@ function verifyCommand(args) {
     } else if (arg.startsWith('--')) {
       failUsage(`unknown option for verify: ${arg}`)
     } else {
-      files.push(resolve(process.cwd(), arg))
+      failUsage(`unexpected argument for verify: ${arg} (verify operates on a plugin package directory; use --repo <dir> or --recursive)`)
     }
-  }
-  if (recursive && files.length > 0) {
-    failUsage('--recursive cannot be combined with explicit coupling.json arguments (point --repo at the workspace root instead)')
   }
   if (typesRoot !== undefined && upstreamSpec !== undefined) {
     failUsage('--types-root and --upstream are mutually exclusive (--upstream assembles its own temporary types-root)')
@@ -954,21 +947,16 @@ function verifyCommand(args) {
       process.exit(2)
     }
     // null = 纯 manifest 形态：存在性检查已过、无 lockstep 面可装配，不带
-    // types-root 继续（verify 走 skip/零锚定判定）。显式 coupling.json 参数
-    // 引用的包同样并入闭包（todo §6.1）。
-    typesRootDir = buildUpstreamTypesRoot(targets, upstreamSpec, files) ?? undefined
+    // types-root 继续（verify 走零锚定判定）。
+    typesRootDir = buildUpstreamTypesRoot(targets, upstreamSpec) ?? undefined
   }
   const typesRootArgs = typesRootDir === undefined ? [] : ['--types-root', typesRootDir]
-  if (files.length > 0) {
-    const result = runPayloadScript('scripts/verify-coupling.mjs', [...typesRootArgs, ...files], { DSH_SEAM_ROOT: repoRoot })
-    process.exit(result.status ?? 1)
-  }
 
   /** 单包验证一次：优先已提交契约，否则内存扫描 + 免落盘验证。返回退出码。 */
   const verifyRepoOnce = (targetRoot, label) => {
     const committedCoupling = join(targetRoot, 'coupling.json')
     if (existsSync(committedCoupling)) {
-      const result = runPayloadScript('scripts/verify-coupling.mjs', [...typesRootArgs, committedCoupling], {
+      const result = runPayloadScript('scripts/verify-coupling.mjs', [...typesRootArgs], {
         DSH_SEAM_ROOT: targetRoot,
         ...(label !== undefined ? { DSH_SEAM_LABEL: label } : {}),
       })
@@ -991,8 +979,9 @@ function verifyCommand(args) {
     const tempCoupling = join(tempDir, 'coupling.json')
     writeFileSync(tempCoupling, scanned.stdout)
     try {
-      const result = runPayloadScript('scripts/verify-coupling.mjs', [...typesRootArgs, tempCoupling], {
+      const result = runPayloadScript('scripts/verify-coupling.mjs', [...typesRootArgs], {
         DSH_SEAM_ROOT: targetRoot,
+        DSH_SEAM_COUPLING_FILE: tempCoupling,
         DSH_SEAM_LABEL: `${label ?? targetRoot} (ephemeral)`,
       })
       return result.status ?? 1

@@ -7,19 +7,14 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 /**
- * verify 的输入门（design.md 原则 8，批 3 G5）：契约文件「存在、可解析」
- * 的检查缺位——`JSON.parse(readFileSync(...))` 裸读，文件缺失或 JSON 损坏
- * 时以未捕获异常的调用栈天书崩溃，而非原则 8 要求的就地报错（点名哪个
- * 文件、什么问题、怎么办）；多目标场景下一个坏文件会炸掉整轮运行，
- * 好目标根本不跑——违反「按目标隔离失败、汇总退出」。
- *
- * 本测试锁定输入门三查的前两查（schema 查已有既有测试覆盖）：
- * 1. 不存在的路径 → exit 2 + 干净报错（无调用栈）；
- * 2. 损坏的 JSON → exit 2 + 干净报错；
- * 3. 多目标隔离：坏文件报错归档，好文件照常验证，按 max(2>1>0) 汇总。
+ * verify 的输入门（design.md 原则 8，批 3 G5）：契约文件「存在、可解析、是
+ * 契约对象、schema 受支持、通过白名单」五查先于环境判定——文件缺失或 JSON
+ * 损坏时就地报错返回 exit 2（无调用栈）；脱离插件包目录的孤儿 coupling.json
+ * 位置参数同样在用法门拦截（exit 2）；多包递归场景下按包隔离失败并按
+ * max(2 > 1 > 0) 汇总退出码。
  *
  * 三态退出码（docs/target-discovery-exit2.md / AGENTS 信号源归因）：
- * 输入门失败与依赖环境缺失属「问题空间外、未能完成验证」→ exit 2；
+ * 输入门失败、用法错误与依赖环境缺失属「问题空间外、未能完成验证」→ exit 2；
  * 契约编译失败（探针红、ambient 断裂）属问题空间内违约 → exit 1。
  */
 
@@ -59,19 +54,27 @@ function writeHealthyRepo(): string {
   return root
 }
 
-function runVerify(root: string, targets: string[]): { status: number | null; stdout: string; stderr: string } {
-  const result = spawnSync(process.execPath, [VERIFY, ...targets], {
-    encoding: 'utf8', timeout: 120_000, cwd: root, env: { ...process.env, DSH_SEAM_ROOT: root },
+function runVerify(root: string, args: string[] = []): { status: number | null; stdout: string; stderr: string } {
+  const hasExplicitRoot = args.includes('--root') || args.includes('--repo')
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  if (hasExplicitRoot) {
+    delete env.DSH_SEAM_ROOT
+    delete env.DSH_LOG_ENHANCE_ROOT
+  } else {
+    env.DSH_SEAM_ROOT = root
+  }
+  const result = spawnSync(process.execPath, [VERIFY, ...args], {
+    encoding: 'utf8', timeout: 120_000, cwd: root, env,
   })
   return { status: result.status, stdout: result.stdout, stderr: result.stderr }
 }
 
-test('verify fails cleanly (no stack trace) on a missing coupling.json path', () => {
+test('verify fails cleanly (no stack trace) when coupling.json is missing in the plugin package', () => {
   const root = writeHealthyRepo()
   try {
-    const verified = runVerify(root, ['missing-coupling.json'])
+    const verified = runVerify(root)
     assert.equal(verified.status, 2, 'a missing contract file must fail the input gate as exit 2 (outside the problem space)')
-    assert.match(verified.stderr, /missing-coupling\.json/, 'the error must name the offending file')
+    assert.match(verified.stderr, /coupling\.json/, 'the error must name the offending file')
     assert.match(verified.stderr, /not found|不存在/i, 'the error must say what is wrong')
     assert.doesNotMatch(verified.stderr, /\n\s+at\s/, 'an uncaught-exception stack trace is not a gate message (principle 8: report in place)')
   } finally {
@@ -82,10 +85,10 @@ test('verify fails cleanly (no stack trace) on a missing coupling.json path', ()
 test('verify fails cleanly on a coupling.json that is not valid JSON', () => {
   const root = writeHealthyRepo()
   try {
-    writeFileSync(join(root, 'broken.json'), '{"packages": ')
-    const verified = runVerify(root, ['broken.json'])
+    writeFileSync(join(root, 'coupling.json'), '{"packages": ')
+    const verified = runVerify(root)
     assert.equal(verified.status, 2, 'an unparseable contract file must fail the input gate as exit 2')
-    assert.match(verified.stderr, /broken\.json/, 'the error must name the offending file')
+    assert.match(verified.stderr, /coupling\.json/, 'the error must name the offending file')
     assert.match(verified.stderr, /JSON/i, 'the error must say what is wrong')
     assert.doesNotMatch(verified.stderr, /\n\s+at\s/, 'no stack traces in gate messages')
   } finally {
@@ -110,10 +113,10 @@ test('verify fails cleanly when coupling.json is valid JSON but not a contract o
   const root = writeHealthyRepo()
   try {
     for (const shape of NON_OBJECT_SHAPES) {
-      writeFileSync(join(root, 'shaped.json'), `${shape}\n`)
-      const verified = runVerify(root, ['shaped.json'])
+      writeFileSync(join(root, 'coupling.json'), `${shape}\n`)
+      const verified = runVerify(root)
       assert.equal(verified.status, 2, `shape ${shape} must fail the input gate as exit 2, got exit ${verified.status}`)
-      assert.match(verified.stderr, /shaped\.json/, `shape ${shape}: the error must name the offending file`)
+      assert.match(verified.stderr, /coupling\.json/, `shape ${shape}: the error must name the offending file`)
       assert.match(verified.stderr, /contract|契约/i, `shape ${shape}: the error must say what is wrong`)
       assert.doesNotMatch(verified.stderr, /\n\s+at\s/, `shape ${shape}: no stack traces in gate messages`)
     }
@@ -122,27 +125,11 @@ test('verify fails cleanly when coupling.json is valid JSON but not a contract o
   }
 })
 
-test('input-gate failures are isolated per target: a bad file does not stop good ones', () => {
-  const root = writeHealthyRepo()
-  try {
-    const scanned = spawnSync(process.execPath, [ANALYZE, '--write'], {
-      encoding: 'utf8', timeout: 60_000, cwd: root, env: { ...process.env, DSH_SEAM_ROOT: root },
-    })
-    assert.equal(scanned.status, 0, `scanner failed:\n${scanned.stdout}\n${scanned.stderr}`)
-    const verified = runVerify(root, ['missing-coupling.json', 'coupling.json'])
-    assert.equal(verified.status, 2, 'the aggregate exit reflects the input-gate failure (max 2 > 1 > 0)')
-    assert.match(verified.stderr, /missing-coupling\.json/, 'the bad target is reported')
-    assert.match(verified.stdout, /1\/1 probes compile clean/, 'the good target still runs to completion (per-target isolation)')
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-// ---- L5：verify 的 root 锚定 coupling.json 所属包（决策 15：目标单位=包根） ----
+// ---- L5：verify 的 root 锚定指定插件包（决策 15：目标单位=包根） ----
 
 test('a missing coupling.json fails even when no @deepseek-ai packages are installed (input gate precedes the skip branch)', () => {
   // review 原始形态（G5）：依赖探测曾排在文件读取之前——「无依赖 + 契约
-  // 路径写错」走 skip 分支 exit 0，CI 依赖未安装/路径笔误/schema 不受支持
+  // 缺失」走 skip 分支 exit 0，CI 依赖未安装/契约缺失/schema 不受支持
   // 都可能被静默跳过。输入门必须先行。
   const root = mkdtempSync(join(tmpdir(), 'dsh-input-gate-bare-'))
   try {
@@ -150,17 +137,17 @@ test('a missing coupling.json fails even when no @deepseek-ai packages are insta
       name: 'fixture-input-gate-bare', private: true, type: 'module',
     }, null, 2)}\n`)
     mkdirSync(join(root, 'src'), { recursive: true })
-    const verified = runVerify(root, ['definitely-does-not-exist.json'])
+    const verified = runVerify(root)
     assert.equal(verified.status, 2,
       `the input gate must reject a missing contract before the no-dependencies skip:\n${verified.stdout}\n${verified.stderr}`)
-    assert.match(verified.stderr, /definitely-does-not-exist\.json/)
+    assert.match(verified.stderr, /coupling\.json/)
     assert.doesNotMatch(verified.stdout, /skipped/, 'a missing file must never read as a clean skip')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
 })
 
-test('verify anchors each target to its own package root, not the process cwd (L5)', () => {
+test('verify anchors each target to its own package root via --root, not the process cwd (L5)', () => {
   const monorepo = mkdtempSync(join(tmpdir(), 'dsh-l5-mono-'))
   try {
     // workspaces 提升布局：上游装在仓根 node_modules；子包带 L1 锚定与一个
@@ -188,10 +175,9 @@ test('verify anchors each target to its own package root, not the process cwd (L
       encoding: 'utf8', timeout: 60_000, cwd: pkg, env: { ...process.env, DSH_SEAM_ROOT: pkg },
     })
     assert.equal(scanned.status, 0, `scanner failed:\n${scanned.stdout}\n${scanned.stderr}`)
-    // 从仓根跑子包契约：cwd ≠ 包根。root 语义必须锚定 coupling.json 所属包
-    // （决策 15），否则 ambient 收集范围错位到仓根（断裂不可见）且探针以
-    // 错误的模块语义编译（TS1287 假红）。
-    const verified = runVerify(monorepo, ['packages/foo/coupling.json'])
+    // 从仓根跑子包验证：cwd ≠ 包根。--root 显式锚定子包根目录，ambient 收集
+    // 与向上 node_modules 查找均从子包根出发（无 TS1287 假红且断裂可见）。
+    const verified = runVerify(monorepo, ['--root', 'packages/foo'])
     assert.equal(verified.status, 1,
       `a broken ambient .d.ts is an in-scope contract failure from any cwd (L5 root anchoring + decision 19 A1):\n${verified.stdout}\n${verified.stderr}`)
     const output = `${verified.stdout}\n${verified.stderr}`
@@ -206,20 +192,24 @@ test('verify anchors each target to its own package root, not the process cwd (L
 
 // ---- 三态退出码：用法/参数错误 = 问题空间外（exit 2） ----
 
-test('usage errors (no files, unknown option, missing --types-root value) exit 2', () => {
+test('usage errors (positional coupling.json, unknown option, missing --root/--types-root value) exit 2', () => {
   const root = writeHealthyRepo()
   try {
-    const noFiles = runVerify(root, [])
-    assert.equal(noFiles.status, 2, 'no coupling.json argument is a usage error, not an in-scope failure')
-    assert.match(noFiles.stderr, /usage/)
+    const positional = runVerify(root, ['coupling.json'])
+    assert.equal(positional.status, 2, 'positional coupling.json arguments are rejected (verify operates on plugin package roots)')
+    assert.match(positional.stderr, /unexpected argument/)
 
-    const unknown = runVerify(root, ['--frob', 'coupling.json'])
+    const unknown = runVerify(root, ['--frob'])
     assert.equal(unknown.status, 2, 'unknown options are usage errors (exit 2)')
     assert.match(unknown.stderr, /unknown option/)
 
-    const dangling = runVerify(root, ['coupling.json', '--types-root'])
-    assert.equal(dangling.status, 2, 'a missing --types-root value is a usage error (exit 2)')
-    assert.match(dangling.stderr, /--types-root/)
+    const danglingTypesRoot = runVerify(root, ['--types-root'])
+    assert.equal(danglingTypesRoot.status, 2, 'a missing --types-root value is a usage error (exit 2)')
+    assert.match(danglingTypesRoot.stderr, /--types-root/)
+
+    const danglingRoot = runVerify(root, ['--root'])
+    assert.equal(danglingRoot.status, 2, 'a missing --root value is a usage error (exit 2)')
+    assert.match(danglingRoot.stderr, /--root/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -227,9 +217,9 @@ test('usage errors (no files, unknown option, missing --types-root value) exit 2
 
 // ---- 依赖环境门（docs/target-discovery-exit2.md：nodeModulesBase === null） ----
 
-/** 手写最小契约（绕过扫描器，聚焦环境判定本身）。 */
+/** 手写最小契约到插件包根 coupling.json（绕过扫描器，聚焦环境判定本身）。 */
 function writeBareCoupling(root: string, withPackageRefs: boolean): string {
-  const path = join(root, 'bare-coupling.json')
+  const path = join(root, 'coupling.json')
   writeFileSync(path, `${JSON.stringify({
     schemaVersion: 1,
     packages: withPackageRefs ? { '@deepseek-ai/dsh-foo': {} } : {},
@@ -253,8 +243,8 @@ test('declared @deepseek-ai deps without node_modules is an environment failure 
       devDependencies: { '@deepseek-ai/dsh-foo': '^2.0.0' },
     }, null, 2)}\n`)
     mkdirSync(join(root, 'src'), { recursive: true })
-    const coupling = writeBareCoupling(root, true)
-    const verified = runVerify(root, [coupling])
+    writeBareCoupling(root, true)
+    const verified = runVerify(root)
     assert.equal(verified.status, 2,
       `declared deps + missing node_modules is 2.2.1 environment failure:\n${verified.stdout}\n${verified.stderr}`)
     assert.match(verified.stderr, /missing @deepseek-ai\/\* in node_modules/, 'the error names the missing environment')
@@ -271,8 +261,8 @@ test('coupling package references without node_modules fail as exit 2 even when 
       name: 'fixture-env-gate-bare', private: true, type: 'module',
     }, null, 2)}\n`)
     mkdirSync(join(root, 'src'), { recursive: true })
-    const coupling = writeBareCoupling(root, true)
-    const verified = runVerify(root, [coupling])
+    writeBareCoupling(root, true)
+    const verified = runVerify(root)
     assert.equal(verified.status, 2,
       `a contract with non-empty package references needs a dependency tree:\n${verified.stdout}\n${verified.stderr}`)
     assert.match(verified.stderr, /missing @deepseek-ai\/\* in node_modules/)
@@ -295,14 +285,15 @@ test('a completely unrelated non-plugin directory fails verify and scan --write 
       name: 'fixture-env-gate-empty', private: true, type: 'module',
     }, null, 2)}\n`)
     mkdirSync(join(root, 'src'), { recursive: true })
-    const coupling = writeBareCoupling(root, false)
-    const verified = runVerify(root, [coupling])
+    writeBareCoupling(root, false)
+    const verified = runVerify(root)
     assert.equal(verified.status, 2,
       `an unrelated directory holding a zero-coupling contract is not a verification target:\n${verified.stdout}\n${verified.stderr}`)
     assert.match(verified.stderr, /not a DSH plugin package/, 'the refusal names the admission verdict')
     assert.doesNotMatch(verified.stdout, /skipped/, 'a non-plugin target must never read as a clean skip')
 
     // 扫描侧同一规则（Q1-2）：--write 拒绝，且绝不落盘空 coupling.json。
+    rmSync(join(root, 'coupling.json'), { force: true })
     const scanned = spawnSync(process.execPath, [ANALYZE, '--write'], {
       encoding: 'utf8', timeout: 60_000, cwd: root, env: { ...process.env, DSH_SEAM_ROOT: root },
     })
@@ -322,8 +313,8 @@ test('a manifest-only plugin (engines.dsh) with a zero-coupling contract stays g
       engines: { dsh: '^0.2.0' },
     }, null, 2)}\n`)
     mkdirSync(join(root, 'src'), { recursive: true })
-    const coupling = writeBareCoupling(root, false)
-    const verified = runVerify(root, [coupling])
+    writeBareCoupling(root, false)
+    const verified = runVerify(root)
     assert.equal(verified.status, 0,
       `a manifest-admitted plugin with zero static probes is a legal green target:\n${verified.stdout}\n${verified.stderr}`)
     assert.match(verified.stdout, /0\/0 probes compile clean/, 'the verdict line keeps its familiar shape')
@@ -336,62 +327,60 @@ test('a manifest-only plugin (engines.dsh) with a zero-coupling contract stays g
   }
 })
 
-// ---- 输入门第 5 查：代码合成白名单校验（Phase 3 原则 5 的读路径前置） ----
+// ---- 输入门第 5 查：代码合成白名单校验（读路径前置） ----
 //
 // 契约里的包名、属性访问链、rootType 与判别字面量会被直接合成进探针
 // TypeScript 代码——引号/分号/换行等既是非法字符也是代码注入面，必须在
 // 进入引擎前拦截（exit 2：契约不被接受，未进入问题空间裁决）。
 
-function writeCouplingWith(root: string, name: string, coupling: Record<string, unknown>): string {
-  const path = join(root, name)
-  writeFileSync(path, `${JSON.stringify(coupling, null, 2)}\n`)
-  return path
+function writeCoupling(root: string, coupling: Record<string, unknown>): void {
+  writeFileSync(join(root, 'coupling.json'), `${JSON.stringify(coupling, null, 2)}\n`)
 }
 
 test('coupling keys and synthesized identifiers pass a whitelist gate before the engine runs', () => {
   const root = writeHealthyRepo()
   try {
     // 注入形态的包名（引号 + 代码序列）。
-    const badPackage = writeCouplingWith(root, 'bad-package.json', {
+    writeCoupling(root, {
       packages: { "@deepseek-ai/ok'; import { x } from 'evil'": {} },
       fieldPaths: {}, discriminants: {},
     })
-    const packageRejected = runVerify(root, [badPackage])
+    const packageRejected = runVerify(root)
     assert.equal(packageRejected.status, 2, 'a package key failing the whitelist must be rejected as exit 2')
     assert.match(packageRejected.stderr, /whitelist|白名单|injection|注入/i)
 
     // 注入形态的 rootType（引号但不是合法的 import(...) 类型引用）。
-    const badRootType = writeCouplingWith(root, 'bad-rootype.json', {
+    writeCoupling(root, {
       packages: { '@deepseek-ai/dsh-foo': {} },
       fieldPaths: { '@deepseek-ai/dsh-foo': { id: { rootType: "AgentHandle'; import 'evil", accesses: [{ site: 'src/index.ts:1', guards: [] }] } } },
       discriminants: {},
     })
-    const rootTypeRejected = runVerify(root, [badRootType])
+    const rootTypeRejected = runVerify(root)
     assert.equal(rootTypeRejected.status, 2, 'a rootType with quotes outside the import(...) form must be rejected')
     assert.match(rootTypeRejected.stderr, /rootType/i)
 
     // 注入形态的属性访问链（分号 + 换行序列）。
-    const badPath = writeCouplingWith(root, 'bad-path.json', {
+    writeCoupling(root, {
       packages: { '@deepseek-ai/dsh-foo': {} },
       fieldPaths: { '@deepseek-ai/dsh-foo': { 'id; void x': { rootType: 'AgentHandle', accesses: [{ site: 'src/index.ts:1', guards: [] }] } } },
       discriminants: {},
     })
-    const pathRejected = runVerify(root, [badPath])
+    const pathRejected = runVerify(root)
     assert.equal(pathRejected.status, 2, 'a property chain with semicolons must be rejected')
     assert.match(pathRejected.stderr, /id; void x|whitelist|白名单/i)
 
     // 注入形态的判别字面量（内嵌引号会破坏 `=== '<literal>'` 合成）。
-    const badLiteral = writeCouplingWith(root, 'bad-literal.json', {
+    writeCoupling(root, {
       packages: { '@deepseek-ai/dsh-foo': {} },
       fieldPaths: {},
       discriminants: { '@deepseek-ai/dsh-foo': { type: ["ca'll"] } },
     })
-    const literalRejected = runVerify(root, [badLiteral])
+    const literalRejected = runVerify(root)
     assert.equal(literalRejected.status, 2, 'a discriminant literal with an embedded quote must be rejected')
 
     // 合法 import(...) 类型引用形态不被误拦（封闭白名单的准入面），且作为
     // 完整契约真正跑绿（白名单放行 + 探针编译通过，exit 0）。
-    const importForm = writeCouplingWith(root, 'import-form.json', {
+    writeCoupling(root, {
       packages: { '@deepseek-ai/dsh-foo': {} },
       injectedServices: [],
       srcHooks: [],
@@ -400,7 +389,7 @@ test('coupling keys and synthesized identifiers pass a whitelist gate before the
       fieldPaths: { '@deepseek-ai/dsh-foo': { id: { rootType: "import('@deepseek-ai/dsh-foo').AgentHandle", accesses: [{ site: 'src/index.ts:1', guards: [] }] } } },
       discriminants: {},
     })
-    const importFormRun = runVerify(root, [importForm])
+    const importFormRun = runVerify(root)
     assert.doesNotMatch(importFormRun.stderr, /whitelist|白名单|injection|注入/i,
       `the legit import(...) rootType form must not be flagged:\n${importFormRun.stderr}`)
     assert.equal(importFormRun.status, 0,
@@ -411,25 +400,56 @@ test('coupling keys and synthesized identifiers pass a whitelist gate before the
   }
 })
 
-// ---- 多目标聚合按 max(2 > 1 > 0)：输入门失败压过契约红 ----
+// ---- 多目标聚合按 max(2 > 1 > 0)：--recursive 下输入门失败压过契约红且逐包隔离 ----
 
-test('multi-target aggregation takes the max: an input-gate exit 2 outranks an in-scope contract red', () => {
-  const root = writeHealthyRepo()
-  try {
-    const scanned = spawnSync(process.execPath, [ANALYZE, '--write'], {
-      encoding: 'utf8', timeout: 60_000, cwd: root, env: { ...process.env, DSH_SEAM_ROOT: root },
-    })
-    assert.equal(scanned.status, 0, `scanner failed:\n${scanned.stdout}\n${scanned.stderr}`)
-    // 制造问题空间内的契约红：上游删除被锚定的 id 字段。
-    writePackage(join(root, 'node_modules', '@deepseek-ai', 'dsh-foo'), '@deepseek-ai/dsh-foo', '2.0.0',
-      'export interface AgentHandle { other: string }\n')
-    const redAlone = runVerify(root, ['coupling.json'])
-    assert.equal(redAlone.status, 1, `a broken anchored field is an in-scope contract failure (exit 1):\n${redAlone.stdout}\n${redAlone.stderr}`)
-    const mixed = runVerify(root, ['coupling.json', 'missing-coupling.json'])
-    assert.equal(mixed.status, 2, 'the aggregate exit is the max: input-gate 2 outranks contract red 1')
-    assert.match(mixed.stderr, /missing-coupling\.json/)
-    assert.match(mixed.stdout, /✖/, 'the contract red is still reported per-target')
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
-})
+const repoCli = fileURLToPath(new URL('../../../cli.mjs', import.meta.url))
+if (existsSync(repoCli)) {
+  test('recursive multi-target aggregation takes max(2 > 1 > 0) and isolates per-package failures', () => {
+    const monorepo = mkdtempSync(join(tmpdir(), 'dsh-recursive-agg-'))
+    try {
+      writeFileSync(join(monorepo, 'package.json'), `${JSON.stringify({
+        name: 'mono-agg', private: true, workspaces: ['packages/*'],
+      }, null, 2)}\n`)
+      writePackage(join(monorepo, 'node_modules', '@deepseek-ai', 'dsh-foo'), '@deepseek-ai/dsh-foo', '2.0.0',
+        'export interface AgentHandle { id: string }\n')
+
+      // 子包 1：坏 JSON coupling.json（输入门 exit 2）
+      const pkgBroken = join(monorepo, 'packages', 'a-broken')
+      mkdirSync(join(pkgBroken, 'src'), { recursive: true })
+      writeFileSync(join(pkgBroken, 'package.json'), `${JSON.stringify({
+        name: '@scope/a-broken', version: '0.0.0', type: 'module',
+        devDependencies: { '@deepseek-ai/dsh-foo': '^2.0.0' },
+      }, null, 2)}\n`)
+      writeFileSync(join(pkgBroken, 'coupling.json'), '{"packages": ')
+
+      // 子包 2：健康扫描后上游删字段（问题空间内契约红 exit 1）
+      const pkgRed = join(monorepo, 'packages', 'b-red')
+      mkdirSync(join(pkgRed, 'src'), { recursive: true })
+      writeFileSync(join(pkgRed, 'package.json'), `${JSON.stringify({
+        name: '@scope/b-red', version: '0.0.0', type: 'module',
+        devDependencies: { '@deepseek-ai/dsh-foo': '^2.0.0' },
+      }, null, 2)}\n`)
+      writeFileSync(join(pkgRed, 'src', 'index.ts'),
+        "import type { AgentHandle } from '@deepseek-ai/dsh-foo'\n"
+        + 'export function render(handle: AgentHandle): string { return handle.id }\n')
+      const scanned = spawnSync(process.execPath, [ANALYZE, '--write'], {
+        encoding: 'utf8', timeout: 60_000, cwd: pkgRed, env: { ...process.env, DSH_SEAM_ROOT: pkgRed },
+      })
+      assert.equal(scanned.status, 0, `scanner failed:\n${scanned.stdout}\n${scanned.stderr}`)
+      writePackage(join(monorepo, 'node_modules', '@deepseek-ai', 'dsh-foo'), '@deepseek-ai/dsh-foo', '2.0.0',
+        'export interface AgentHandle { other: string }\n')
+
+      const redAlone = runVerify(pkgRed)
+      assert.equal(redAlone.status, 1, `a broken anchored field is an in-scope contract failure (exit 1):\n${redAlone.stdout}\n${redAlone.stderr}`)
+
+      const mixed = spawnSync(process.execPath, [repoCli, 'verify', '--repo', monorepo, '--recursive'], {
+        encoding: 'utf8', timeout: 120_000,
+      })
+      assert.equal(mixed.status, 2, `the aggregate exit is the max: input-gate 2 outranks contract red 1:\n${mixed.stdout}\n${mixed.stderr}`)
+      assert.match(mixed.stderr, /not valid JSON/i, 'the input-gate failure is reported')
+      assert.match(mixed.stdout, /✖/, 'the contract red subpackage still runs to completion (per-target isolation)')
+    } finally {
+      rmSync(monorepo, { recursive: true, force: true })
+    }
+  })
+}

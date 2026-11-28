@@ -93,7 +93,7 @@ function writeFixture(loggerType: string, sessionType: string, source: string = 
   return root
 }
 
-function run(script: string, root: string, args: readonly string[] = ['coupling.json']):
+function run(script: string, root: string, args: readonly string[] = []):
   { status: number | null; stdout: string; stderr: string } {
   const result = spawnSync(process.execPath, [script, ...args], {
     encoding: 'utf8', timeout: 120_000, cwd: root, env: { ...process.env, DSH_SEAM_ROOT: root },

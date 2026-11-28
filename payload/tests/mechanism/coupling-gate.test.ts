@@ -1196,14 +1196,13 @@ test('payload neutrality: standardSpecs injects no library content of its own', 
   assert.equal(specs.abnormal, undefined, 'no abnormal scenario may ship from the payload itself')
 })
 
-test('verify-coupling.mjs runs standalone without a repo coupling.json and reports missing exports (M6/M8)', () => {
+test('verify-coupling.mjs verifies a plugin root coupling.json, reports missing exports, and rejects detached positional files (M6/M8)', () => {
   const VERIFY_SCRIPT = fileURLToPath(new URL('../../scripts/verify-coupling.mjs', import.meta.url))
   const root = mkdtempSync(join(tmpdir(), 'dsh-verify-root-'))
   const externalDir = mkdtempSync(join(tmpdir(), 'dsh-verify-ext-'))
   try {
     writeMockUpstream(root, true)
-    const couplingPath = join(externalDir, 'external-coupling.json')
-    writeFileSync(couplingPath, JSON.stringify({
+    const contract = JSON.stringify({
       packages: {
         '@deepseek-ai/cordis': { declaredIn: ['devDependencies'], roots: { src: { type: ['src/a.ts'], value: [] } } },
         '@deepseek-ai/dsh-demo': { declaredIn: ['devDependencies'], roots: { src: { type: ['src/a.ts'], value: [] } } },
@@ -1224,9 +1223,20 @@ test('verify-coupling.mjs runs standalone without a repo coupling.json and repor
         },
       },
       discriminants: {},
-    }))
+    })
+    writeFileSync(join(root, 'coupling.json'), contract)
+    const detachedPath = join(externalDir, 'external-coupling.json')
+    writeFileSync(detachedPath, contract)
 
-    const pass = spawnSync(process.execPath, [VERIFY_SCRIPT, couplingPath], {
+    const detached = spawnSync(process.execPath, [VERIFY_SCRIPT, detachedPath], {
+      encoding: 'utf8',
+      timeout: 30_000,
+      env: { ...process.env, DSH_SEAM_ROOT: root },
+    })
+    assert.equal(detached.status, 2, `detached coupling.json positional arg must be rejected:\n${detached.stdout}\n${detached.stderr}`)
+    assert.match(detached.stderr, /unexpected argument/)
+
+    const pass = spawnSync(process.execPath, [VERIFY_SCRIPT], {
       encoding: 'utf8',
       timeout: 30_000,
       env: { ...process.env, DSH_SEAM_ROOT: root },
@@ -1235,7 +1245,7 @@ test('verify-coupling.mjs runs standalone without a repo coupling.json and repor
     assert.match(pass.stdout, /probes compile clean/)
 
     writeFileSync(join(root, 'node_modules/@deepseek-ai/dsh-demo/index.d.ts'), 'export interface Other {}\n')
-    const fail = spawnSync(process.execPath, [VERIFY_SCRIPT, couplingPath], {
+    const fail = spawnSync(process.execPath, [VERIFY_SCRIPT], {
       encoding: 'utf8',
       timeout: 30_000,
       env: { ...process.env, DSH_SEAM_ROOT: root },
@@ -1500,7 +1510,7 @@ export function renderWidget(widget: WidgetProps): string {
     assert.ok(!demoDiscriminants.includes('private/untyped-event'), 'G2: widened string comparison must not enter discriminants')
     assert.ok(!demoDiscriminants.includes('another/private-event'), 'G2: cast comparison must not enter discriminants')
 
-    const verified = spawnSync(process.execPath, [VERIFY_SCRIPT, join(pluginDir, 'coupling.json')], {
+    const verified = spawnSync(process.execPath, [VERIFY_SCRIPT], {
       encoding: 'utf8',
       timeout: 60_000,
       env: { ...process.env, DSH_SEAM_ROOT: pluginDir },
@@ -1544,7 +1554,7 @@ export function apply(ctx: Context): void {
     }
     assert.equal(coupling.fieldPaths['event:agent/unknown-error'], undefined, 'G5: explicit any callback must not generate event field probes')
 
-    const verified = spawnSync(process.execPath, [VERIFY_SCRIPT, join(g5Dir, 'coupling.json')], {
+    const verified = spawnSync(process.execPath, [VERIFY_SCRIPT], {
       encoding: 'utf8',
       timeout: 60_000,
       env: { ...process.env, DSH_SEAM_ROOT: g5Dir },
@@ -1657,7 +1667,7 @@ export function apply(ctx: Context): void {
       discriminants: Record<string, Record<string, string[]>>
     }
 
-    const verified = spawnSync(process.execPath, [VERIFY_SCRIPT, join(pluginDir, 'coupling.json')], {
+    const verified = spawnSync(process.execPath, [VERIFY_SCRIPT], {
       encoding: 'utf8',
       timeout: 60_000,
       env: { ...process.env, DSH_SEAM_ROOT: pluginDir },
@@ -1804,7 +1814,7 @@ export function registerTestHook(ctx: Context): void {
     assert.ok(preStepFieldSeg !== undefined)
     assert.deepEqual(preStepFieldSeg.problems, [], 'H1-prime: imported Session parameter field must still compile clean')
 
-    const verified = spawnSync(process.execPath, [VERIFY_SCRIPT, join(pluginDir, 'coupling.json')], {
+    const verified = spawnSync(process.execPath, [VERIFY_SCRIPT], {
       encoding: 'utf8',
       timeout: 60_000,
       env: { ...process.env, DSH_SEAM_ROOT: pluginDir },
@@ -1820,7 +1830,7 @@ export interface Session {
 }
 export type SessionEvent = { type: 'ping' }
 `)
-    const sessionBroken = spawnSync(process.execPath, [VERIFY_SCRIPT, join(pluginDir, 'coupling.json')], {
+    const sessionBroken = spawnSync(process.execPath, [VERIFY_SCRIPT], {
       encoding: 'utf8',
       timeout: 60_000,
       env: { ...process.env, DSH_SEAM_ROOT: pluginDir },
@@ -1845,7 +1855,7 @@ export class Context {
   on<K extends keyof Events>(event: K, callback: Events[K]): void
 }
 `)
-    const anchoredRegression = spawnSync(process.execPath, [VERIFY_SCRIPT, join(pluginDir, 'coupling.json')], {
+    const anchoredRegression = spawnSync(process.execPath, [VERIFY_SCRIPT], {
       encoding: 'utf8',
       timeout: 60_000,
       env: { ...process.env, DSH_SEAM_ROOT: pluginDir },
@@ -1970,7 +1980,7 @@ export function apply(ctx: Context): void {
     assert.match(directRun.generated.source, /provider: string; model: string/)
 
     // 3. Standalone verify: exit 0 (both field-test repos regressed 0 -> 1 here).
-    const verified = spawnSync(process.execPath, [VERIFY_SCRIPT, join(pluginDir, 'coupling.json')], {
+    const verified = spawnSync(process.execPath, [VERIFY_SCRIPT], {
       encoding: 'utf8',
       timeout: 60_000,
       env: { ...process.env, DSH_SEAM_ROOT: pluginDir },
@@ -2023,7 +2033,7 @@ export function apply(ctx: Context): void {
     assert.ok(loggerInfo.accesses.some(access => access.guards.some(guard => guard.expr === 'ctx.mcpLike' && guard.kind === 'definedUndefined')),
       'flow guard over the borrowed service must be recorded on the anchored access')
 
-    const verified = spawnSync(process.execPath, [VERIFY_SCRIPT, join(pluginDir, 'coupling.json')], {
+    const verified = spawnSync(process.execPath, [VERIFY_SCRIPT], {
       encoding: 'utf8',
       timeout: 60_000,
       env: { ...process.env, DSH_SEAM_ROOT: pluginDir },
@@ -2119,7 +2129,7 @@ export function handleEvent(evt: SessionEvent): void {
     assert.deepEqual(coupling.borrowed ?? [], [],
       'the anchored Context service (declared by the hoisted cordis) must not read as borrowed')
 
-    const verified = spawnSync(process.execPath, [VERIFY_SCRIPT, join(pluginRoot, 'coupling.json')], {
+    const verified = spawnSync(process.execPath, [VERIFY_SCRIPT], {
       encoding: 'utf8', timeout: 60_000,
       env: { ...process.env, DSH_SEAM_ROOT: pluginRoot },
     })
@@ -2408,7 +2418,7 @@ test('verify refuses a coupling.json stamped with an unknown schema version', as
     writeMockUpstream(root, true)
     const couplingPath = join(root, 'coupling.json')
     writeFileSync(couplingPath, JSON.stringify({ schemaVersion: 99, ...minimalContract() }))
-    const fail = spawnSync(process.execPath, [VERIFY_SCRIPT, couplingPath], {
+    const fail = spawnSync(process.execPath, [VERIFY_SCRIPT], {
       encoding: 'utf8',
       timeout: 30_000,
       env: { ...process.env, DSH_SEAM_ROOT: root },
@@ -2431,7 +2441,7 @@ test('a legacy coupling.json without schemaVersion still verifies (back-compat, 
     writeMockUpstream(root, true)
     const couplingPath = join(root, 'coupling.json')
     writeFileSync(couplingPath, JSON.stringify(minimalContract()))
-    const pass = spawnSync(process.execPath, [VERIFY_SCRIPT, couplingPath], {
+    const pass = spawnSync(process.execPath, [VERIFY_SCRIPT], {
       encoding: 'utf8',
       timeout: 30_000,
       env: { ...process.env, DSH_SEAM_ROOT: root },

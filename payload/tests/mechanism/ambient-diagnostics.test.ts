@@ -75,7 +75,7 @@ test('verify gates on a broken ambient .d.ts reference instead of silently dropp
       encoding: 'utf8', timeout: 60_000, cwd: root, env: { ...process.env, DSH_SEAM_ROOT: root },
     })
     assert.equal(scanned.status, 0, `scanner failed:\n${scanned.stdout}\n${scanned.stderr}`)
-    const verified = spawnSync(process.execPath, [VERIFY, 'coupling.json'], {
+    const verified = spawnSync(process.execPath, [VERIFY], {
       encoding: 'utf8', timeout: 120_000, cwd: root, env: { ...process.env, DSH_SEAM_ROOT: root },
     })
     // A1 阻断：仓内 ambient 声明断裂是问题空间内的契约违约（exit 1）。
@@ -100,7 +100,7 @@ test('healthy ambient declarations stay silent (zero noise, control)', () => {
       encoding: 'utf8', timeout: 60_000, cwd: root, env: { ...process.env, DSH_SEAM_ROOT: root },
     })
     assert.equal(scanned.status, 0, `scanner failed:\n${scanned.stdout}\n${scanned.stderr}`)
-    const verified = spawnSync(process.execPath, [VERIFY, 'coupling.json'], {
+    const verified = spawnSync(process.execPath, [VERIFY], {
       encoding: 'utf8', timeout: 120_000, cwd: root, env: { ...process.env, DSH_SEAM_ROOT: root },
     })
     assert.equal(verified.status, 0, verified.stderr)

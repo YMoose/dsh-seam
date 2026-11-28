@@ -77,7 +77,7 @@ function runVerify(root: string, args: string[]): { status: number | null; outpu
 test('control: the fixture verifies green against its installed packages', () => {
   const root = writeRepoFixture()
   try {
-    const { status, output } = runVerify(root, ['coupling.json'])
+    const { status, output } = runVerify(root, [])
     assert.equal(status, 0, output)
     assert.match(output, /2\/2 probes compile clean/, output)
   } finally {
@@ -90,7 +90,7 @@ test('--types-root pointing at the same version stays green and names it', () =>
   const typesRoot = mkdtempSync(join(tmpdir(), 'dsh-types-good-'))
   try {
     writePackage(join(typesRoot, '@deepseek-ai', 'dsh-foo'), '@deepseek-ai/dsh-foo', '2.0.0', DTS_V2)
-    const { status, output } = runVerify(root, ['coupling.json', '--types-root', typesRoot])
+    const { status, output } = runVerify(root, ['--types-root', typesRoot])
     assert.equal(status, 0, output)
     assert.match(output, /2\/2 probes compile clean/, output)
     assert.match(output, /types-root: @deepseek-ai\/dsh-foo@2\.0\.0/, 'the report names the version under test')
@@ -106,14 +106,14 @@ test('--types-root pointing at an older upstream flips the anchored field red', 
   try {
     // v1.0.0 dropped `name` from Agent: the anchored agent.name probe must fail.
     writePackage(join(typesRoot, '@deepseek-ai', 'dsh-foo'), '@deepseek-ai/dsh-foo', '1.0.0', DTS_V1)
-    const { status, output } = runVerify(root, ['coupling.json', '--types-root', typesRoot])
+    const { status, output } = runVerify(root, ['--types-root', typesRoot])
     assert.notEqual(status, 0, 'the drift case must fail')
     assert.match(output, /1\/2 probes compile clean/, output)
     assert.match(output, /types-root: @deepseek-ai\/dsh-foo@1\.0\.0/, output)
     assert.match(output, /name/, 'the report names the broken surface')
     // Redundant guard: without the flag the same repository is green (see the
     // control test), so a red here means the redirection really took effect.
-    const local = runVerify(root, ['coupling.json'])
+    const local = runVerify(root, [])
     assert.equal(local.status, 0, local.output)
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -125,7 +125,7 @@ test('--types-root without @deepseek-ai packages is an explicit error, not a sil
   const root = writeRepoFixture()
   const typesRoot = mkdtempSync(join(tmpdir(), 'dsh-types-empty-'))
   try {
-    const { status, output } = runVerify(root, ['coupling.json', '--types-root', typesRoot])
+    const { status, output } = runVerify(root, ['--types-root', typesRoot])
     assert.notEqual(status, 0, 'an empty types-root must fail loudly')
     assert.match(output, /types-root .*no @deepseek-ai packages/, output)
     assert.doesNotMatch(output, /0\/0 probes compile clean/, 'must not degrade into the no-packages skip path')
