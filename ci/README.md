@@ -7,7 +7,7 @@
 | 文件 | 职责 |
 | --- | --- |
 | `plugins.json` | 语料列表。条目为 `{ repo, level, history? }`（字符串条目兼容、默认 level 0）；clone 失败视为列表失效、CI 判红，需要及时修剪 |
-| `probe-loop.mjs` | 按级别探测（单一事实源，本地与 CI 共用）：L0 六步闭环 / L1 接入者只读断言 / L2 受管仓完整性门禁 |
+| `probe-loop.mjs` | 按级别探测（单一事实源，本地与 CI 共用）：L0 六步闭环 / L1 接入者只读断言 / L2 测试套件同步仓完整性门禁 |
 | `probe-corpus.mjs` | 语料 runner：clone → install → 探测 → 汇总报告（`--report` 写文件供 artifact 上传） |
 | `probe-history.mjs` | 历史适配回放（`--check`）：用插件仓版本迭代提交当 ground truth，断言工具的检测能力；`--discover`（离线填表）：在本地克隆上自动发现适配提交对并跑三点矩阵 |
 
@@ -32,8 +32,8 @@
   破坏且作者的适配确实修好（战果）；**`expect: "routine"`**：断言 NEW=∅——
   例行升级未破坏锚定面，工具正确判兼容（未来若突然报 NEW≠∅ 即误报回归）。
   两类都是对工具行为的回归锚，偏离判红。
-- **腐烂判红**：commit 哈希找不到（上游 rebase/force-push）或版本从 registry
-  下架导致装配失败，与「列表失效」同语义——需要及时修剪。
+- **腐烂判红**：commit 哈希找不到（上游 rebase/force-push）或版本从 npm 包仓库
+  （npm registry）下架导致装配失败，与「列表失效」同语义——需要及时修剪。
 - 入库战例先用 `--discover` 离线验证（只把跑过的对填进 JSON）：
 
 ```sh
@@ -51,7 +51,7 @@ clone（探测 job 的 `--depth 1` 拿不到历史提交）。
 | --- | --- | --- |
 | 0 | 零接入第三方仓 | 六步闭环：补戳元数据齐全 → 幂等 → 漂移门禁 → 戳记前后 verify 基线一致 → 复原零残留 |
 | 1 | 已提交 `coupling.json` | 契约在案 + 戳记齐全 + `scan --check` 只读门禁绿（不写不复原）；verify 结果为观测 |
-| 2 | 受管同步仓 | L1 全部 + `.dsh-seam.json` 在案 + `check --into` 离线完整性门禁绿 + `outdated` staleness 提示（note） |
+| 2 | 测试套件同步仓 | L1 全部 + `.dsh-seam.json` 在案 + `check --into` 离线完整性门禁绿 + `outdated` staleness 提示（note） |
 
 声明级别与实际状态不符（如声明 L≥1 却无提交契约）计为 failure——配置诚实性检查。
 
