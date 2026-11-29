@@ -1,0 +1,653 @@
+// verify 编译层机制测试：probe（非空/守卫/删字段/判别字面量/事件/for...of）、dts-check（L2 隔离/合并冲突）、
+// 单文件契约模式、--types-root、0/0 合法插件（exit 0 + 显式提示）与前置 exit 2 边界。
+
+import assert from 'node:assert/strict';
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import {
+  DEFAULT_SESSION_DTS,
+  ROOT_CLI,
+  createPluginFixture,
+  createTypesRoot,
+  runSeamCli,
+  writeFakeUpstream,
+} from './helpers.mjs';
+
+test('verify 基础裁决：兼容(0)、删字段(1)、非空变可空(1)、有守卫读取(0)、!== null 仅守卫 null(0/1)', (t) => {
+  const dir = createPluginFixture(t, {
+    upstreams: {
+      '@deepseek-ai/dsh-session': {
+        dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session {
+  id: string;
+  title: string;
+  guardedIf: string;
+  guardedNullish: string;
+  guardedOpt: string;
+  nullOnly: string;
+  aliasUnguarded: string;
+  aliasGuarded: string;
+}
+export interface SessionService {
+  get(id: string): Session | undefined;
+  cb?: (this: SessionService, x: string) => number;
+}
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: SessionService; }
+}
+`,
+      },
+    },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+
+export function apply(ctx: Context) {
+  ctx.sessions.cb?.('hi');
+  const s = ctx.sessions.get('a');
+  if (!s) return;
+  console.log(s.title);
+  if (s.guardedIf) console.log(s.guardedIf);
+  console.log(s.guardedNullish ?? 'fallback');
+  console.log(s.guardedOpt?.length);
+  if (s.nullOnly !== null) console.log(s.nullOnly);
+  const a1 = s.aliasUnguarded;
+  console.log(a1);
+  const a2 = s.aliasGuarded;
+  if (a2) console.log(a2);
+}
+`,
+    },
+  });
+
+  // 1. 兼容（零配置内存扫描模式，支持 --repo 别名）→ 0
+  const ok = runSeamCli(['verify', '--repo', dir]);
+  assert.equal(ok.code, 0, ok.stderr + ok.stdout);
+  assert.match(ok.stdout, /类型探针通过/);
+
+  // 2. 所有受守卫字段变为可空，未受守卫字段保持非空（nullOnly 变为 string | null）→ 0
+  const compatNullable = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      version: '0.2.3-rc.1',
+      dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session {
+  id: string;
+  title: string;
+  guardedIf: string | undefined;
+  guardedNullish: string | undefined;
+  guardedOpt: string | undefined;
+  nullOnly: string | null;
+  aliasUnguarded: string;
+  aliasGuarded: string | undefined;
+}
+export interface SessionService {
+  get(id: string): Session | undefined;
+  cb?: (this: SessionService, x: string) => number;
+}
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: SessionService; }
+}
+`,
+    },
+  });
+  const okGuarded = runSeamCli(['verify', '--root', dir, '--types-root', compatNullable]);
+  assert.equal(okGuarded.code, 0, okGuarded.stderr + okGuarded.stdout);
+
+  // 3. 盲区 1：未受守卫的 s.title 从 string 变为 string | undefined → 1，且定位到 src/index.ts:8
+  const nullableTitle = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      version: '0.2.3-rc.1',
+      dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session {
+  id: string;
+  title: string | undefined;
+  guardedIf: string;
+  guardedNullish: string;
+  guardedOpt: string;
+  nullOnly: string;
+  aliasUnguarded: string;
+  aliasGuarded: string;
+}
+export interface SessionService {
+  get(id: string): Session | undefined;
+  cb?: (this: SessionService, x: string) => number;
+}
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: SessionService; }
+}
+`,
+    },
+  });
+  const failNullable = runSeamCli(['verify', '--root', dir, '--types-root', nullableTitle]);
+  assert.equal(failNullable.code, 1, failNullable.stderr + failNullable.stdout);
+  assert.match(failNullable.stderr, /TS2322/);
+  assert.match(failNullable.stderr, /src\/index\.ts:8/);
+
+  // 4. 只守卫了 !== null 的字段变为 string | undefined → 1
+  const undefNullOnly = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      version: '0.2.3-rc.1',
+      dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session {
+  id: string;
+  title: string;
+  guardedIf: string;
+  guardedNullish: string;
+  guardedOpt: string;
+  nullOnly: string | undefined;
+  aliasUnguarded: string;
+  aliasGuarded: string;
+}
+export interface SessionService {
+  get(id: string): Session | undefined;
+  cb?: (this: SessionService, x: string) => number;
+}
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: SessionService; }
+}
+`,
+    },
+  });
+  const failNullOnly = runSeamCli(['verify', '--root', dir, '--types-root', undefNullOnly]);
+  assert.equal(failNullOnly.code, 1, failNullOnly.stderr + failNullOnly.stdout);
+  assert.match(failNullOnly.stderr, /TS2322/);
+
+  // 5. 删字段（删除 aliasUnguarded）→ 1，报 TS2339
+  const removedField = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      version: '0.2.3-rc.1',
+      dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session {
+  id: string;
+  title: string;
+  guardedIf: string;
+  guardedNullish: string;
+  guardedOpt: string;
+  nullOnly: string;
+  aliasGuarded: string;
+}
+export interface SessionService {
+  get(id: string): Session | undefined;
+  cb?: (this: SessionService, x: string) => number;
+}
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: SessionService; }
+}
+`,
+    },
+  });
+  const failRemoved = runSeamCli(['verify', '--root', dir, '--types-root', removedField]);
+  assert.equal(failRemoved.code, 1, failRemoved.stderr + failRemoved.stdout);
+  assert.match(failRemoved.stderr, /TS(2339|2551)/);
+  assert.match(failRemoved.stderr, /aliasUnguarded/);
+});
+
+test('verify 判别字面量删除(1) 与 事件签名变化(1 / 0)', (t) => {
+  const dir = createPluginFixture(t, {
+    upstreams: {
+      '@deepseek-ai/dsh-session': {
+        dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session {
+  id: string;
+  status: 'open' | 'closed' | 'paused';
+}
+export type SessionEvent =
+  | { type: 'created'; id: string }
+  | { type: 'closed'; reason: string }
+  | { type: 'archived'; at: number };
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: { current(): Session }; }
+  interface Events {
+    'session/event'(session: Session, event: SessionEvent): void;
+    'session/ping'(token: string): void;
+  }
+}
+`,
+      },
+    },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+
+export function apply(ctx: Context) {
+  const s = ctx.sessions.current();
+  switch (s.status) {
+    case 'closed':
+      break;
+  }
+  ctx.on('session/event', (session, ev) => {
+    if (ev.type === 'created' || ev.type === 'closed') {
+      console.log(ev.type, session.id);
+    }
+  });
+  ctx.on('session/ping', (token: string) => {
+    console.log(token);
+  });
+}
+`,
+    },
+  });
+
+  assert.equal(runSeamCli(['verify', '--root', dir]).code, 0);
+
+  // 1. 删除 switch 判别字面量 'closed' → 1 (TS2367)
+  const dropSwitchLit = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { id: string; status: 'open' | 'paused'; }
+export type SessionEvent = { type: 'created'; id: string } | { type: 'closed'; reason: string };
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: { current(): Session }; }
+  interface Events {
+    'session/event'(session: Session, event: SessionEvent): void;
+    'session/ping'(token: string): void;
+  }
+}
+`,
+    },
+  });
+  const r1 = runSeamCli(['verify', '--root', dir, '--types-root', join(dropSwitchLit, 'node_modules')]);
+  assert.equal(r1.code, 1, r1.stderr + r1.stdout);
+  assert.match(r1.stderr, /TS2367/);
+
+  // 2. 多值判别（created || closed）中删掉 closed → 1 (TS2367)
+  const dropOneOfTwo = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { id: string; status: 'open' | 'closed'; }
+export type SessionEvent = { type: 'created'; id: string } | { type: 'archived'; at: number };
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: { current(): Session }; }
+  interface Events {
+    'session/event'(session: Session, event: SessionEvent): void;
+    'session/ping'(token: string): void;
+  }
+}
+`,
+    },
+  });
+  const r2 = runSeamCli(['verify', '--root', dir, '--types-root', dropOneOfTwo]);
+  assert.equal(r2.code, 1, r2.stderr + r2.stdout);
+  assert.match(r2.stderr, /TS2367/);
+
+  // 3. 事件参数减少（2 → 1）→ 1
+  const fewerEventArgs = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { id: string; status: 'open' | 'closed'; }
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: { current(): Session }; }
+  interface Events {
+    'session/event'(session: Session): void;
+    'session/ping'(token: string): void;
+  }
+}
+`,
+    },
+  });
+  const r3 = runSeamCli(['verify', '--root', dir, '--types-root', fewerEventArgs]);
+  assert.equal(r3.code, 1, r3.stderr + r3.stdout);
+  assert.match(r3.stderr, /TS(2345|2493)/);
+
+  // 4. 事件参数类型改为不兼容类型（string → number）→ 1
+  const wrongParamType = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { id: string; status: 'open' | 'closed'; }
+export type SessionEvent = { type: 'created'; id: string } | { type: 'closed'; reason: string };
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: { current(): Session }; }
+  interface Events {
+    'session/event'(session: Session, event: SessionEvent): void;
+    'session/ping'(token: number): void;
+  }
+}
+`,
+    },
+  });
+  const r4 = runSeamCli(['verify', '--root', dir, '--types-root', wrongParamType]);
+  assert.equal(r4.code, 1, r4.stderr + r4.stdout);
+  assert.match(r4.stderr, /TS2345/);
+
+  // 5. 事件被删除 → 1
+  const deletedEvent = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { id: string; status: 'open' | 'closed'; }
+export type SessionEvent = { type: 'created'; id: string } | { type: 'closed'; reason: string };
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: { current(): Session }; }
+  interface Events {
+    'session/event'(session: Session, event: SessionEvent): void;
+  }
+}
+`,
+    },
+  });
+  const r5 = runSeamCli(['verify', '--root', dir, '--types-root', deletedEvent]);
+  assert.equal(r5.code, 1, r5.stderr + r5.stdout);
+  assert.match(r5.stderr, /session\/ping/);
+
+  // 6. 事件增加额外参数（2 → 3）仍兼容 → 0
+  const extraEventArg = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { id: string; status: 'open' | 'closed'; }
+export type SessionEvent = { type: 'created'; id: string } | { type: 'closed'; reason: string };
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: { current(): Session }; }
+  interface Events {
+    'session/event'(session: Session, event: SessionEvent, extra: boolean): void;
+    'session/ping'(token: string, seq: number): void;
+  }
+}
+`,
+    },
+  });
+  assert.equal(runSeamCli(['verify', '--root', dir, '--types-root', extraEventArg]).code, 0);
+});
+
+test('verify 盲区 2/3 与 L2 合并冲突：L3 未声明属性提示(0)、独立 .d.ts 引用断裂(1)、独立/内联 L2 冲突(1)、忽略 node_modules 内部错误(0)', (t) => {
+  const dir = createPluginFixture(t, {
+    upstreams: {
+      '@deepseek-ai/dsh-session': {
+        dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { id: string; title: string; }
+export interface SessionService { get(id: string): Session | undefined; }
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: SessionService; }
+}
+`,
+      },
+    },
+    files: {
+      'types/ext.d.ts': `import type { Session } from '@deepseek-ai/dsh-session';
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    pluginCustom: Session;
+  }
+}
+`,
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    inlineFlag: string;
+  }
+}
+
+export const inject = ['sessions', 'runtimeSvc'];
+
+export function apply(ctx: Context) {
+  const s = ctx.sessions.get('1');
+  if (s) console.log(s.id);
+  // @ts-expect-error L3/L4 undeclared Context property
+  ctx.runtimeSvc.ping();
+}
+`,
+    },
+  });
+
+  // 1. L3 未声明属性不阻断(0)且提示；外部 node_modules 存在无关错误时 dts-check 必须过滤掉(0)
+  const noisyUpstream = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: `import type { Context } from '@deepseek-ai/cordis';
+export type BrokenInternalInNodeModules = NonExistentInternalType;
+export interface Session { id: string; title: string; }
+export interface SessionService { get(id: string): Session | undefined; }
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: SessionService; }
+}
+`,
+    },
+  });
+  const ok = runSeamCli(['verify', '--root', dir, '--types-root', noisyUpstream]);
+  assert.equal(ok.code, 0, ok.stderr + ok.stdout);
+  assert.match(ok.stdout, /独立 \.d\.ts 检查通过/);
+  assert.match(ok.stdout, /Context 未声明属性/);
+  assert.match(ok.stdout, /runtimeSvc/);
+
+  // 2. 独立 .d.ts 内部引用断裂（Session 被删）→ 1，报在 types/ext.d.ts
+  const brokenDtsRef = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface SessionV2 { id: string; title: string; }
+export interface SessionService { get(id: string): SessionV2 | undefined; }
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: SessionService; }
+}
+`,
+    },
+  });
+  const failDtsRef = runSeamCli(['verify', '--root', dir, '--types-root', brokenDtsRef]);
+  assert.equal(failDtsRef.code, 1, failDtsRef.stderr + failDtsRef.stdout);
+  assert.match(failDtsRef.stderr, /types\/ext\.d\.ts/);
+  assert.match(failDtsRef.stderr, /TS(2305|2724)/);
+
+  // 3. 独立 .d.ts 的 L2 声明合并冲突 → 1 (TS2717)
+  const dtsConflict = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { id: string; title: string; }
+export interface SessionService { get(id: string): Session | undefined; }
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    sessions: SessionService;
+    pluginCustom: number;
+  }
+}
+`,
+    },
+  });
+  const failDtsConflict = runSeamCli(['verify', '--root', dir, '--types-root', dtsConflict]);
+  assert.equal(failDtsConflict.code, 1, failDtsConflict.stderr + failDtsConflict.stdout);
+  assert.match(failDtsConflict.stderr, /types\/ext\.d\.ts/);
+  assert.match(failDtsConflict.stderr, /TS2717/);
+
+  // 4. 内联 augmentation 合并冲突 → 1 (TS2717)
+  const inlineConflict = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { id: string; title: string; }
+export interface SessionService { get(id: string): Session | undefined; }
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    sessions: SessionService;
+    inlineFlag: number;
+  }
+}
+`,
+    },
+  });
+  const failInlineConflict = runSeamCli(['verify', '--root', dir, '--types-root', inlineConflict]);
+  assert.equal(failInlineConflict.code, 1, failInlineConflict.stderr + failInlineConflict.stdout);
+  assert.match(failInlineConflict.stderr, /TS2717/);
+  assert.match(failInlineConflict.stderr, /inlineFlag/);
+});
+
+test('verify 单文件契约模式：升级本地 node_modules 删除已声明 Context 属性后，coupling.json 仍能拦住(1)', (t) => {
+  const dir = createPluginFixture(t, {
+    manifest: {
+      name: 'test-plugin',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: { '@deepseek-ai/dsh-session': '^0.2.2-rc.5' },
+    },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) {
+  const s = ctx.sessions.get('1');
+  if (s) console.log(s.title);
+}
+`,
+    },
+  });
+
+  assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 0);
+
+  // 直接升级本地 node_modules，把 Context.sessions 删除
+  writeFakeUpstream(dir, '@deepseek-ai/dsh-session', {
+    version: '0.3.0-rc.1',
+    dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { id: string; title: string; }
+declare module '@deepseek-ai/cordis' {
+  interface Context {}
+}
+`,
+  });
+
+  const v = runSeamCli(['verify', '--root', dir]);
+  assert.equal(v.code, 1, v.stderr + v.stdout);
+  assert.match(v.stderr, /TS2339/);
+  assert.match(v.stderr, /sessions/);
+});
+
+test('verify 入口删失(exit 1) vs 缺包(exit 2) 边界；纯 .d.ts 插件与纯 manifest 插件(0 + 0/0 边界提示)', (t) => {
+  const dir = createPluginFixture(t, {
+    upstreams: {
+      '@deepseek-ai/dsh-session': {
+        dts: DEFAULT_SESSION_DTS,
+        manifest: {
+          exports: {
+            '.': { types: './index.d.ts', default: './index.js' },
+            './sub': { types: './sub.d.ts', default: './sub.js' },
+          },
+        },
+      },
+    },
+    files: {
+      'node_modules/@deepseek-ai/dsh-session/sub.d.ts': `export interface SubThing { code: number; }\n`,
+      'node_modules/@deepseek-ai/dsh-session/sub.js': `export {};\n`,
+      'src/index.ts': `import type { SubThing } from '@deepseek-ai/dsh-session/sub';
+export function use(x: SubThing) { console.log(x.code); }
+`,
+    },
+  });
+  assert.equal(runSeamCli(['verify', '--root', dir]).code, 0);
+
+  // 子路径入口删失 → exit 1 (TS2307)
+  const droppedSubpath = createTypesRoot(t, { '@deepseek-ai/dsh-session': { dts: DEFAULT_SESSION_DTS } });
+  const failSub = runSeamCli(['verify', '--root', dir, '--types-root', droppedSubpath]);
+  assert.equal(failSub.code, 1, failSub.stderr + failSub.stdout);
+  assert.match(failSub.stderr, /TS2307/);
+
+  // types-root 缺失耦合面引用的包（不回退本地旧版）→ exit 2
+  const missingPkg = createTypesRoot(t, { '@deepseek-ai/dsh-other': { dts: `export interface Other {}\n` } });
+  const failMissing = runSeamCli(['verify', '--root', dir, '--types-root', missingPkg]);
+  assert.equal(failMissing.code, 2, failMissing.stderr + failMissing.stdout);
+  assert.match(failMissing.stderr, /缺少耦合面引用的上游包/);
+
+  // 纯独立 .d.ts 插件 → exit 0 + 0/0 提示 + 独立 .d.ts 通过
+  const dtsOnly = createPluginFixture(t, {
+    files: { 'types/local.d.ts': `export interface LocalOnly { ok: boolean; }\n` },
+  });
+  const rDtsOnly = runSeamCli(['verify', '--root', dtsOnly]);
+  assert.equal(rDtsOnly.code, 0, rDtsOnly.stderr + rDtsOnly.stdout);
+  assert.match(rDtsOnly.stdout, /0\/0/);
+  assert.match(rDtsOnly.stdout, /独立 \.d\.ts 检查通过/);
+
+  // 纯 manifest / 纯 JS 合法 DSH 插件（0/0 静态探针）→ exit 0 + 显式 0/0 边界提示
+  const manifestOnly = createPluginFixture(t, {
+    manifest: {
+      name: 'manifest-only-plugin',
+      version: '1.0.0',
+      dsh: { client: { inject: ['@deepseek-ai/dsh-client-ui-layout'] } },
+    },
+    withCordis: false,
+    upstreams: {},
+  });
+  const rManifestOnly = runSeamCli(['verify', '--root', manifestOnly]);
+  assert.equal(rManifestOnly.code, 0, rManifestOnly.stderr + rManifestOnly.stdout);
+  assert.match(rManifestOnly.stdout, /0\/0/);
+  assert.match(rManifestOnly.stdout, /装配层检查通过/);
+  assert.match(rManifestOnly.stdout, /manifest 声明面/);
+});
+
+test('verify 前置错误与退出码 2 边界：互斥参数、缺失 node_modules、旧版/高版本/损坏/缺 fieldPaths coupling.json、缺失 .d.ts', (t) => {
+  const dir = createPluginFixture(t, {
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';\nexport function apply(ctx: Context) { void ctx; }\n`,
+    },
+  });
+
+  // --upstream 与 --types-root 互斥 → 2
+  assert.equal(runSeamCli(['verify', '--root', dir, '--upstream', '0.2.2', '--types-root', dir]).code, 2);
+
+  // --types-root 不存在 → 2
+  assert.equal(runSeamCli(['verify', '--root', dir, '--types-root', join(dir, 'nope')]).code, 2);
+
+  // coupling.json 缺少 fieldPaths → 2
+  writeFileSync(join(dir, 'coupling.json'), JSON.stringify({ schemaVersion: 2, package: 'test-plugin' }));
+  assert.equal(runSeamCli(['verify', '--root', dir]).code, 2);
+
+  // coupling.json 旧版 v1 → 2（提示 scan --write 迁移）
+  writeFileSync(join(dir, 'coupling.json'), JSON.stringify({ schemaVersion: 1, fieldPaths: {} }));
+  const oldV1 = runSeamCli(['verify', '--root', dir]);
+  assert.equal(oldV1.code, 2);
+  assert.match(oldV1.stderr, /scan --write/);
+
+  // coupling.json 高版本 → 2
+  writeFileSync(join(dir, 'coupling.json'), JSON.stringify({ schemaVersion: 99, fieldPaths: {} }));
+  assert.equal(runSeamCli(['verify', '--root', dir]).code, 2);
+
+  // coupling.json 损坏 → 2
+  writeFileSync(join(dir, 'coupling.json'), '{ bad json');
+  assert.equal(runSeamCli(['verify', '--root', dir]).code, 2);
+
+  // coupling.json 指向已删除的独立 .d.ts → 2
+  writeFileSync(
+    join(dir, 'coupling.json'),
+    JSON.stringify({
+      schemaVersion: 2,
+      package: 'test-plugin',
+      upstream: { packages: ['@deepseek-ai/cordis'], testPackages: [] },
+      imports: ['@deepseek-ai/cordis'],
+      declarationFiles: ['types/gone.d.ts'],
+      augmentations: [],
+      injectedServices: [],
+      contextProperties: { declared: [], undeclared: [] },
+      hooks: [],
+      fieldPaths: {},
+    }),
+  );
+  const goneDts = runSeamCli(['verify', '--root', dir]);
+  assert.equal(goneDts.code, 2);
+  assert.match(goneDts.stderr, /独立声明文件不存在/);
+
+  // 无 node_modules/@deepseek-ai（单文件快照模式且无 --types-root）→ 2
+  const noNm = createPluginFixture(t, {
+    withCordis: false,
+    upstreams: {},
+    files: {
+      'coupling.json': JSON.stringify({
+        schemaVersion: 2,
+        package: 'test-plugin',
+        upstream: { packages: ['@deepseek-ai/cordis'], testPackages: [] },
+        imports: ['@deepseek-ai/cordis'],
+        declarationFiles: [],
+        augmentations: [],
+        injectedServices: [],
+        contextProperties: { declared: [], undeclared: [] },
+        hooks: [],
+        fieldPaths: {},
+      }),
+    },
+  });
+  const rNoNm = runSeamCli(['verify', '--root', noNm]);
+  assert.equal(rNoNm.code, 2);
+  assert.match(rNoNm.stderr, /未找到目标 @deepseek-ai\/\* 依赖环境/);
+
+  // 根 cli.mjs 转发
+  if (existsSync(ROOT_CLI)) {
+    const okDir = createPluginFixture(t, {
+      files: {
+        'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';\nimport type {} from '@deepseek-ai/dsh-session';\nexport function apply(ctx: Context) { void ctx.sessions.get('1'); }\n`,
+      },
+    });
+    assert.equal(runSeamCli(['verify', '--repo', okDir], { bin: ROOT_CLI }).code, 0);
+  }
+});

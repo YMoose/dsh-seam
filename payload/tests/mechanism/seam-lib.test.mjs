@@ -1,0 +1,235 @@
+// DSH 耦合面测试库（payload/tests/seam/index.mjs）机制测试：
+//   - Understanding B 严格 Mock（声明属性/方法记录 calls、未声明访问抛错、仅豁免 then/inspect/Symbol.*）
+//   - mountPlugin（真实 Context、setup 真实服务优先、injectedServices 补齐 Mock、omit 降级、inject 预检防 PENDING 挂起、幂等 dispose）
+//   - 事件派发校验（emit 含异步拒绝 / parallel / serial / bail / waterfall、子插件 hook 归属、未注册与未触发抛错）
+//   - runSeamTests（顶层共享 stubs + 用例覆盖、禁止空函数假通过、coupling.json v2 校验、自定义 runner 与真实 node --test 子进程）
+
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { createMockService, defineSeamTest, mountPlugin, runSeamTests } from '../seam/index.mjs';
+import { REPO_ROOT } from './helpers.mjs';
+
+test('createMockService（Understanding B 严格策略）：记录 calls、返回属性与桩值、未声明即抛错、豁免 then/inspect/Symbol', () => {
+  const mock = createMockService('sessions', {
+    version: '1.0',
+    get(/** @type {string} */ id) {
+      return { id, title: `title-${id}` };
+    },
+  });
+
+  assert.equal(mock.version, '1.0');
+  const getFn = /** @type {(id: string) => unknown} */ (mock.get);
+  assert.deepEqual(getFn('s1'), { id: 's1', title: 'title-s1' });
+  assert.deepEqual(mock.calls, [{ method: 'get', args: ['s1'] }]);
+
+  // 仅豁免 then / inspect / Symbol.*
+  assert.equal(mock.then, undefined);
+  assert.equal(mock.inspect, undefined);
+  assert.equal(mock[Symbol.toStringTag], undefined);
+
+  // 未声明的方法或属性访问直接抛错（不做命名启发式豁免）
+  assert.throws(() => mock.unknownProp, /未声明属性或方法 "unknownProp"/);
+  assert.throws(() => mock.on, /未声明属性或方法 "on"/);
+  assert.throws(() => mock.toString, /未声明属性或方法 "toString"/);
+});
+
+test('mountPlugin：setup 真实服务优先、Mock 补齐、omit 省略可选服务、inject 预检防挂起与幂等 dispose', async () => {
+  let cleanedUp = 0;
+  let seenOptional = false;
+  const plugin = {
+    name: 'sample-plugin',
+    inject: ['sessions'],
+    /** @param {any} ctx */
+    apply(ctx) {
+      const s = ctx.sessions.get('a');
+      assert.equal(s.id, 'a');
+      seenOptional = ctx.get('optionalSvc', false) !== undefined;
+      ctx.effect(() => () => {
+        cleanedUp += 1;
+      });
+    },
+  };
+
+  // 1. 正常挂载 + setup 提供真实服务时不覆盖 + 幂等 dispose
+  const realSessions = { get: (/** @type {string} */ id) => ({ id, real: true }) };
+  const h1 = await mountPlugin(plugin, {
+    services: ['sessions', 'optionalSvc'],
+    setup(root) {
+      root.provide(/** @type {any} */ ('sessions'), realSessions);
+    },
+    stubs: { optionalSvc: { flag: true } },
+  });
+  assert.equal(h1.mocks.sessions, undefined, 'setup 已提供的真实服务不应被 Mock 覆盖');
+  assert.ok(h1.mocks.optionalSvc, '其余服务应由测试库补齐 Mock');
+  assert.equal(seenOptional, true);
+  await h1.dispose();
+  await h1.dispose(); // 幂等
+  assert.equal(cleanedUp, 1);
+
+  // 2. omit 故意省略可选服务验证降级
+  const h2 = await mountPlugin(plugin, {
+    services: ['sessions', 'optionalSvc'],
+    omit: ['optionalSvc'],
+    stubs: { sessions: { get: (/** @type {string} */ id) => ({ id }) } },
+  });
+  assert.equal(seenOptional, false);
+  await h2.dispose();
+
+  // 3. omit 必需服务（声明在 plugin.inject）→ inject 预检立即失败，不挂起
+  await assert.rejects(
+    () => mountPlugin(plugin, { services: ['sessions'], omit: ['sessions'] }),
+    /缺少必需的注入服务 "sessions"/,
+  );
+});
+
+test('mountPlugin 事件派发与回调执行校验：emit(同步/异步拒绝)、parallel、serial、bail、waterfall、子插件 hook 与防空跑', async () => {
+  /** @type {string[]} */
+  const seen = [];
+  const plugin = {
+    name: 'event-plugin',
+    /** @param {any} ctx */
+    apply(ctx) {
+      ctx.on('demo/sync', (/** @type {string} */ msg) => {
+        seen.push(msg);
+      });
+      ctx.on('demo/async-fail', async () => {
+        await Promise.resolve();
+        throw new Error('async callback boom');
+      });
+      ctx.on('demo/sync-fail', () => {
+        throw new Error('sync callback boom');
+      });
+      ctx.on('demo/bail', (/** @type {number} */ n) => n * 10);
+      ctx.on('demo/wf', (/** @type {number} */ n, /** @type {() => number} */ next) => next() + n);
+      ctx.plugin({
+        name: 'child-plugin',
+        /** @param {any} sub */
+        apply(sub) {
+          sub.on('demo/child', (/** @type {string} */ v) => {
+            seen.push(`child:${v}`);
+          });
+        },
+      });
+    },
+  };
+
+  const h = await mountPlugin(plugin);
+  try {
+    await h.emit('demo/sync', 'hello');
+    await h.parallel('demo/child', 'ok');
+    assert.deepEqual(seen, ['hello', 'child:ok']);
+    assert.equal(h.bail('demo/bail', 3), 30);
+    assert.equal(await h.serial('demo/bail', 4), 40);
+    assert.equal(await h.waterfall('demo/wf', 5, () => 100), 105);
+
+    // emit 必须捕获异步回调抛出的拒绝异常
+    await assert.rejects(() => h.emit('demo/async-fail'), /async callback boom/);
+    // 同步回调抛错立即失败
+    await assert.rejects(() => h.emit('demo/sync-fail'), /sync callback boom/);
+    // 未注册事件名派发立即失败（防止空跑通过）
+    assert.throws(() => h.emit('demo/not-registered'), /未注册事件 "demo\/not-registered"/);
+  } finally {
+    await h.dispose();
+  }
+});
+
+test('runSeamTests：顶层共享 stubs + 用例覆盖、禁止空函数假通过、coupling.json 校验与自定义 runner 适配', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-seam-suite-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const plugin = {
+    name: 'suite-plugin',
+    inject: ['sessions'],
+    /** @param {any} ctx */
+    apply(ctx) {
+      ctx.sessions.init();
+      ctx.on('ev/run', () => {
+        return ctx.sessions.read();
+      });
+    },
+  };
+
+  // 缺 coupling.json → 立即报错
+  assert.throws(() => runSeamTests({ plugin, root: dir, test: () => {} }), /缺少.*coupling\.json/);
+
+  // 旧版 schemaVersion 1 → 立即报错
+  writeFileSync(join(dir, 'coupling.json'), JSON.stringify({ schemaVersion: 1, injectedServices: ['sessions'] }));
+  assert.throws(() => runSeamTests({ plugin, root: dir, test: () => {} }), /schemaVersion/);
+
+  // 合法 v2 coupling.json
+  writeFileSync(join(dir, 'coupling.json'), JSON.stringify({ schemaVersion: 2, injectedServices: ['sessions'] }));
+
+  /** @type {Array<{ name: string, fn: () => void | Promise<void> }>} */
+  const registered = [];
+  runSeamTests({
+    plugin,
+    root: dir,
+    stubs: { sessions: { init: () => 'ok', read: () => 'shared-val' } },
+    describe: (_title, fn) => fn(),
+    test: (name, fn) => {
+      registered.push({ name, fn });
+    },
+    tests: [
+      defineSeamTest('src/index.ts#apply:as:shared', async () => {
+        const h = await mountPlugin(plugin);
+        assert.equal(h.bail('ev/run'), 'shared-val');
+      }),
+      defineSeamTest('src/index.ts#apply:as:override', async ({ mountPlugin: mount }) => {
+        const h = await mount(plugin, { stubs: { sessions: { read: () => 'case-val' } } });
+        assert.equal(h.bail('ev/run'), 'case-val');
+        // 共享 stubs 上的 init 仍保留并被调用
+        assert.ok(h.mocks.sessions.calls.some((c) => c.method === 'init'));
+      }),
+      defineSeamTest('src/index.ts#apply:as:empty', () => {}),
+    ],
+  });
+
+  assert.equal(registered.length, 4, '应注册 1 个基础挂载测试 + 3 条 seam 测试');
+  await registered[0].fn(); // 基础挂载测试通过
+  await registered[1].fn(); // 共享 stubs 用例通过
+  await registered[2].fn(); // 局部覆盖 stubs 用例通过
+  await assert.rejects(async () => await registered[3].fn(), /禁止空函数假通过/);
+});
+
+test('runSeamTests 端到端适配原生 node:test 子进程（剥离 NODE_TEST_CONTEXT）', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-seam-nodetest-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'coupling.json'), JSON.stringify({ schemaVersion: 2, injectedServices: ['sessions'] }));
+
+  const seamIndexUrl = pathToFileURL(join(REPO_ROOT, 'payload', 'tests', 'seam', 'index.mjs')).href;
+  const testFile = join(dir, 'seam.test.mjs');
+  writeFileSync(
+    testFile,
+    `import assert from 'node:assert/strict';
+import { defineSeamTest, mountPlugin, runSeamTests } from ${JSON.stringify(seamIndexUrl)};
+const plugin = {
+  name: 'e2e',
+  inject: ['sessions'],
+  apply(ctx) {
+    ctx.on('ping', () => ctx.sessions.pong());
+  },
+};
+runSeamTests({
+  plugin,
+  root: ${JSON.stringify(dir)},
+  stubs: { sessions: { pong: () => 'PONG' } },
+  tests: [
+    defineSeamTest('src/index.ts#apply:as:x', async () => {
+      const h = await mountPlugin(plugin);
+      assert.equal(h.bail('ping'), 'PONG');
+    }),
+  ],
+});
+`,
+  );
+
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const r = spawnSync(process.execPath, ['--test', testFile], { env, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+});

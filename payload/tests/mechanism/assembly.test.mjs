@@ -1,0 +1,404 @@
+// 装配层与 2A / 2B 规则机制测试：
+//   - 2A 严格同版对齐（本地依赖树、嵌套多版本副本、package.json 精确声明、忽略 +build、--types-root 内部对齐）
+//   - engines.dsh 准入范围校验（兼容 / 失配 / 非法语法 / 无 @deepseek-ai/dsh 时从对齐的 dsh-* 推断）
+//   - dsh.client.inject 离线格式校验 + --upstream npm registry 存在性探测（0 / E404→1 / 网络故障→2 / 本地路径提示）
+//   - 2B --upstream 缺失子包不回退（静态引用→1、仅 package.json 声明→提示跳过、宿主版本不存在→2、传递收盘拉取 + 临时目录清理）
+
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import test from 'node:test';
+import {
+  DEFAULT_SESSION_DTS,
+  buildFakeTarball,
+  createFakeNpmBin,
+  createPluginFixture,
+  createTypesRoot,
+  runSeamCli,
+  writeFakeUpstream,
+} from './helpers.mjs';
+
+test('装配层 2A 严格 lockstep：同版(+build 忽略)通过(0)、跨版本混装(1)、嵌套多版本副本(1)、package.json 精确声明冲突(1)', (t) => {
+  // 1. 同版对齐（含 +build 元数据忽略、SemVer range 不冲突）→ 0
+  const okDir = createPluginFixture(t, {
+    manifest: {
+      name: 'lockstep-ok',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: {
+        '@deepseek-ai/dsh-session': '0.2.2-rc.5+build.1',
+        '@deepseek-ai/dsh-tools': '^0.2.2-rc.3',
+      },
+    },
+    upstreams: {
+      '@deepseek-ai/dsh-session': { version: '0.2.2-rc.5', dts: DEFAULT_SESSION_DTS },
+      '@deepseek-ai/dsh-tools': { version: '0.2.2-rc.5+build.2', dts: `export interface Tool { id: string; }\n` },
+    },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) { void ctx.sessions.get('1'); }
+`,
+    },
+  });
+  const ok = runSeamCli(['verify', '--root', okDir]);
+  assert.equal(ok.code, 0, ok.stderr + ok.stdout);
+  assert.match(ok.stdout, /lockstep 0\.2\.2-rc\.5/);
+
+  // 2. node_modules 中两个 @deepseek-ai/dsh-* 版本不一致 → 1
+  const mixDir = createPluginFixture(t, {
+    manifest: {
+      name: 'lockstep-mix',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: {
+        '@deepseek-ai/dsh-session': '^0.2.2-rc.3',
+        '@deepseek-ai/dsh-tools': '^0.2.2-rc.3',
+      },
+    },
+    upstreams: {
+      '@deepseek-ai/dsh-session': { version: '0.2.2-rc.5', dts: DEFAULT_SESSION_DTS },
+      '@deepseek-ai/dsh-tools': { version: '0.2.2-rc.3', dts: `export interface Tool { id: string; }\n` },
+    },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) { void ctx.sessions.get('1'); }
+`,
+    },
+  });
+  const failMix = runSeamCli(['verify', '--root', mixDir]);
+  assert.equal(failMix.code, 1, failMix.stderr + failMix.stdout);
+  assert.match(failMix.stderr, /装配层\/lockstep/);
+
+  // 3. 嵌套 node_modules 中存在同一 dsh-* 包的另一版本副本 → 1
+  const nestedDir = createPluginFixture(t, {
+    upstreams: {
+      '@deepseek-ai/dsh-session': { version: '0.2.2-rc.5', dts: DEFAULT_SESSION_DTS },
+    },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) { void ctx.sessions.get('1'); }
+`,
+    },
+  });
+  writeFakeUpstream(join(nestedDir, 'node_modules', '@deepseek-ai', 'dsh-session'), '@deepseek-ai/dsh-session', {
+    version: '0.2.2-rc.1',
+    dts: DEFAULT_SESSION_DTS,
+  });
+  const failNested = runSeamCli(['verify', '--root', nestedDir]);
+  assert.equal(failNested.code, 1, failNested.stderr + failNested.stdout);
+  assert.match(failNested.stderr, /装配层\/lockstep/);
+  assert.match(failNested.stderr, /多版本并存/);
+
+  // 4. package.json 精确声明版本与已安装版本不一致 → 1
+  const pinDriftDir = createPluginFixture(t, {
+    manifest: {
+      name: 'lockstep-pin-drift',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: { '@deepseek-ai/dsh-session': '0.2.2-rc.4' },
+    },
+    upstreams: {
+      '@deepseek-ai/dsh-session': { version: '0.2.2-rc.5', dts: DEFAULT_SESSION_DTS },
+    },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) { void ctx.sessions.get('1'); }
+`,
+    },
+  });
+  const failPin = runSeamCli(['verify', '--root', pinDriftDir]);
+  assert.equal(failPin.code, 1, failPin.stderr + failPin.stdout);
+  assert.match(failPin.stderr, /装配层\/lockstep/);
+
+  // 5. --types-root 跨版本验证：本地旧 package.json 不应干扰，但 types-root 自身混装必判 1
+  const mixedTypesRoot = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': { version: '0.3.0-rc.1', dts: DEFAULT_SESSION_DTS },
+    '@deepseek-ai/dsh-tools': { version: '0.2.2-rc.5', dts: `export interface Tool {}\n` },
+  });
+  const failTypesMix = runSeamCli(['verify', '--root', okDir, '--types-root', mixedTypesRoot]);
+  assert.equal(failTypesMix.code, 1, failTypesMix.stderr + failTypesMix.stdout);
+  assert.match(failTypesMix.stderr, /装配层\/lockstep/);
+});
+
+test('装配层 engines.dsh 准入校验：满足(0)、失配(1)、非法范围(1)、跨版本 types-root 失配(1) 与无宿主版本提示(0)', (t) => {
+  const dir = createPluginFixture(t, {
+    manifest: {
+      name: 'engines-plugin',
+      version: '1.0.0',
+      type: 'module',
+      engines: { dsh: '>=0.2.2-rc.3 <0.3.0-0' },
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: { '@deepseek-ai/dsh-session': '0.2.2-rc.5' },
+    },
+    upstreams: {
+      '@deepseek-ai/dsh-session': { version: '0.2.2-rc.5', dts: DEFAULT_SESSION_DTS },
+    },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) { void ctx.sessions.get('1'); }
+`,
+    },
+  });
+
+  // 未单独安装 @deepseek-ai/dsh，按同版对齐的 dsh-session@0.2.2-rc.5 核对 engines.dsh → 0
+  const ok = runSeamCli(['verify', '--root', dir]);
+  assert.equal(ok.code, 0, ok.stderr + ok.stdout);
+  assert.match(ok.stdout, /engines\.dsh/);
+
+  // 目标 types-root 为 0.3.0-0（越过上界 <0.3.0-0）→ 1
+  const outOfRange = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': { version: '0.3.0-0', dts: DEFAULT_SESSION_DTS },
+  });
+  const failRange = runSeamCli(['verify', '--root', dir, '--types-root', outOfRange]);
+  assert.equal(failRange.code, 1, failRange.stderr + failRange.stdout);
+  assert.match(failRange.stderr, /装配层\/engines\.dsh/);
+
+  // 非法 engines.dsh 语法 → 1
+  const badSyntax = createPluginFixture(t, {
+    manifest: {
+      name: 'bad-engines',
+      version: '1.0.0',
+      engines: { dsh: '>>>not-semver' },
+      devDependencies: { '@deepseek-ai/dsh-session': '0.2.2-rc.5' },
+    },
+  });
+  const failSyntax = runSeamCli(['verify', '--root', badSyntax]);
+  assert.equal(failSyntax.code, 1, failSyntax.stderr + failSyntax.stdout);
+  assert.match(failSyntax.stderr, /装配层\/engines\.dsh/);
+
+  // 纯 engines.dsh 插件无本地 dsh 包 → 跳过区间比对并提示，返回 0
+  const noHost = createPluginFixture(t, {
+    manifest: { name: 'engines-only', version: '1.0.0', engines: { dsh: '>=0.2.0' } },
+    withCordis: false,
+    upstreams: {},
+  });
+  const rNoHost = runSeamCli(['verify', '--root', noHost]);
+  assert.equal(rNoHost.code, 0, rNoHost.stderr + rNoHost.stdout);
+  assert.match(rNoHost.stdout, /未检测到目标宿主版本/);
+});
+
+test('装配层 dsh.client.inject：离线格式校验(1) 与 --upstream registry 存在性探测(0 / E404→1 / 网络故障→2)', (t) => {
+  // 1. 离线格式错误（非数组 / 含空字符串）→ exit 1，不触网
+  const badType = createPluginFixture(t, {
+    manifest: { name: 'bad-inject', version: '1.0.0', dsh: { client: { inject: 'not-an-array' } } },
+    withCordis: false,
+    upstreams: {},
+  });
+  const rBadType = runSeamCli(['verify', '--root', badType]);
+  assert.equal(rBadType.code, 1);
+  assert.match(rBadType.stderr, /装配层\/client\.inject/);
+
+  const badElem = createPluginFixture(t, {
+    manifest: { name: 'bad-inject-elem', version: '1.0.0', dsh: { client: { inject: ['valid-pkg', ''] } } },
+    withCordis: false,
+    upstreams: {},
+  });
+  assert.equal(runSeamCli(['verify', '--root', badElem]).code, 1);
+
+  // 2. --upstream 在线探测（使用跨平台假 npm shim）
+  const binDir = createFakeNpmBin(t, {
+    views: {
+      '@deepseek-ai/dsh@0.3.0-rc.1': { status: 0, stdout: '"0.3.0-rc.1"\n' },
+      '@deepseek-ai/dsh-client-ui-layout': { status: 0, stdout: '"@deepseek-ai/dsh-client-ui-layout"\n' },
+      '@deepseek-ai/dsh-client-gone': { status: 1, stderr: 'npm error code E404\n' },
+      '@deepseek-ai/dsh-client-timeout': { status: 1, stderr: 'npm error code ETIMEDOUT\n' },
+    },
+  });
+  const env = { PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` };
+
+  // 存在（含 subpath 归一化与相对路径提示）→ 0
+  const okInject = createPluginFixture(t, {
+    manifest: {
+      name: 'ok-inject',
+      version: '1.0.0',
+      dsh: { client: { inject: ['@deepseek-ai/dsh-client-ui-layout/panel', './local-client.js'] } },
+    },
+    withCordis: false,
+    upstreams: {},
+  });
+  const rOk = runSeamCli(['verify', '--root', okInject, '--upstream', '0.3.0-rc.1'], { env });
+  assert.equal(rOk.code, 0, rOk.stderr + rOk.stdout);
+  assert.match(rOk.stdout, /本地路径/);
+
+  // E404 → 1
+  const missingInject = createPluginFixture(t, {
+    manifest: { name: 'gone-inject', version: '1.0.0', dsh: { client: { inject: ['@deepseek-ai/dsh-client-gone'] } } },
+    withCordis: false,
+    upstreams: {},
+  });
+  const rGone = runSeamCli(['verify', '--root', missingInject, '--upstream', '0.3.0-rc.1'], { env });
+  assert.equal(rGone.code, 1, rGone.stderr + rGone.stdout);
+  assert.match(rGone.stderr, /装配层\/client\.inject/);
+  assert.match(rGone.stderr, /dsh-client-gone/);
+
+  // 网络超时非 E404 → 2
+  const netFailInject = createPluginFixture(t, {
+    manifest: { name: 'net-inject', version: '1.0.0', dsh: { client: { inject: ['@deepseek-ai/dsh-client-timeout'] } } },
+    withCordis: false,
+    upstreams: {},
+  });
+  const rNet = runSeamCli(['verify', '--root', netFailInject, '--upstream', '0.3.0-rc.1'], { env });
+  assert.equal(rNet.code, 2, rNet.stderr + rNet.stdout);
+});
+
+test('2B --upstream 严格同版：传递闭包拉取(1 检出破坏)、静态引用缺包判 exit 1（不回退）、仅 package.json 声明缺包提示跳过(0)、宿主缺版(2) 与零残留清理', (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'dsh-seam-2b-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const tarStore = join(work, 'tars');
+  mkdirSync(tarStore, { recursive: true });
+
+  const sessionTar = join(tarStore, 'dsh-session-0.3.0-rc.1.tgz');
+  const brandTar = join(tarStore, 'dsh-brand-0.3.0-rc.1.tgz');
+  buildFakeTarball(
+    work,
+    '@deepseek-ai/dsh-session',
+    {
+      version: '0.3.0-rc.1',
+      manifest: { dependencies: { '@deepseek-ai/dsh-brand': '0.3.0-rc.1' } },
+      dts: `import type { Context } from '@deepseek-ai/cordis';
+import type { Brand } from '@deepseek-ai/dsh-brand';
+export interface Session { id: string; title: string | undefined; brand: Brand; }
+export interface SessionService { get(id: string): Session | undefined; }
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: SessionService; }
+}
+`,
+    },
+    sessionTar,
+  );
+  buildFakeTarball(
+    work,
+    '@deepseek-ai/dsh-brand',
+    { version: '0.3.0-rc.1', dts: `export interface Brand { name: string; }\n` },
+    brandTar,
+  );
+
+  const binDir = createFakeNpmBin(t, {
+    views: {
+      '@deepseek-ai/dsh@next': { status: 0, stdout: '"0.3.0-rc.1"\n' },
+      '@deepseek-ai/dsh@0.3.0-rc.1': { status: 0, stdout: '"0.3.0-rc.1"\n' },
+      '@deepseek-ai/dsh@timeout': { status: 1, stderr: 'npm error code ETIMEDOUT\n' },
+    },
+    packs: {
+      '@deepseek-ai/dsh-session@0.3.0-rc.1': sessionTar,
+      '@deepseek-ai/dsh-brand@0.3.0-rc.1': brandTar,
+    },
+  });
+  const envTmp = join(work, 'isolated-tmp');
+  mkdirSync(envTmp, { recursive: true });
+  const env = {
+    PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
+    TMPDIR: envTmp,
+    TMP: envTmp,
+    TEMP: envTmp,
+  };
+
+  // 场景 A：静态引用了 @deepseek-ai/dsh-retired（目标版 0.3.0-rc.1 返回 ETARGET）→ 绝不回退本地，直接判 exit 1！
+  const refMissing = createPluginFixture(t, {
+    manifest: {
+      name: 'ref-missing-plugin',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: {
+        '@deepseek-ai/dsh-session': '0.2.2-rc.5',
+        '@deepseek-ai/dsh-retired': '0.2.2-rc.5',
+      },
+    },
+    upstreams: {
+      '@deepseek-ai/dsh-session': { version: '0.2.2-rc.5', dts: DEFAULT_SESSION_DTS },
+      '@deepseek-ai/dsh-retired': { version: '0.2.2-rc.5', dts: `export interface Retired { x: string; }\n` },
+    },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+import type { Retired } from '@deepseek-ai/dsh-retired';
+export function apply(ctx: Context, r: Retired) {
+  console.log(r.x);
+  const s = ctx.sessions.get('1');
+  if (s) console.log(s.id);
+}
+`,
+    },
+  });
+  const rRefMissing = runSeamCli(['verify', '--root', refMissing, '--upstream', 'next'], { env });
+  assert.equal(rRefMissing.code, 1, rRefMissing.stderr + rRefMissing.stdout);
+  assert.match(rRefMissing.stderr, /装配层\/上游缺包/);
+  assert.match(rRefMissing.stderr, /@deepseek-ai\/dsh-retired/);
+
+  // 场景 B：@deepseek-ai/dsh-unused 仅在 package.json 声明、未被静态耦合面引用 → 提示并跳过；
+  // 静态耦合仅引用 dsh-session（传递拉取 dsh-brand）且 title 变为可空 → 检出 TS2322 (exit 1)
+  const manifestOnlyUnused = createPluginFixture(t, {
+    manifest: {
+      name: 'unused-dep-plugin',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: {
+        '@deepseek-ai/dsh-session': '0.2.2-rc.5',
+        '@deepseek-ai/dsh-unused': '0.2.2-rc.5',
+      },
+    },
+    upstreams: {
+      '@deepseek-ai/dsh-session': {
+        version: '0.2.2-rc.5',
+        dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { id: string; title: string; brand: { name: string }; }
+export interface SessionService { get(id: string): Session | undefined; }
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: SessionService; }
+}
+`,
+      },
+      '@deepseek-ai/dsh-unused': { version: '0.2.2-rc.5', dts: `export interface Unused {}\n` },
+    },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) {
+  const s = ctx.sessions.get('1');
+  if (!s) return;
+  console.log(s.brand.name);
+  console.log(s.title);
+}
+`,
+    },
+  });
+  const rUnused = runSeamCli(['verify', '--root', manifestOnlyUnused, '--upstream', 'next'], { env });
+  assert.equal(rUnused.code, 1, rUnused.stderr + rUnused.stdout);
+  assert.match(rUnused.stdout, /仅声明于 package\.json.*已跳过/);
+  assert.match(rUnused.stderr, /TS2322/);
+
+  // 改为只读受保护字段（兼容 0.3.0-rc.1）→ 仅 package.json 缺包跳过，整体 exit 0
+  writeFileSync(
+    join(manifestOnlyUnused, 'src', 'index.ts'),
+    `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) {
+  const s = ctx.sessions.get('1');
+  if (!s) return;
+  console.log(s.brand.name);
+  if (s.title) console.log(s.title);
+}
+`,
+  );
+  const rUnusedOk = runSeamCli(['verify', '--root', manifestOnlyUnused, '--upstream', 'next'], { env });
+  assert.equal(rUnusedOk.code, 0, rUnusedOk.stderr + rUnusedOk.stdout);
+  assert.match(rUnusedOk.stdout, /仅声明于 package\.json.*已跳过/);
+
+  // 场景 C：宿主版本不存在 → exit 2；网络超时 → exit 2
+  assert.equal(runSeamCli(['verify', '--root', manifestOnlyUnused, '--upstream', '9.9.9'], { env }).code, 2);
+  assert.equal(runSeamCli(['verify', '--root', manifestOnlyUnused, '--upstream', 'timeout'], { env }).code, 2);
+
+  // 临时目录全部清理（隔离 TMPDIR 下零残留）
+  assert.deepEqual(readdirSync(envTmp), []);
+});

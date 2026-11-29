@@ -1,17 +1,17 @@
 {
   "compilerOptions": {
-    "target": "ES2023",
+    "target": "ES2022",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
+    "lib": ["ES2023"],
+    "types": ["node"],
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
     "strict": true,
-    "noUncheckedIndexedAccess": true,
-    "exactOptionalPropertyTypes": true,
-    "verbatimModuleSyntax": true,
     "skipLibCheck": true,
-    "declaration": false,
-    "rootDir": "payload",
-    "outDir": "dist-test",
-    "types": ["node"]
+    "resolveJsonModule": true
   },
-  "include": ["payload/**/*.ts"]
+  "include": ["cli.mjs", "payload/**/*.mjs", "payload/**/*.d.mts"],
+  "exclude": ["node_modules", "new-implement"]
 }

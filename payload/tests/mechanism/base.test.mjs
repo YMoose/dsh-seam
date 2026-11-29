@@ -1,0 +1,173 @@
+// 基础模块机制测试：version / semver / args（含别名）/ locate / coupling v2 白名单与 schema。
+
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { parseArgs } from '../../scripts/lib/args.mjs';
+import { SCHEMA_VERSION, checkSchemaVersion, validateSnapshot } from '../../scripts/lib/coupling.mjs';
+import { UnverifiedError, UsageError, worstExitCode } from '../../scripts/lib/errors.mjs';
+import { locatePlugin, locateWorkspacePlugins, parsePnpmWorkspacePackages } from '../../scripts/lib/locate.mjs';
+import { isPluginManifest } from '../../scripts/lib/package-json.mjs';
+import { compareVersions, isValidRange, parseVersion, satisfies } from '../../scripts/lib/semver.mjs';
+import { TOOL_VERSION } from '../../scripts/lib/version.mjs';
+import { REPO_ROOT } from './helpers.mjs';
+
+test('TOOL_VERSION 与根目录 package.json 保持一致', (t) => {
+  const pkgFile = join(REPO_ROOT, 'package.json');
+  if (!existsSync(pkgFile)) return t.skip('缺少仓库根目录 package.json');
+  const pkg = JSON.parse(readFileSync(pkgFile, 'utf8'));
+  assert.equal(TOOL_VERSION, pkg.version);
+});
+
+test('worstExitCode 遵循 2 > 1 > 0 优先级', () => {
+  assert.equal(worstExitCode([0, 0]), 0);
+  assert.equal(worstExitCode([0, 1, 0]), 1);
+  assert.equal(worstExitCode([1, 2, 0]), 2);
+  assert.equal(worstExitCode([0, 2]), 2);
+});
+
+test('semver 解析、比较与 includePrerelease 范围判定', () => {
+  const rc3 = parseVersion('0.2.2-rc.3');
+  const rc5 = parseVersion('0.2.2-rc.5');
+  const rel = parseVersion('0.2.2');
+  const next0 = parseVersion('0.3.0-0');
+  assert.ok(rc3 && rc5 && rel && next0);
+  assert.equal(compareVersions(rc3, rc5), -1);
+  assert.equal(compareVersions(rc5, rel), -1);
+  assert.equal(compareVersions(rel, next0), -1);
+
+  assert.equal(satisfies('0.2.2-rc.5', '>=0.2.2-rc.3 <0.3.0-0'), true);
+  assert.equal(satisfies('0.2.3-alpha.3', '>=0.2.2-rc.3 <0.3.0-0'), true);
+  assert.equal(satisfies('0.3.0-0', '>=0.2.2-rc.3 <0.3.0-0'), false);
+  assert.equal(satisfies('0.2.2-rc.2', '>=0.2.2-rc.3 <0.3.0-0'), false);
+  assert.equal(satisfies('4.1.0', '~4.1.0'), true);
+  assert.equal(satisfies('4.2.0-alpha.1', '~4.1.0'), false);
+  assert.equal(satisfies('1.2.0', '1.0.0 - 1.5.0'), true);
+  assert.equal(satisfies('2.0.0', '^1.0.0 || ^2.0.0'), true);
+  assert.equal(isValidRange('>=0.2.2-rc.3 <0.3.0-0'), true);
+  assert.equal(isValidRange('not-a-range'), false);
+});
+
+test('args 参数校验：未知选项、别名冲突、互斥、依赖与缺值均抛 UsageError', () => {
+  const spec = {
+    options: {
+      write: /** @type {const} */ ('boolean'),
+      check: /** @type {const} */ ('boolean'),
+      implicit: /** @type {const} */ ('boolean'),
+      root: /** @type {const} */ ('string'),
+    },
+    aliases: { repo: 'root' },
+    exclusive: [['write', 'check']],
+    requires: { implicit: ['check'] },
+  };
+  assert.deepEqual(parseArgs('scan', ['--check', '--implicit', '--repo', 'foo'], spec).options, {
+    check: true,
+    implicit: true,
+    root: 'foo',
+  });
+  assert.throws(() => parseArgs('scan', ['--root', 'a', '--repo', 'b'], spec), UsageError);
+  assert.throws(() => parseArgs('scan', ['--unknown'], spec), UsageError);
+  assert.throws(() => parseArgs('scan', ['--write', '--check'], spec), UsageError);
+  assert.throws(() => parseArgs('scan', ['--implicit'], spec), UsageError);
+  assert.throws(() => parseArgs('scan', ['--root'], spec), UsageError);
+  assert.throws(() => parseArgs('scan', ['--write=true'], spec), UsageError);
+  assert.throws(() => parseArgs('scan', ['extra-pos'], spec), UsageError);
+});
+
+test('isPluginManifest 与 locate 识别插件包、monorepo 引导提示与 workspace 展开', (t) => {
+  assert.equal(isPluginManifest({ name: 'a' }), false);
+  assert.equal(isPluginManifest({ name: 'a', dsh: null }), false);
+  assert.equal(isPluginManifest({ name: 'a', engines: { dsh: '' } }), false);
+  assert.equal(isPluginManifest({ name: 'a', engines: { dsh: '   ' } }), false);
+  assert.equal(isPluginManifest({ name: 'a', dsh: {} }), true);
+  assert.equal(isPluginManifest({ name: 'a', engines: { dsh: '>=0.2.0' } }), true);
+  assert.equal(isPluginManifest({ name: 'a', devDependencies: { '@deepseek-ai/cordis': '4.1.0' } }), true);
+
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-loc-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 普通非插件目录 → exit 2
+  const plain = join(dir, 'plain');
+  mkdirSync(plain);
+  writeFileSync(join(plain, 'package.json'), JSON.stringify({ name: 'plain' }));
+  assert.throws(() => locatePlugin(plain), UnverifiedError);
+
+  // monorepo 根目录（含插件子包）→ exit 2 且提示 --recursive
+  const mono = join(dir, 'mono');
+  mkdirSync(join(mono, 'packages', 'p1'), { recursive: true });
+  mkdirSync(join(mono, 'packages', 'util'), { recursive: true });
+  mkdirSync(join(mono, 'packages', 'ignored'), { recursive: true });
+  writeFileSync(join(mono, 'package.json'), JSON.stringify({ name: 'mono', private: true, workspaces: ['packages/*'] }));
+  writeFileSync(join(mono, 'pnpm-workspace.yaml'), "packages:\n  - 'packages/*'\n  - '!packages/ignored'\n");
+  writeFileSync(join(mono, 'packages', 'p1', 'package.json'), JSON.stringify({ name: 'p1', engines: { dsh: '>=0.2.0' } }));
+  writeFileSync(join(mono, 'packages', 'util', 'package.json'), JSON.stringify({ name: 'util' }));
+  writeFileSync(join(mono, 'packages', 'ignored', 'package.json'), JSON.stringify({ name: 'ignored', dsh: {} }));
+
+  assert.throws(
+    () => locatePlugin(mono),
+    (err) => err instanceof UnverifiedError && /--recursive/.test(err.hint ?? ''),
+  );
+  const ws = locateWorkspacePlugins(mono);
+  assert.equal(ws.plugins.length, 1);
+  assert.equal(ws.plugins[0].manifest.name, 'p1');
+  assert.equal(ws.skipped.length, 1);
+
+  assert.deepEqual(parsePnpmWorkspacePackages('packages: ["a/*", \'b/*\']\n', 'x'), ['a/*', 'b/*']);
+});
+
+test('coupling v2 白名单与 schemaVersion 校验（旧版拒绝校验但允许 --write 迁移，新版对称拒绝）', () => {
+  assert.equal(SCHEMA_VERSION, 2);
+
+  const valid = validateSnapshot({
+    schemaVersion: 2,
+    package: 'demo',
+    fieldPaths: {
+      'type:@deepseek-ai/cordis:Context': {
+        anchor: { kind: 'type', module: '@deepseek-ai/cordis', name: 'Context' },
+        paths: [{ steps: ['sessions'], nonNull: true, files: ['src/index.ts'] }],
+      },
+    },
+  });
+  assert.equal(valid.schemaVersion, 2);
+
+  // 旧版 v1 或缺失 schemaVersion：校验/验证拒绝（exit 2），scan --write（allowLegacy: true）允许迁移
+  assert.throws(() => validateSnapshot({ schemaVersion: 1, package: 'demo', fieldPaths: {} }), UnverifiedError);
+  assert.throws(() => validateSnapshot({ package: 'demo', fieldPaths: {} }), UnverifiedError);
+  assert.equal(checkSchemaVersion({ schemaVersion: 1, fieldPaths: {} }, { allowLegacy: true }), 1);
+  assert.equal(checkSchemaVersion({ fieldPaths: {} }, { allowLegacy: true }), 0);
+
+  // 高版本 schemaVersion (> 2) → 无论是否 allowLegacy 均对称拒绝（exit 2）
+  assert.throws(() => checkSchemaVersion({ schemaVersion: 3, fieldPaths: {} }), UnverifiedError);
+  assert.throws(() => checkSchemaVersion({ schemaVersion: 3, fieldPaths: {} }, { allowLegacy: true }), UnverifiedError);
+
+  // 缺少 fieldPaths → exit 2
+  assert.throws(() => validateSnapshot({ schemaVersion: 2, package: 'demo' }), UnverifiedError);
+  // 非法模块名注入 → exit 2
+  assert.throws(
+    () =>
+      validateSnapshot({
+        schemaVersion: 2,
+        imports: ['@deepseek-ai/dsh-session"; process.exit(0); //'],
+        fieldPaths: {},
+      }),
+    UnverifiedError,
+  );
+  // 锚点键与 anchor 不一致 → exit 2
+  assert.throws(
+    () =>
+      validateSnapshot({
+        schemaVersion: 2,
+        fieldPaths: {
+          wrong: {
+            anchor: { kind: 'type', module: '@deepseek-ai/cordis', name: 'Context' },
+            paths: [{ steps: ['sessions'], nonNull: false, files: [] }],
+          },
+        },
+      }),
+    UnverifiedError,
+  );
+  // 路径越界 → exit 2
+  assert.throws(() => validateSnapshot({ schemaVersion: 2, declarationFiles: ['../evil.d.ts'], fieldPaths: {} }), UnverifiedError);
+});

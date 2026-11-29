@@ -1,0 +1,514 @@
+// 耦合面提取与 scan CLI 机制测试：P/N 双世界、守卫、别名追踪、for...of、L2/L3 隔离、隐含依赖、v2 迁移与 --json。
+
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import { SCHEMA_VERSION, buildSnapshot } from '../../scripts/lib/coupling.mjs';
+import { scanPlugin } from '../../scripts/lib/extract.mjs';
+import { locatePlugin } from '../../scripts/lib/locate.mjs';
+import { ROOT_CLI, createPluginFixture, runSeamCli } from './helpers.mjs';
+
+test('提取引擎：L1/L2/L3 隔离、Context 归属、hooks、inject、for...of 与事件锚点', (t) => {
+  const dir = createPluginFixture(t, {
+    upstreams: {
+      '@deepseek-ai/dsh-session': {
+        dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session {
+  id: string;
+  title: string;
+  status: 'open' | 'closed';
+  entries: Array<{ key: string; val: number }>;
+}
+export type SessionEvent = { type: 'created'; id: string } | { type: 'closed'; reason: string };
+export interface SessionService { get(id: string): Session | undefined; }
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: SessionService; }
+  interface Events { 'session/event'(session: Session, event: SessionEvent): void; }
+}
+`,
+      },
+      '@deepseek-ai/dsh-only-test': {
+        dts: `import type { Context } from '@deepseek-ai/cordis';
+declare module '@deepseek-ai/cordis' {
+  interface Context { testOnlySvc: { ping(): void }; }
+}
+`,
+      },
+    },
+    files: {
+      'types/ext.d.ts': `import type {} from '@deepseek-ai/dsh-session';
+declare module '@deepseek-ai/cordis' {
+  interface Context { customProp: string; }
+}
+`,
+      // 构建产物（旁边有同名 .js）应被排除
+      'src/generated.d.ts': `export declare const x: number;\n`,
+      'src/generated.js': `export const x = 1;\n`,
+      'tests/helper.test.ts': `import type {} from '@deepseek-ai/dsh-only-test';\nexport const t = 1;\n`,
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type { Session } from '@deepseek-ai/dsh-session';
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    inlineExt?: number;
+  }
+}
+
+export const inject = ['sessions', 'runtimeOnly'];
+
+export function apply(ctx: Context) {
+  const s = ctx.sessions.get('a');
+  if (s) {
+    console.log(s.title);
+    for (const entry of s.entries) {
+      console.log(entry.key);
+    }
+  }
+  // L3/L4：未声明于生产环境的 Context 属性（testOnlySvc 只在 tests/ 里导入，必须隔离！）
+  // @ts-expect-error runtime-only service
+  ctx.runtimeOnly.run();
+  // @ts-expect-error test-only service must not leak into production program
+  ctx.testOnlySvc.ping();
+
+  ctx.on('session/event', (session: Session, ev) => {
+    if (ev.type === 'created') {
+      console.log(ev.id);
+    }
+    console.log(session.id);
+  });
+  // @ts-expect-error undeclared event
+  ctx.once('custom/event', () => {});
+}
+`,
+    },
+  });
+
+  const scan = scanPlugin(locatePlugin(dir));
+  const snap = buildSnapshot(scan);
+
+  assert.equal(snap.schemaVersion, SCHEMA_VERSION);
+  assert.deepEqual(snap.imports, ['@deepseek-ai/cordis', '@deepseek-ai/dsh-session']);
+  assert.deepEqual(snap.declarationFiles, ['types/ext.d.ts']);
+  assert.deepEqual(snap.upstream.testPackages, ['@deepseek-ai/dsh-only-test']);
+  assert.deepEqual(snap.injectedServices, ['runtimeOnly', 'sessions']);
+
+  // L2 内联 augmentation
+  assert.equal(snap.augmentations.length, 1);
+  assert.equal(snap.augmentations[0].interface, 'Context');
+  assert.deepEqual(snap.augmentations[0].members, [{ kind: 'property', name: 'inlineExt', optional: true, type: { k: 'prim', n: 'number' } }]);
+
+  // Context 已声明 vs 未声明（L3 隔离验证）
+  assert.deepEqual(snap.contextProperties.declared, ['sessions']);
+  assert.deepEqual(snap.contextProperties.undeclared, [
+    { name: 'runtimeOnly', injected: true, files: ['src/index.ts'] },
+    { name: 'testOnlySvc', injected: false, files: ['src/index.ts'] },
+  ]);
+
+  // hooks（不把 ctx.on 记成普通 Context 属性）
+  assert.equal(snap.hooks.length, 2);
+  const declaredHook = snap.hooks.find((h) => h.event === 'session/event');
+  assert.ok(declaredHook && declaredHook.declared);
+  assert.deepEqual(declaredHook.params, [{ k: 'ref', m: '@deepseek-ai/dsh-session', n: 'Session' }, null]);
+  const undeclaredHook = snap.hooks.find((h) => h.event === 'custom/event');
+  assert.ok(undeclaredHook && !undeclaredHook.declared);
+
+  // 事件参数锚点（含判别字面量与非空读取）
+  const ev0 = snap.fieldPaths['event:session/event:0'];
+  assert.ok(ev0, '应记录 event:session/event:0 锚点');
+  assert.ok(ev0.paths.some((p) => JSON.stringify(p.steps) === '["id"]' && p.nonNull === true));
+
+  const ev1 = snap.fieldPaths['event:session/event:1'];
+  assert.ok(ev1, '应记录 event:session/event:1 锚点');
+  assert.ok(ev1.paths.some((p) => JSON.stringify(p.steps) === '[{"narrow":{"discriminant":{"prop":"type","values":["created"]}}}]'));
+  assert.ok(ev1.paths.some((p) => JSON.stringify(p.steps) === '[{"narrow":{"discriminant":{"prop":"type","values":["created"]}}},"id"]' && p.nonNull === true));
+
+  // Context.sessions.get -> narrow -> title [nonNull] 与 for...of 匿名元素路径 entries[number].key
+  const ctxFp = snap.fieldPaths['type:@deepseek-ai/cordis:Context'];
+  assert.ok(ctxFp);
+  assert.ok(
+    ctxFp.paths.some(
+      (p) => p.nonNull === true && p.steps[0] === 'sessions' && p.steps[1] === 'get' && p.steps[p.steps.length - 1] === 'title',
+    ),
+  );
+  assert.ok(
+    ctxFp.paths.some(
+      (p) =>
+        p.nonNull === true &&
+        p.steps.includes('entries') &&
+        p.steps.some((s) => typeof s === 'object' && 'index' in s && s.index === 'number') &&
+        p.steps[p.steps.length - 1] === 'key',
+    ),
+    'for...of 遍历数组匿名元素属性应记入 fieldPaths',
+  );
+});
+
+test('双世界 P/N 非空约束与局部别名追踪边界', (t) => {
+  const dir = createPluginFixture(t, {
+    upstreams: {
+      '@deepseek-ai/dsh-session': {
+        dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Bag {
+  unguarded: string;
+  ifGuarded: string;
+  nullishCoalesced: string;
+  undefChecked: string;
+  nullOnlyChecked: string;
+  aliasGuarded: string;
+  aliasUnguarded: string;
+  destructDefault: string;
+  destructUnguarded: string;
+  annotatedNullable: string;
+  annotatedNonNull: string;
+  letMutable: string;
+  closureCaptured: string;
+  multiUseMixed: string;
+  multiUseAllGuarded: string;
+  containerStored: string;
+}
+`,
+      },
+    },
+    files: {
+      'src/index.ts': `import type { Bag } from '@deepseek-ai/dsh-session';
+
+export function use(b: Bag) {
+  console.log(b.unguarded);
+  if (b.ifGuarded) console.log(b.ifGuarded);
+  const c = b.nullishCoalesced ?? 'fallback';
+  console.log(c);
+  if (b.undefChecked !== undefined) console.log(b.undefChecked);
+  if (b.nullOnlyChecked !== null) console.log(b.nullOnlyChecked);
+
+  const a1 = b.aliasGuarded;
+  const a2 = a1;
+  if (a2) console.log(a2);
+
+  const u1 = b.aliasUnguarded;
+  const u2 = u1;
+  console.log(u2);
+
+  const { destructDefault = '' } = b;
+  console.log(destructDefault);
+
+  const { destructUnguarded } = b;
+  console.log(destructUnguarded);
+
+  const an1: string | undefined = b.annotatedNullable;
+  console.log(an1);
+
+  const an2: string = b.annotatedNonNull;
+  if (an2) console.log(an2);
+
+  let lm = b.letMutable;
+  if (lm) console.log(lm);
+
+  const mm = b.multiUseMixed;
+  if (mm) console.log(mm);
+  console.log(mm);
+
+  const mg = b.multiUseAllGuarded;
+  if (mg) console.log(mg);
+  console.log(mg ?? 'fallback');
+
+  const cs = b.containerStored;
+  const box = [cs];
+  if (box[0]) console.log(box[0]);
+
+  const cc = b.closureCaptured;
+  return () => (cc ? 1 : 0);
+}
+`,
+    },
+  });
+
+  const snap = buildSnapshot(scanPlugin(locatePlugin(dir)));
+  const bag = snap.fieldPaths['type:@deepseek-ai/dsh-session:Bag'];
+  assert.ok(bag);
+  /** @param {string} prop */
+  const isNonNull = (prop) => bag.paths.some((p) => p.steps[0] === prop && p.nonNull);
+
+  assert.equal(isNonNull('unguarded'), true);
+  assert.equal(isNonNull('ifGuarded'), false);
+  assert.equal(isNonNull('nullishCoalesced'), false);
+  assert.equal(isNonNull('undefChecked'), false);
+  assert.equal(isNonNull('nullOnlyChecked'), true, '!== null 不防护 undefined');
+  assert.equal(isNonNull('aliasGuarded'), false);
+  assert.equal(isNonNull('aliasUnguarded'), true);
+  assert.equal(isNonNull('destructDefault'), false);
+  assert.equal(isNonNull('destructUnguarded'), true);
+  assert.equal(isNonNull('annotatedNullable'), false);
+  assert.equal(isNonNull('annotatedNonNull'), true);
+  assert.equal(isNonNull('letMutable'), true);
+  assert.equal(isNonNull('closureCaptured'), true);
+  assert.equal(isNonNull('multiUseMixed'), true, '任一消费点未受空值保护即记为 nonNull');
+  assert.equal(isNonNull('multiUseAllGuarded'), false, '全部消费点均受保护则不记 nonNull');
+  assert.equal(isNonNull('containerStored'), true, '写入容器在边界处直接视为消费点');
+});
+
+test('scan / scan --json / scan --write（幂等、旧版迁移、高版本拒绝）/ scan --check（同步与漂移）', (t) => {
+  const dir = createPluginFixture(t, {
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) {
+  const s = ctx.sessions.get('1');
+  if (s) console.log(s.title);
+}
+`,
+    },
+  });
+
+  // scan 摘要模式（支持 --repo 别名）→ 0，不落盘
+  const summary = runSeamCli(['scan', '--repo', dir]);
+  assert.equal(summary.code, 0, summary.stderr);
+  assert.equal(existsSync(join(dir, 'coupling.json')), false);
+
+  // scan --json 输出标准 v2 JSON
+  const asJson = runSeamCli(['scan', '--json', '--root', dir]);
+  assert.equal(asJson.code, 0, asJson.stderr);
+  const parsedJson = JSON.parse(asJson.stdout);
+  assert.equal(parsedJson.schemaVersion, 2);
+
+  // 缺 coupling.json 时 scan --check → 2
+  const missing = runSeamCli(['scan', '--check', '--root', dir]);
+  assert.equal(missing.code, 2);
+
+  // scan --write 落盘 v2
+  const w1 = runSeamCli(['scan', '--write', '--root', dir]);
+  assert.equal(w1.code, 0, w1.stderr);
+  const firstText = readFileSync(join(dir, 'coupling.json'), 'utf8');
+  const firstJson = JSON.parse(firstText);
+  assert.equal(firstJson.schemaVersion, 2);
+
+  // 再次 scan --write 幂等（文件内容和 generatedAt 不变）
+  const w2 = runSeamCli(['scan', '--write', '--root', dir]);
+  assert.equal(w2.code, 0, w2.stderr);
+  assert.equal(readFileSync(join(dir, 'coupling.json'), 'utf8'), firstText);
+
+  // scan --check 同步 → 0
+  const c1 = runSeamCli(['scan', '--check', '--root', dir]);
+  assert.equal(c1.code, 0, c1.stderr);
+
+  // 修改源码导致漂移 → scan --check 返回 1
+  writeFileSync(
+    join(dir, 'src', 'index.ts'),
+    `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) {
+  const s = ctx.sessions.get('1');
+  if (s) console.log(s.id);
+}
+`,
+  );
+  const c2 = runSeamCli(['scan', '--check', '--root', dir]);
+  assert.equal(c2.code, 1);
+  assert.match(c2.stderr, /不同步/);
+
+  // 磁盘存在旧版 schemaVersion 1 → scan --check 拒绝(2)，scan --write 允许原地迁移升级到 v2(0)
+  writeFileSync(join(dir, 'coupling.json'), JSON.stringify({ schemaVersion: 1, fieldPaths: {} }));
+  assert.equal(runSeamCli(['scan', '--check', '--root', dir]).code, 2);
+  const migrated = runSeamCli(['scan', '--write', '--root', dir]);
+  assert.equal(migrated.code, 0, migrated.stderr);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'coupling.json'), 'utf8')).schemaVersion, 2);
+
+  // 磁盘存在更高 schemaVersion (>2) → scan --write 与 scan --check 对称返回 2
+  writeFileSync(join(dir, 'coupling.json'), JSON.stringify({ schemaVersion: 99, fieldPaths: {} }));
+  assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 2);
+  assert.equal(runSeamCli(['scan', '--check', '--root', dir]).code, 2);
+
+  // 损坏 JSON → 2
+  writeFileSync(join(dir, 'coupling.json'), '{broken');
+  assert.equal(runSeamCli(['scan', '--check', '--root', dir]).code, 2);
+  assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 2);
+});
+
+test('隐含依赖（L0）检测、行号无关 ID 与 scan --check --implicit 门禁', (t) => {
+  const dir = createPluginFixture(t, {
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type { Session } from '@deepseek-ai/dsh-session';
+
+export function apply(ctx: Context) {
+  const ext = (ctx as Context & { extra?: string }).extra;
+  const tag = 'ok' as const; // as const 不应算隐含依赖
+  console.log(ext, tag);
+  ctx.on('session/event', (session: any) => {
+    console.log(session);
+  });
+}
+
+export function inspect(s: Session) {
+  const st: string = s.status; // widen
+  const v = s.meta.dynamicKey; // unstructured
+  const arrItem = s.items[0]; // 正常数组下标，不应误报 unstructured
+  const t = s.title!; // nonnull
+  console.log(st, v, arrItem, t);
+}
+`,
+    },
+  });
+
+  const scan1 = scanPlugin(locatePlugin(dir));
+  const kinds = scan1.implicit.map((x) => x.kind).sort();
+  assert.deepEqual(kinds, ['any', 'as', 'nonnull', 'unstructured', 'widen']);
+
+  // 插入空行不改变隐含依赖 ID
+  const origSrc = readFileSync(join(dir, 'src', 'index.ts'), 'utf8');
+  writeFileSync(join(dir, 'src', 'index.ts'), '\n\n\n' + origSrc);
+  const scan2 = scanPlugin(locatePlugin(dir));
+  assert.deepEqual(
+    scan2.implicit.map((x) => x.id),
+    scan1.implicit.map((x) => x.id),
+  );
+
+  // 写入快照；默认 --check 只提示隐含依赖并返回 0
+  assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 0);
+  const checkDefault = runSeamCli(['scan', '--check', '--root', dir]);
+  assert.equal(checkDefault.code, 0);
+  assert.match(checkDefault.stdout, /隐含依赖/);
+
+  // --check --implicit：无任何用户定义测试文件 → 2
+  assert.equal(runSeamCli(['scan', '--check', '--implicit', '--root', dir]).code, 2);
+});
+
+test('scan --check --implicit 完整门禁：缺测试文件(2) / 空测试表未覆盖(1) / 失效ID(1) / 非字面量(2) / 语法错误(2) / 全覆盖(0)', (t) => {
+  const dir = createPluginFixture(t, {
+    files: {
+      'src/index.ts': `import type { Session } from '@deepseek-ai/dsh-session';
+export function f(s: Session) {
+  return s.title!;
+}
+`,
+    },
+  });
+
+  assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 0);
+  const ids = scanPlugin(locatePlugin(dir)).implicit.map((x) => x.id);
+  assert.equal(ids.length, 1);
+
+  // 无用户定义测试文件 → 2
+  assert.equal(runSeamCli(['scan', '--check', '--implicit', '--root', dir]).code, 2);
+
+  // 有用户定义测试文件（含 runSeamTests）但未写任何 defineSeamTest → 未覆盖(1)
+  mkdirSync(join(dir, 'tests'), { recursive: true });
+  writeFileSync(join(dir, 'tests', 'seam.test.ts'), `runSeamTests({ plugin: {}, tests: [] });\n`);
+  const rEmptySuite = runSeamCli(['scan', '--check', '--implicit', '--root', dir]);
+  assert.equal(rEmptySuite.code, 1);
+  assert.match(rEmptySuite.stderr, /未被 defineSeamTest 覆盖/);
+
+  // 未覆盖（有一条失效 ID，0 条命中）→ 1
+  writeFileSync(join(dir, 'tests', 'seam.test.ts'), `defineSeamTest('stale/id', () => {});\n`);
+  const rUncovered = runSeamCli(['scan', '--check', '--implicit', '--root', dir]);
+  assert.equal(rUncovered.code, 1);
+  assert.match(rUncovered.stderr, /未被 defineSeamTest 覆盖/);
+  assert.match(rUncovered.stderr, /已失效/);
+
+  // 全部覆盖且包含一条多余失效 ID → 1
+  writeFileSync(
+    join(dir, 'tests', 'seam.test.ts'),
+    `defineSeamTest(${JSON.stringify(ids[0])}, () => {});\ndefineSeamTest('old-id', () => {});\n`,
+  );
+  assert.equal(runSeamCli(['scan', '--check', '--implicit', '--root', dir]).code, 1);
+
+  // 非字符串字面量参数 → 2
+  writeFileSync(join(dir, 'tests', 'seam.test.ts'), `const id = 'x';\ndefineSeamTest(id, () => {});\n`);
+  assert.equal(runSeamCli(['scan', '--check', '--implicit', '--root', dir]).code, 2);
+
+  // 语法错误 → 2
+  writeFileSync(join(dir, 'tests', 'seam.test.ts'), `defineSeamTest('x', () => { ;\n`);
+  assert.equal(runSeamCli(['scan', '--check', '--implicit', '--root', dir]).code, 2);
+
+  // 全部准确覆盖 → 0
+  writeFileSync(join(dir, 'tests', 'seam.test.ts'), `defineSeamTest(${JSON.stringify(ids[0])}, () => {});\n`);
+  assert.equal(runSeamCli(['scan', '--check', '--implicit', '--root', dir]).code, 0);
+});
+
+test('缺 node_modules/@deepseek-ai 返回 2；纯 dsh 扩展插件输出 manifest 声明面提示并返回 0；CLI 参数边界', (t) => {
+  // 声明了 @deepseek-ai/* 依赖但未安装 node_modules → exit 2
+  const noNm = createPluginFixture(t, { withCordis: false });
+  assert.equal(runSeamCli(['scan', '--root', noNm]).code, 2);
+
+  // 纯 client.inject + bundle.patch 插件（无 @deepseek-ai/* 依赖也无导入）→ exit 0 且提示 manifest 声明面
+  const pureJs = createPluginFixture(t, {
+    withCordis: false,
+    manifest: {
+      name: 'pure-js-plugin',
+      dsh: {
+        client: { inject: ['@deepseek-ai/dsh-client-ui-layout'] },
+        bundle: { patch: './patch.js' },
+      },
+    },
+  });
+  const pureSummary = runSeamCli(['scan', '--root', pureJs]);
+  assert.equal(pureSummary.code, 0, pureSummary.stderr);
+  assert.match(pureSummary.stdout, /manifest 声明面/);
+  assert.match(pureSummary.stdout, /@deepseek-ai\/dsh-client-ui-layout/);
+  assert.match(pureSummary.stdout, /dsh\.bundle\.patch/);
+
+  assert.equal(runSeamCli(['scan', '--write', '--root', pureJs]).code, 0);
+  // coupling.json 不存储 manifest 声明面
+  const snap = JSON.parse(readFileSync(join(pureJs, 'coupling.json'), 'utf8'));
+  assert.equal('dsh' in snap, false);
+  assert.equal(runSeamCli(['scan', '--check', '--root', pureJs]).code, 0);
+
+  // CLI 非法用法 → exit 2；--help → exit 0
+  assert.equal(runSeamCli(['--help']).code, 0);
+  assert.equal(runSeamCli([]).code, 2);
+  assert.equal(runSeamCli(['no-such-cmd']).code, 2);
+  assert.equal(runSeamCli(['scan', '--unknown']).code, 2);
+  assert.equal(runSeamCli(['scan', '--write', '--check']).code, 2);
+  assert.equal(runSeamCli(['scan', '--json', '--write']).code, 2);
+  assert.equal(runSeamCli(['scan', '--json', '--recursive']).code, 2);
+  assert.equal(runSeamCli(['scan', '--implicit']).code, 2);
+
+  // 根 cli.mjs 转发（存在时）
+  if (existsSync(ROOT_CLI)) {
+    assert.equal(runSeamCli(['scan', '--check', '--root', pureJs], { bin: ROOT_CLI }).code, 0);
+  }
+});
+
+test('边界锚定：typescript@7.0.x 存根回退工具侧内核、outDir 构建产物排除、同步脚本目录排除与损坏 tsconfig 返回 2', (t) => {
+  const dir = createPluginFixture(t, {
+    files: {
+      // 插件仓自带 TS 7.0.x 存根（无经典 Compiler API），应自动回退至工具侧 TS
+      'node_modules/typescript/package.json': JSON.stringify({ name: 'typescript', version: '7.0.0-dev', main: 'index.js' }),
+      'node_modules/typescript/index.js': 'module.exports = { version: "7.0.0-dev" };\n',
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'NodeNext',
+          moduleResolution: 'NodeNext',
+          strict: true,
+          outDir: 'src/built',
+        },
+      }),
+      // 构建产物目录中的 .d.ts / .ts 必须被排除
+      'src/built/emitted.d.ts': `export declare const leaked: string;\n`,
+      'src/built/emitted.ts': `import type { Session } from '@deepseek-ai/dsh-session';\nexport const x = (s: Session) => s.title;\n`,
+      // 同步工具脚本目录（scripts/dsh-seam.mjs 与 scripts/lib/**）必须被排除出 testFiles
+      'scripts/dsh-seam.mjs': `import '@deepseek-ai/dsh-not-a-test';\n`,
+      'scripts/lib/helper.mjs': `import '@deepseek-ai/dsh-not-a-test-2';\n`,
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) {
+  const s = ctx.sessions.get('1');
+  if (s) console.log(s.id);
+}
+`,
+    },
+  });
+
+  const scan = scanPlugin(locatePlugin(dir));
+  assert.equal(scan.typescript.source, 'tool');
+  assert.deepEqual(scan.declarationFiles, []);
+  const snap = buildSnapshot(scan);
+  assert.deepEqual(snap.upstream.testPackages, []);
+  // outDir 中的 s.title 不应被扫入
+  const ctxPaths = snap.fieldPaths['type:@deepseek-ai/cordis:Context']?.paths ?? [];
+  assert.ok(!ctxPaths.some((p) => p.steps.includes('title')));
+
+  // tsconfig.json 损坏 → exit 2
+  writeFileSync(join(dir, 'tsconfig.json'), '{ broken tsconfig');
+  assert.equal(runSeamCli(['scan', '--root', dir]).code, 2);
+});
