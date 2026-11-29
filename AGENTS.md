@@ -21,13 +21,12 @@
 ## Repository layout
 
 ```
-cli.mjs      统一 CLI 入口（scan / verify / sync + --recursive 编排）
+cli.mjs      统一 CLI 入口（scan / verify / sync [--update]）
 payload/     工具目录；scripts/ 与 tests/seam/ 为同步目录（由 sync 单向复制到消费仓）
-  scripts/     通用验证脚本：analyze-dsh-coupling / verify-coupling
+  scripts/     离线 CLI 入口（dsh-seam.mjs）与核心模块（lib/*.mjs、lib/commands/*.mjs）
   tests/
-    seam/        DSH 耦合面测试库与契约检查引擎（优先适配 Vitest，兼容 node:test）
-    mechanism/   本仓通用机制回归测试（*.test.ts）：仅在本仓自检运行，不同步至消费仓
-    contracts/   仅作本仓自检 fixture（不纳入同步清单，防止覆盖消费仓配置）
+    seam/        DSH 耦合面测试库（index.mjs、index.d.mts；优先适配 Vitest，兼容 node:test）
+    mechanism/   本仓通用机制回归测试（*.test.mjs）：仅在本仓自检运行，不同步至消费仓
 ci/          真实插件语料探测（probe-corpus）与历史回放（probe-history）
 docs/        问题空间与职责边界（problem-scope.md）、架构设计（design.md）、演进待办（todo.md）
 ```
@@ -61,7 +60,7 @@ node cli.mjs sync [--into <dir>] [--update] # 将已提交的验证脚本与 DSH
 
 ## Type safety and documentation
 
-- **纯 ESM 与脚本语言边界**：全仓 `"type": "module"`；`.mjs` 脚本由 Node 直接执行，严禁混入 TypeScript 类型注解语法；`.ts` 引擎与测试在 `strict: true` 下通过 `npm run typecheck`。
+- **纯 ESM 与脚本语言边界**：全仓 `"type": "module"`；源码统一为 Node 直接执行的纯 ESM `.mjs`（配合 JSDoc 与 `tests/seam/index.d.mts` 声明），严禁在 `.mjs` 中混入 TypeScript 语法；全仓在 `allowJs + checkJs + strict: true` 下通过 `npm run typecheck`。
 - **跨平台兼容**：实现中（比如路径处理、动态模块加载与子进程调用）注意多平台环境兼容。
 - **测试子进程环境隔离**：在测试中通过 `spawnSync` 调用 `node --test` 子进程时，必须从 `env` 中剔除 `NODE_TEST_CONTEXT`，防止父子测试框架通信协议串扰。
 - **文档与已落地事实同步**：未落地的远期规划只记入 [docs/todo.md](docs/todo.md)，严禁提前写进 [README.md](README.md)、[docs/design.md](docs/design.md) 或本文。
