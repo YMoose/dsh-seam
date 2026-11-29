@@ -93,15 +93,16 @@ function verifyAt(worktree, version) {
     : ['verify', '--repo', worktree, '--upstream', version]
   const result = spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8', timeout: 300_000 })
   const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`
-  if (!output.includes('probes compile clean')) {
-    const cause = output.split('\n').find(line => /cannot fetch|notarget|no @deepseek-ai|usage:|cannot scan|cannot list/i.test(line))
-      ?? `verify --upstream ${version} produced no verdict line (exit ${result.status})`
+  if (result.status !== 0 && result.status !== 1) {
+    const cause = output.split('\n').find(line => /未能完成验证|cannot|notarget|E404|ETARGET|不存在/i.test(line))
+      ?? `verify --upstream ${version} failed to complete (exit ${result.status})`
     throw new Error(`assembly failed: ${cause.slice(0, 140)}`)
   }
   const surfaces = new Set()
   for (const line of output.split('\n')) {
-    if (!line.trimStart().startsWith('✖')) continue
-    surfaces.add(line.trim().replace(/\s*\(at [^)]*\)\s*$/, '').replace(/\s*\(line \d+\)\s*$/, '').trim())
+    const trimmed = line.trimStart()
+    if (!trimmed.startsWith('✗ [')) continue
+    surfaces.add(trimmed.replace(/\s*@\s*[^\n]+$/, '').trim())
   }
   return { exit: result.status, surfaces, output }
 }

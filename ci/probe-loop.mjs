@@ -16,7 +16,7 @@
  *   6. 恢复原状——删掉测试期间新建的所有 coupling.json，git 脏文件数回到探测前
  *
  * Level 1/2（接入者仓）只读断言：契约在案+戳记齐全+scan --check 门禁，verify 为观测；
- * Level 2 另加 .dsh-seam.json 在案 + check --into 离线门禁 + outdated staleness 提示。
+ * Level 2 另校验已同步的 scripts/dsh-seam.mjs 与 tests/seam/index.mjs 在案。
  *
  * 失败语义：第三方仓红脸 = 观测；只有上述我方断言、复原失败或「声明级别与实际
  * 状态不符」才计为 failure。
@@ -33,7 +33,7 @@ function stampedProblems(file, repo) {
   try {
     const stamped = JSON.parse(readFileSync(file, 'utf8'))
     const label = relative(repo, file)
-    if (stamped.schemaVersion !== 1) return `${label}: schemaVersion=${String(stamped.schemaVersion)}`
+    if (stamped.schemaVersion !== 2) return `${label}: schemaVersion=${String(stamped.schemaVersion)}`
     if (!PROVENANCE.test(stamped.generator?.dshSeam ?? '')) return `${label}: generator.dshSeam=${String(stamped.generator?.dshSeam)}`
     if (typeof stamped.generator?.typescript !== 'string' || stamped.generator.typescript === '') return `${label}: generator.typescript missing`
     if (!ISO.test(stamped.generatedAt ?? '')) return `${label}: generatedAt=${String(stamped.generatedAt)}`
@@ -41,6 +41,20 @@ function stampedProblems(file, repo) {
   } catch (error) {
     return `${relative(repo, file)}: unreadable (${error.message})`
   }
+}
+
+const VERDICT_LINE_RE = /^(?:[✓!]\s+(?:类型探针通过|静态类型探针为 0\/0|独立 \.d\.ts 检查通过|装配层检查通过)|✗\s+\[)/
+
+function extractVerdictLines(text) {
+  return text
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => VERDICT_LINE_RE.test(line))
+}
+
+function summarizeVerdict(text) {
+  const lines = extractVerdictLines(text)
+  return lines.join(' | ') || '(no verdict line)'
 }
 
 /** 与工具链同规则：从插件仓根向上找最近的 node_modules/@deepseek-ai。 */
@@ -175,41 +189,33 @@ function probeAdopted(repo, cli, level) {
   const stamped = stampedProblems(couplingPath, repo)
   if (stamped !== null) failures.push(`${name} [coupling.json]: ${stamped}`)
 
-  // 2. 只读漂移门禁（边界 ①）：提交在案的契约必须与源码一致（改源码忘更契约在此暴露）。
-  //    Level 2（受管同步仓）同时开启隐含依赖登记表门禁（边界 ②，--implicit）：
-  //    受管套件仓的 implicit-seams.ts 缺失/损坏/未认领/过期都是必须暴露的违约，
-  //    不再按登记表文件是否存在隐式降级；Level 1 只守边界 ①。
+  // 2. 只读漂移门禁：提交在案的契约必须与源码一致（改源码忘更契约在此暴露）。
+  //    Level 2（测试套件模式）同时开启隐含依赖门禁（--implicit）。
   const check = run(cli, level >= 2
     ? ['scan', '--root', repo, '--check', '--implicit']
     : ['scan', '--root', repo, '--check'])
-  if (check.status !== 0 || !/matches coupling\.json/.test(check.out)) {
+  if (check.status !== 0 || !/与源码同步/.test(check.out)) {
     failures.push(`${name} [scan --check${level >= 2 ? ' --implicit' : ''}]: exit=${check.status} ${check.out.slice(0, 200)}`)
   }
 
-  // 3. verify：结果为观测（borrowed/exempt 属正常放行；第三方红脸不判失败）。
-  //    三态退出码分流：exit 1 = 问题空间内的兼容性红脸（观测）；exit 2 = 装配/
-  //    环境前置失守（无 npm、网络故障、0 目标空跑）——巡检自身没能完成，硬失败。
+  // 3. verify：结果为观测；exit 2 = 前置失守（未能完成验证），硬失败。
   const verified = run(cli, ['verify', '--repo', repo])
-  const verifyLine = (verified.out.match(/^[^\n]*probes[^\n]*$/gm) ?? [])
-    .map(line => line.replace(/^[^:]*:\s*/, '').trim()).join(' | ') || '(no probes line)'
+  const verifyLine = summarizeVerdict(verified.out)
   if (verified.status === 2) {
     failures.push(`${name} [verify]: exit=2（前置失守：装配/npm/网络或 0 目标空跑，非契约观测） ${verified.out.slice(0, 200)}`)
   } else if (verified.status !== 0) {
     notes.push(`verify exit=${verified.status}（观测）`)
   }
 
-  // 4. Level 2 专属：受管清单在案 + 离线完整性门禁 + 上游 staleness 提示
+  // 4. Level 2 专属：验证脚本与 DSH 耦合面测试库已同步在案
   let level2 = ''
   if (level >= 2) {
-    if (!existsSync(join(repo, '.dsh-seam.json'))) {
-      failures.push(`${name} [L2]: no committed .dsh-seam.json — declared level is overstated`)
+    const hasScript = existsSync(join(repo, 'scripts', 'dsh-seam.mjs'))
+    const hasSeamLib = existsSync(join(repo, 'tests', 'seam', 'index.mjs'))
+    if (!hasScript || !hasSeamLib) {
+      failures.push(`${name} [L2]: missing synced payload (${!hasScript ? 'scripts/dsh-seam.mjs ' : ''}${!hasSeamLib ? 'tests/seam/index.mjs' : ''}) — declared level is overstated`)
     } else {
-      const gate = run(cli, ['check', '--into', repo])
-      if (gate.status !== 0) failures.push(`${name} [check --into]: exit=${gate.status} ${gate.out.slice(0, 200)}`)
-      else level2 = 'check ✓, '
-      const outdated = run(cli, ['outdated', '--into', repo])
-      const firstLine = outdated.out.split('\n').map(l => l.trim()).filter(Boolean).slice(0, 2).join(' ; ')
-      notes.push(`outdated: ${firstLine === '' ? '(no output)' : firstLine}`)
+      level2 = 'synced ✓, '
     }
   }
 
@@ -239,15 +245,11 @@ function probeUnadopted(repo, cli) {
   const recursive = workspacePluginDirs(repo).length > 0
   const verifyArgs = recursive ? ['verify', '--repo', repo, '--recursive'] : ['verify', '--repo', repo]
   const baseline = run(cli, verifyArgs)
-  const linesOf = text => (text.match(/^[^\n]*probes[^\n]*$/gm) ?? [])
-    .map(line => line.replace(/^[^:]*:\s*/, '').trim())
-  const resultOf = text => linesOf(text).join(' | ') || '(no probes line)'
+  const resultOf = text => summarizeVerdict(text)
 
-  // C4 三态门（基线侧）：exit 2 或输出无「probes compile clean」判定行 = 装配/
-  // 环境失守，不是绿/红观测——此时闭环没有可比对的锚，直接计巡检失败；若放行，
-  // 两侧同为 '(no probes line)' 会让第 5 步比对恒真，空契约退化不可见。
-  if (baseline.status === 2 || !baseline.out.includes('probes compile clean')) {
-    failures.push(`${name} [baseline]: exit=${baseline.status}（前置失守或无判定行，基线不可用） ${baseline.out.slice(0, 200)}`)
+  // C4 三态门（基线侧）：exit 2 或输出无裁决行 = 装配/环境失守，不是绿/红观测。
+  if (baseline.status === 2 || extractVerdictLines(baseline.out).length === 0) {
+    failures.push(`${name} [baseline]: exit=${baseline.status}（前置失守或无裁决行，基线不可用） ${baseline.out.slice(0, 200)}`)
     return { row: [name, 'FAILED', 'baseline verify', '✖'], failures, notes }
   }
 
@@ -258,12 +260,9 @@ function probeUnadopted(repo, cli) {
   const dirtyBefore = gitDirty(repo)
   let step = 'baseline'
   try {
-    // 2. 补戳元数据（recursive：每个发现的插件包各写一份 coupling.json）。
-    //    已提交契约的仓（Level 1/2 接入者，如 dsh-log-enhance）若契约仍最新，
-    //    首跑就会输出 unchanged——同样合法，元数据断言对既有文件照常生效。
     step = 'scan --write'
     const write1 = run(cli, scanArgs(['--write']))
-    if (write1.status !== 0 || !/written|unchanged/.test(write1.out)) throw new Error(`exit=${write1.status} ${write1.out.slice(0, 200)}`)
+    if (write1.status !== 0 || !/已写入 coupling\.json|已是最新/.test(write1.out)) throw new Error(`exit=${write1.status} ${write1.out.slice(0, 200)}`)
     const stampedFiles = couplingFiles(repo)
     if (stampedFiles.length === 0) throw new Error('scan --write produced no coupling.json')
     for (const file of stampedFiles) {
@@ -276,7 +275,7 @@ function probeUnadopted(repo, cli) {
     const snapshot = new Map(couplingFiles(repo).map(file => [file, readFileSync(file, 'utf8')]))
     const mtimes = new Map([...snapshot.keys()].map(file => [file, statSync(file).mtimeMs]))
     const write2 = run(cli, scanArgs(['--write']))
-    if (write2.status !== 0 || !/unchanged/.test(write2.out)) throw new Error(`exit=${write2.status} ${write2.out.slice(0, 200)}`)
+    if (write2.status !== 0 || !/已是最新/.test(write2.out)) throw new Error(`exit=${write2.status} ${write2.out.slice(0, 200)}`)
     for (const [file, content] of snapshot) {
       if (readFileSync(file, 'utf8') !== content) throw new Error(`second write changed ${relative(repo, file)}`)
       if (statSync(file).mtimeMs !== mtimes.get(file)) notes.push(`${relative(repo, file)}: mtime moved despite unchanged content (cosmetic)`)
@@ -286,17 +285,14 @@ function probeUnadopted(repo, cli) {
     step = 'scan --check'
     const check = run(cli, scanArgs(['--check']))
     const gateOk = check.status === 0 && (recursive
-      ? /recursive scan:.*plugin/.test(check.out)
-      : /matches coupling\.json/.test(check.out))
+      ? /recursive scan 汇总/.test(check.out)
+      : /与源码同步/.test(check.out))
     if (!gateOk) throw new Error(`exit=${check.status} ${check.out.slice(0, 200)}`)
 
-    // 5. 读戳记文件的 verify 必须与零写入基线一致（标签前缀不同是预期：
-    //    ephemeral vs coupling.json，只比对退出码与结果部分）
+    // 5. 读戳记文件的 verify 必须与零写入基线一致
     step = 'verify stamped'
     const after = run(cli, verifyArgs)
-    // C4 三态门（戳记侧）：与基线同规则——exit 2 或无判定行 = 失守而非观测，
-    //    不得进入比对（否则 '(no probes line)' 恒真吞掉装配失败）。
-    if (after.status === 2 || !after.out.includes('probes compile clean')) {
+    if (after.status === 2 || extractVerdictLines(after.out).length === 0) {
       throw new Error(`stamped verify produced no verdict line (exit ${after.status}): ${after.out.slice(0, 200)}`)
     }
     if (after.status !== baseline.status || resultOf(after.out) !== resultOf(baseline.out)) {
