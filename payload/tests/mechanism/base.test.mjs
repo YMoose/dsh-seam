@@ -107,7 +107,7 @@ test('isPluginManifest 与 locate 识别插件包、monorepo 引导提示与 wor
 
   assert.throws(
     () => locatePlugin(mono),
-    (err) => err instanceof UnverifiedError && /--recursive/.test(err.hint ?? ''),
+    (err) => err instanceof UnverifiedError && /--recursive/.test(err.hint ?? '') && /packages\/p1/.test(err.message),
   );
   const ws = locateWorkspacePlugins(mono);
   assert.equal(ws.plugins.length, 1);

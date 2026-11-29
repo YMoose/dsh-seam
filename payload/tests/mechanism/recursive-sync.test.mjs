@@ -100,10 +100,11 @@ test('--recursive 发现表、0 目标(2)、monorepo 根未加 --recursive 引�
   mkdirSync(pUtil, { recursive: true });
   writeFileSync(join(pUtil, 'package.json'), JSON.stringify({ name: 'p-util', version: '1.0.0' }));
 
-  // monorepo 根未加 --recursive → exit 2 且提示 --recursive
+  // monorepo 根未加 --recursive → exit 2 且列出检测到的插件子包路径与 --recursive 提示
   const noRec = runSeamCli(['verify', '--root', root]);
   assert.equal(noRec.code, 2);
   assert.match(noRec.stderr, /--recursive/);
+  assert.match(noRec.stderr, /packages\/p-ok/);
 
   // 仅 1 个正常插件子包 → scan --write --recursive 与 verify --recursive 均返回 0，且打印发现表（含跳过子包）
   const scanW = runSeamCli(['scan', '--write', '--recursive', '--root', root]);

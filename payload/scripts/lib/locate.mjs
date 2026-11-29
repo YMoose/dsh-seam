@@ -63,9 +63,13 @@ export function locatePlugin(dir) {
         }
       });
     if (children.length > 0) {
-      throw new UnverifiedError(`${dir} 是 monorepo 根目录，本身不是 DSH 插件包（检测到 ${children.length} 个插件子包）`, {
-        hint: '请加 --recursive 逐包检查',
-      });
+      const relList = children.map((child) => toPosix(relative(dir, child)));
+      throw new UnverifiedError(
+        `${dir} 是 monorepo 根目录，本身不是 DSH 插件包（检测到 ${children.length} 个插件子包：${relList.join(', ')}）`,
+        {
+          hint: '请加 --recursive 逐包检查',
+        },
+      );
     }
   }
   throw new UnverifiedError(`${dir} 不是 DSH 插件包：package.json 未声明 @deepseek-ai/* 依赖，也不含 dsh / engines.dsh 字段`);
