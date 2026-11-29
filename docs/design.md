@@ -67,7 +67,7 @@ digraph ConclusionSpace {
    1. 准备环境
    2. （进入问题空间）执行裁决
 
-只有当各步骤均正常执行并进入问题空间完成裁决时，结果才会落入问题空间之内的 `exit 0` 或 `exit 1`。任一步骤未能正常走完，结果均落入问题空间外的未能完成验证 `exit 2`。
+只有当各步骤均正常执行并进入问题空间完成裁决时，结果才会落入问题空间之内的 `exit 0` 或 `exit 1`。任一步骤未能正常走完，结果均落入问题空间外的未能完成验证 `exit 2`。多包递归模式（`--recursive`）汇总各子包退出码时按 `exit 2 > exit 1 > exit 0` 取最高优先级，避免某子包已判违约掩盖另一子包未能完成验证。
 
 ### 2.1 耦合面数据
 
@@ -115,6 +115,7 @@ digraph ConclusionSpace {
    - 调用 TypeScript 编译器扫描源码（或读取已保存的 `coupling.json` 耦合面快照）：
       1. 在插件包根目录 `*.d.ts`、`src/`、`types/`（不含构建产物目录）下收集业务源码与仓内手写独立 `.d.ts`（并从 `tests/`、`scripts/` 提取测试包导入归属与 `testHooks`）；
       2. 调用 TypeScript 编译器对生产源码与独立 `.d.ts` 构建隔离的 `ts.Program`，结合 **AST 语法树遍历**（定位显式导入、服务注入、事件 hook、属性读取路径、联合类型判别分支、源码内联 `declare module` 以及绕过静态类型检查的隐含依赖）与 **`TypeChecker` 类型分析**（通过 `checker.getTypeAtLocation` 对比各属性读取位置在控制流分析下的收窄后类型与声明类型，提取前置类型收窄守卫与未判空非空约束，并查询合并后的 `Context` 符号表区分“`Context` 已声明属性”与“`Context` 未声明属性”），同时记录 `schemaVersion` 与 `generator` 版本信息。
+         - 空值保护分析边界：仅追踪同函数内的不可变局部别名链，并检查其所有最终消费点,任一消费点未受空值保护即记为非空约束。带显式类型注解的局部绑定直接按注解语义裁决。跨函数/闭包、可变重赋值及容器存取不纳入追踪，在边界处直接视为消费点。
 
 **未能完成验证（`exit 2`）的触发条件**
    - 磁盘 `coupling.json` 耦合面快照或配置文件缺失、JSON/TS 语法损坏或非合法对象结构（如 `coupling.json` 耦合面快照缺 `fieldPaths` 对象、开启隐含依赖门禁时用户定义测试缺失或损坏）。
@@ -216,7 +217,7 @@ DSH 耦合面测试库（`tests/seam/`）由 `dsh-seam sync` 从工具仓 `paylo
    优先与 DSH 宿主及主流插件仓使用的 `Vitest` 管线结合（无需额外 `tsc -> dist-test` 编译步骤，也可与宿主官方客户端测试底座 `@deepseek-ai/dsh-client-test-runtime` 共用同一套 Vitest 管线），同时原生兼容零依赖的 Node.js `node:test` 管线。
 4. 提供协同官方测试包与耦合面数据的测试原语：
    为避免在测试中伪造宿主业务逻辑导致与上游实际行为脱节，测试库基于真实的 `@deepseek-ai/cordis` `Context` 实例、插件仓已安装的官方测试包（`dsh-*-testkit` / `dsh-client-test-runtime`）与上游包，以及 `coupling.json` 耦合面数据，提供测试原语：
-   - 插件挂载（`mountPlugin`）：以空 `Context` 实例（`new Context()`）为基础，先按测试需要加载已安装的真实 `@deepseek-ai/dsh-*` 服务或官方测试包（如 `@deepseek-ai/dsh-agent-loop-testkit`。若测试无需真实上游服务则不加载），再由测试库对照 `coupling.json` 的 `injectedServices` 自动将尚未加载的其余依赖服务补齐为带调用记录（`calls`）的测试 Mock 服务（未在 `stubs` 中声明的非注册方法调用直接报错，支持通过 `omit` 故意省略服务以验证缺失降级），最后执行 `inject` 预检并挂载被测插件，在测试结束时幂等执行 `dispose()`。
+   - 插件挂载（`mountPlugin`）：以空 `Context` 实例（`new Context()`）为基础，先按测试需要加载已安装的真实 `@deepseek-ai/dsh-*` 服务或官方测试包（如 `@deepseek-ai/dsh-agent-loop-testkit`。若测试无需真实上游服务则不加载），再由测试库对照 `coupling.json` 的 `injectedServices` 自动将尚未加载的其余依赖服务补齐为带调用记录（`calls`）的测试 Mock 服务（未在 `stubs` 中声明的方法调用与属性访问直接报错。支持顶层共享 `stubs` 及按用例覆盖，也支持通过 `omit` 故意省略服务以验证缺失降级），最后执行 `inject` 预检并挂载被测插件，在测试结束时幂等执行 `dispose()`。
    - 事件驱动与回调执行校验：既支持通过官方测试包执行真实场景动作（如发送消息、调用 `@deepseek-ai/dsh-tool-testkit` 的 `executeToolFixture` 执行工具）由真实上游模块自然产出事件，也支持在未加载对应上游模块时直接调用 `emit` / `parallel` / `waterfall` 派发事件，使得被测插件源码中的 `ctx.on(...)` 事件回调函数真正执行。测试库自动校验目标回调函数在测试中确实被触发执行（防止回调一次未跑而空跑通过），且一旦回调函数在执行中抛出异常即直接判测试失败。
 5. 测试运行期插件挂载与真实执行校验：
    在测试运行期，测试库读取 `coupling.json` 耦合面快照、当前 `node_modules` 环境与用户定义测试，执行真实 `new Context()` 插件挂载验证与用户定义的隐含依赖测试用例，并校验每条用户定义测试确实通过上述测试原语执行（拦截空函数 `() => {}` 假通过）。
