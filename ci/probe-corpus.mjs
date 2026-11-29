@@ -20,8 +20,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { installCommand } from './probe-loop.mjs'
-import { probeRepo, hasDshDeps } from './probe-loop.mjs'
+import { installCommand, probeRepo } from './probe-loop.mjs'
 
 const DSH_SEAM = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const CLI = join(DSH_SEAM, 'cli.mjs')
@@ -102,9 +101,9 @@ for (const { repo: url, level } of selected) {
     console.log(`  ~ ${name}: install failed (${installNote}) — probing without dependencies`)
   }
 
-  // 3. 按接入级别探测（0=六步闭环；1/2=接入者只读断言；无依赖时 L0 内部走 skip 路径）
+  // 3. 按接入级别探测（0=六步闭环；1/2=接入者只读断言；缺依赖或非插件仓在 L0 内部走 skip 路径）
   const { row, failures: repoFailures, notes } = probeRepo(repo, CLI, level)
-  if (!installed && commands !== null && hasDshDeps(repo) === false) {
+  if (!installed && commands !== null && row[1] === 'skip') {
     row[2] = `install failed → ${row[2]}`
   }
   rows.push(row)

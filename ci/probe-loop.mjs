@@ -23,7 +23,9 @@
  */
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
-import { join, relative, resolve, dirname } from 'node:path'
+import { basename, join, relative, resolve, dirname } from 'node:path'
+import { expandWorkspaces, workspacePatterns } from '../payload/scripts/lib/locate.mjs'
+import { isPluginManifest, readManifest, upstreamDependencies } from '../payload/scripts/lib/package-json.mjs'
 
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/
 const PROVENANCE = /^(?:\d+\.\d+\.\d+(?:[-+].+)?|ref:[0-9a-f]{7,40}|unknown)$/
@@ -77,60 +79,33 @@ export function installCommand(repo) {
   return []
 }
 
-/** workspace 插件子包判定：展开 package.json workspaces + pnpm-workspace.yaml 的
- *  glob（与 cli.mjs 的发现逻辑同源），存在「非根」且通过统一 DSH 插件包准入
- *  （Q1-1：四个依赖段声明 @deepseek-ai/*，或 package.json#dsh / engines.dsh
- *  清单字段——纯清单插件如 dsh-nce 同样入列）的子目录时才走 --recursive；
- *  根单包仓（含 `packages: ['.']` 反爬升写法）仍按单根探测，否则只会得到
- *  根目录 0/0 的空洞绿。 */
+/** workspace 插件子包判定：直接复用 payload/scripts/lib/locate.mjs 与
+ *  package-json.mjs（单一事实源，完整支持 ** / 中间通配 / !排除 / 流式 YAML /
+ *  去重与统一三项插件准入）；存在「非根」插件子目录时才走 --recursive，
+ *  根单包仓（含 `packages: ['.']` 反爬升写法）仍按单根探测。 */
 export function workspacePluginDirs(repo) {
-  const globs = []
+  const rootAbs = resolve(repo)
+  let patterns
   try {
-    const pkg = JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8'))
-    if (Array.isArray(pkg.workspaces)) globs.push(...pkg.workspaces)
-    else if (Array.isArray(pkg.workspaces?.packages)) globs.push(...pkg.workspaces.packages)
-  } catch {}
-  if (existsSync(join(repo, 'pnpm-workspace.yaml'))) {
-    let inPackages = false
-    for (const raw of readFileSync(join(repo, 'pnpm-workspace.yaml'), 'utf8').split(/\r?\n/)) {
-      const line = raw.replace(/#.*$/, '').trimEnd()
-      if (line.trim() === '') continue
-      if (/^packages:\s*$/.test(line)) { inPackages = true; continue }
-      if (inPackages) {
-        const entry = /^\s*-\s*(.+?)\s*$/.exec(line)
-        if (entry?.[1] === undefined) break
-        const glob = entry[1].replace(/^['"]|['"]$/g, '')
-        if (glob !== '') globs.push(glob)
-      }
-    }
+    patterns = workspacePatterns(rootAbs)
+  } catch {
+    return []
   }
-  const isDir = path => { try { return statSync(path).isDirectory() } catch { return false } }
-  const dirs = []
-  for (const pattern of globs) {
-    const star = pattern.indexOf('*')
-    if (star === -1) {
-      if (isDir(join(repo, pattern))) dirs.push(resolve(repo, pattern))
-      continue
-    }
-    if (pattern.slice(star + 1) !== '') continue
-    const base = pattern.slice(0, star) === '' ? repo : join(repo, pattern.slice(0, star))
-    if (!isDir(base)) continue
-    for (const name of readdirSync(base).sort()) {
-      if (name === 'node_modules' || name.startsWith('.')) continue
-      if (isDir(join(base, name))) dirs.push(join(base, name))
-    }
+  if (patterns.length === 0) return []
+  let candidates
+  try {
+    candidates = expandWorkspaces(rootAbs, patterns)
+  } catch {
+    return []
   }
-  const isPluginManifest = pkg => {
-    // 与 cli.mjs 统一准入同规则（Q1-1）：依赖段 / package.json#dsh / engines.dsh。
-    const declaresDsh = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']
-      .some(section => pkg?.[section] !== null && typeof pkg?.[section] === 'object'
-        && Object.keys(pkg[section]).some(name => name.startsWith('@deepseek-ai/')))
-    if (declaresDsh) return true
-    if (pkg?.dsh !== null && typeof pkg?.dsh === 'object' && !Array.isArray(pkg?.dsh)) return true
-    return typeof pkg?.engines?.dsh === 'string' && pkg.engines.dsh.trim() !== ''
-  }
-  return dirs.filter(dir => resolve(dir) !== resolve(repo)
-    && (() => { try { return isPluginManifest(JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))) } catch { return false } })())
+  return candidates.filter(dir => {
+    if (resolve(dir) === rootAbs) return false
+    try {
+      return isPluginManifest(readManifest(dir))
+    } catch {
+      return false
+    }
+  })
 }
 
 /** 收集 repo 下所有 coupling.json 绝对路径（跳过 node_modules/.git）。 */
@@ -165,8 +140,7 @@ function run(cli, args, cwd) {
  * @param {0|1|2} level 语料声明的接入级别（与工具链 Level 0/1/2 同构）：
  *   0 = 零接入第三方仓 → 六步闭环（write→幂等→门禁→基线一致→复原删除）
  *   1 = 已提交 coupling.json → 契约在案+戳记断言+只读漂移门禁；verify 为观测
- *   2 = 受管同步仓 → L1 全部 + .dsh-seam.json 在案 + check --into 离线门禁绿
- *       + outdated 作 staleness 提示（note，不判红）
+ *   2 = 测试套件模式仓 → L1 全部 + --implicit 门禁 + 同步的 scripts/dsh-seam.mjs 与 tests/seam/index.mjs 在案
  * 声明级别与实际状态不符（如声明 L≥1 却无提交契约）计为 failure（配置诚实性检查）。
  * @returns {{ row: [string, string, string, string], failures: string[], notes: string[] }}
  */
@@ -176,7 +150,7 @@ export function probeRepo(repo, cli, level = 0) {
 
 /** Level 1/2（接入者仓）：只读断言为主，绝不写入或删除任何文件。 */
 function probeAdopted(repo, cli, level) {
-  const name = repo.split('/').pop()
+  const name = basename(repo)
   const failures = []
   const notes = []
 
@@ -229,20 +203,43 @@ function probeAdopted(repo, cli, level) {
 
 /** Level 0（零接入仓）：六步闭环（write→幂等→门禁→基线一致→复原删除）。 */
 function probeUnadopted(repo, cli) {
-  const name = repo.split('/').pop()
-  const deps = hasDshDeps(repo)
+  const name = basename(repo)
   const failures = []
   const notes = []
 
-  // 巡检层前置记 skip（三态退出码的前置短路）：L0 闭环以「已装 @deepseek-ai
-  // 依赖」为前提；未装依赖的语料仓不该再跑 verify——单包 verify 对 monorepo
-  // 虚拟根会因 --recursive 引导注记 exit 2，那是「未加 --recursive」的前置
-  // 失守形态而非语料观测，基线/闭环在此形态下没有可比对的锚。
-  if (!deps) {
-    return { row: [name, 'skip', 'no @deepseek-ai deps installed — L0 closed loop does not apply', '—'], failures, notes }
+  // 与主工具统一插件包准入与逐目标依赖检查对齐：
+  // 1. 先定位合法插件目标（workspace 子包集合，或单包根）；既无插件子包也不满足
+  //    isPluginManifest 的普通非插件目录显式记 skip（not a DSH plugin package）；
+  // 2. 逐个插件目标检查：仅当目标声明了 @deepseek-ai/* 依赖且从该目标根向上找不到
+  //    node_modules/@deepseek-ai 时记 skip（兼顾非 hoist monorepo 与纯清单 0/0 插件）。
+  const wsPlugins = workspacePluginDirs(repo)
+  const recursive = wsPlugins.length > 0
+  let targets = wsPlugins
+  if (!recursive) {
+    let rootManifest
+    try {
+      rootManifest = readManifest(repo)
+    } catch {
+      return { row: [name, 'skip', 'not a DSH plugin package (missing or invalid package.json)', '—'], failures, notes }
+    }
+    if (!isPluginManifest(rootManifest)) {
+      return { row: [name, 'skip', 'not a DSH plugin package', '—'], failures, notes }
+    }
+    targets = [repo]
   }
 
-  const recursive = workspacePluginDirs(repo).length > 0
+  for (const targetDir of targets) {
+    let manifest
+    try {
+      manifest = readManifest(targetDir)
+    } catch {
+      continue
+    }
+    if (upstreamDependencies(manifest).size > 0 && !hasDshDeps(targetDir)) {
+      return { row: [name, 'skip', 'missing node_modules/@deepseek-ai — L0 closed loop does not apply', '—'], failures, notes }
+    }
+  }
+
   const verifyArgs = recursive ? ['verify', '--repo', repo, '--recursive'] : ['verify', '--repo', repo]
   const baseline = run(cli, verifyArgs)
   const resultOf = text => summarizeVerdict(text)
