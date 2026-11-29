@@ -6,8 +6,7 @@
 
 1. 缺乏 SemVer 兼容承诺：DSH 在 `next` 标签高频迭代，相邻 `rc` 之间可能直接改名、删字段或将非空字段改为可空，仅靠 `package.json` 版本号范围无法保证兼容。
 2. npm `dist-tag` 不同步：`@deepseek-ai/dsh` 主包与 `@deepseek-ai/dsh-*` 子包必须保持同版本号配套，但子包 `latest` 标签有时滞后于 `next`，常规更新工具默认跟随 `latest` 会拼出版本不一致的依赖树。
-3. 同版本号重新发包：发生过版本号不变但包内容重新发布的情况，需结合 npm 包仓库（npm registry）发布时间（`time`）与压缩包哈希（`integrity`）识别。
-4. 动态插件缺乏双向兼容检查：宿主尚无类似 VSCode 的 API 准入检查；插件通过 Cordis 动态服务注入、事件 hook 与 `declare module` 声明合并接入宿主，双方都缺乏破坏性变更感知。
+3. 动态插件缺乏双向兼容检查：宿主尚无类似 VSCode 的 API 准入检查；插件通过 Cordis 动态服务注入、事件 hook 与 `declare module` 声明合并接入宿主，双方都缺乏破坏性变更感知。
 
 ## 2. 生命周期切分问题空间层次
 
@@ -41,10 +40,10 @@
 `package.json` 中的字段按**是否由 `tsc` 在编译期读取**严格划分为两类：
 
 1. **`tsc` 编译期完全不读取的字段 —— 归属装配层**
-   - **依赖声明（`peerDependencies` / `devDependencies` / `dependencies`）**：`tsc` 不校验版本号字符串，只读取磁盘上已落盘的文件；依赖版本约束与包完整性归装配层管辖：
+   - **依赖声明（`peerDependencies` / `devDependencies` / `dependencies`）**：`tsc` 不校验版本号字符串，只读取磁盘上已落盘的文件；依赖版本约束归装配层管辖：
      - `peerDependencies`（如 `@deepseek-ai/cordis`）：要求与宿主在同一 V8 进程中共享唯一实例，避免加载两份 `Context` 导致运行时 `instanceof` 与服务注入失效。
      - `devDependencies`（如 `@deepseek-ai/dsh-*` 上游包、`@deepseek-ai/dsh-*-testkit` / `dsh-client-test-runtime` 等官方测试包、`typescript`）：宿主运行时已自带上游业务包，插件本地安装仅用于编译期引用 `.d.ts` 类型声明及运行本地测试。
-     - 宿主依赖组版本号是否同版对齐（lockstep）、线上发布包哈希（`dist.integrity`）是否出现同版本号静默重发，`tsc` 均无法感知，须在装配层独立校验。
+     - 宿主依赖组版本号是否同版对齐（lockstep），`tsc` 无法感知，须在装配层独立校验。
    - **宿主版本准入区间（`"engines": { "dsh": ">=0.2.2-rc.3 <0.3.0-0" }`）**：宿主加载插件 `.js` 前会先校验该版本区间；即便区间写错导致宿主拒载，`tsc` 仍会编译通过，必须按宿主准入规则在装配层独立校验。
    - **宿主级扩展声明（`"dsh": { "bundle": { "patch": ... }, "client": { "inject": [...] } }`）**：供宿主打包器或前端注入器读取（纯 JS 插件甚至只有 `client.inject` 而无任何 TS 源码）。装配层负责校验所引用外部模块在 npm 包仓库（npm registry）中的存在性（实际装载与执行归 Cordis 运行层）。
 2. **`tsc` 编译期自动读取的字段 —— 归属 `tsc` 编译层，由 `tsc` 接管**
@@ -54,8 +53,7 @@
 
 1. `engines.dsh` 准入失配：声明的宿主版本区间与目标宿主不兼容，宿主启动阶段直接拒载；
 2. 依赖组版本不一致（Lockstep 破坏）：`@deepseek-ai/dsh-*` 子包因发布标签不同步而混装了不同版本；
-3. 同版本号静默重发：版本号未变，但线上发布包内容（`dist.integrity`）被替换；
-4. `package.json` 引用包缺失：`dsh.client.inject` 等宿主扩展声明所引用的包在 npm 包仓库（npm registry）中不存在、下架或改名。
+3. `package.json` 引用包缺失：`dsh.client.inject` 等宿主扩展声明所引用的包在 npm 包仓库（npm registry）中不存在、下架或改名。
 
 ### 2.2 `tsc` 编译层：静态模块寻址与类型契约（编译期 —— `tsc` Compiler API 管辖）
 

@@ -21,9 +21,9 @@
 ## Repository layout
 
 ```
-cli.mjs      统一 CLI 入口（sync/check/outdated + 命令转发 + --recursive 编排）
+cli.mjs      统一 CLI 入口（scan / verify / sync + --recursive 编排）
 payload/     工具目录；scripts/ 与 tests/seam/ 为同步目录（由 sync 单向复制到消费仓）
-  scripts/     通用验证脚本：analyze-dsh-coupling / verify / bump-upstream / check-compat / write-baseline
+  scripts/     通用验证脚本：analyze-dsh-coupling / verify-coupling
   tests/
     seam/        DSH 耦合面测试库与契约检查引擎（优先适配 Vitest，兼容 node:test）
     mechanism/   本仓通用机制回归测试（*.test.ts）：仅在本仓自检运行，不同步至消费仓
@@ -41,9 +41,7 @@ npm run typecheck                        # tsc --noEmit
 npm test                                 # 运行通用机制回归测试
 node cli.mjs scan [--write|--check]      # AST 扫描提取或校验 coupling.json 耦合面快照（--check 默认仅校验快照与源码同步，隐含依赖只提示；--check --implicit 开启隐含依赖门禁）
 node cli.mjs verify [--upstream <ver>]   # 编译验证契约探针（可选跨版本/指定 --types-root）
-node cli.mjs check --into <dir>          # 离线校验消费仓内工具同步文件哈希与契约状态
-node cli.mjs outdated --into <dir>       # 联网检查消费仓工具同步文件是否落后于最新发行版（仅提醒）
-node cli.mjs sync --into <dir>           # 将已提交的验证脚本与 DSH 耦合面测试库单向同步至消费仓
+node cli.mjs sync [--into <dir>] [--update] # 将已提交的验证脚本与 DSH 耦合面测试库单向同步至消费仓（--update 远端检测并更新至最新正式 tag）
 ```
 
 ### Run relevant checks locally

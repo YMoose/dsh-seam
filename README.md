@@ -2,7 +2,7 @@
 
 **DSH（DeepSeek Harness）插件上游兼容性检查工具——从源码自动提取插件对宿主依赖的真实调用契约，静态验证跨版本接口兼容性并暴露隐式耦合风险**
 
-`dsh-seam` 扫描插件源码实际用到的上游字段、事件 hook 与注入服务，生成 `coupling.json` 耦合面快照并对照目标依赖版本逐项验证；同时提供上游依赖组同步升级与 `engines.dsh` 版本兼容范围校验。支持零配置直接运行，无需向仓库写入文件，也无需安装任何额外依赖：
+`dsh-seam` 扫描插件源码实际用到的上游字段、事件 hook 与注入服务，生成 `coupling.json` 耦合面快照并对照目标依赖版本逐项验证。支持零配置直接运行，无需向仓库写入文件，也无需安装任何额外依赖：
 
 ```sh
 # 零配置快速检查（不向仓库写入任何文件，直接验证当前仓库与已安装 DSH 依赖的兼容性）
@@ -45,7 +45,7 @@ scanned /path/to/plugin (ephemeral, 0 files written): 14 package(s), 3 src hook(
 3. **区分五层类型来源与双 `ts.Program` 隔离编译，分类裁决不误报**（[problem-scope.md §2.2.2](docs/problem-scope.md#222-编译期类型接触面的来源)、[§2.2.3](docs/problem-scope.md#223-在插件仓直接跑原生-tsc无法覆盖的问题)、[design.md §2.3.2](docs/design.md#232-执行裁决)）
    探针编译 `ts.Program`（`skipLibCheck: true`）仅装载生产代码显式导入（L1）与仓内接口扩展（L2），防止非生产文件或间接依赖污染全局 `Context` 作用域，并在编译报 `TS2339` 时对照扫描期记录的 `Context` 属性归属（查询合并后的 `Context` 符号表，区分 `Context` 已声明属性与 `Context` 未声明属性），判别非阻断的 `Context` 未声明属性（L3–L4）与阻断性的上游删字段（`exit 1`）；仓内独立 `.d.ts` 检查 `ts.Program`（关闭 `skipLibCheck` 并按文件路径过滤外部 `node_modules` 诊断）单独检出插件手写声明文件的内部引用断裂（`exit 1`）；主动绕过静态类型检查的写法（L0，如 `as` 类型断言、`: any`、`: string` 字面量拓宽、无结构 `JsonValue` 读取）即隐含依赖，由 `tsc` 编译层点名暴露并移交 Cordis 运行层。
 4. **严格划分三态退出码契约，零第三方依赖分发并配套装配层校验**（[problem-scope.md §1](docs/problem-scope.md#1-dsh-插件现况)、[§2.1](docs/problem-scope.md#21-装配层packagejson-与依赖树装配进-tsc-之前)、[design.md §1](docs/design.md#1-问题空间与工具结果空间边界--工具行为契约)、[AGENTS.md](AGENTS.md)）
-   严格区分问题空间内裁决（`exit 0` 兼容、`exit 1` 不兼容/契约违约）与问题空间外未能完成验证（`exit 2` 参数/输入文件非法、未定位到插件包、缺 `node_modules` 或网络/编译器环境失守，多目标按 `2 > 1 > 0` 最大值聚合）。工具代码不含特定插件业务规则，通过 GitHub Tag 支持直接运行与单向同步验证脚本与 DSH 耦合面测试库两种方式，不在插件仓 `package.json` 引入额外 npm 依赖；同时在装配层提供 `@deepseek-ai/dsh-*` 依赖组同版对齐、包内容哈希（`integrity`）重发比对、`engines.dsh` 准入校验及 `dsh.client.inject` 模块存在性探测。
+   严格区分问题空间内裁决（`exit 0` 兼容、`exit 1` 不兼容/契约违约）与问题空间外未能完成验证（`exit 2` 参数/输入文件非法、未定位到插件包、缺 `node_modules` 或网络/编译器环境失守，多目标按 `2 > 1 > 0` 最大值聚合）。工具代码不含特定插件业务规则，通过 GitHub Tag 支持直接运行与单向同步验证脚本与 DSH 耦合面测试库两种方式，不在插件仓 `package.json` 引入额外 npm 依赖；同时在装配层提供 `@deepseek-ai/dsh-*` 依赖组同版对齐、`engines.dsh` 准入校验及 `dsh.client.inject` 模块存在性探测。
 
 ---
 
@@ -61,12 +61,7 @@ usage: dsh-seam <command> [options]
 | --- | --- | --- |
 | **直接运行** | `scan [--root <dir>] [--write \| --check [--implicit] \| --json] [--recursive]` | 扫描源码依赖面与隐含依赖；默认打印 Markdown 报告，`--write` 写入 `coupling.json` 耦合面快照；`--check` 默认仅校验 `coupling.json` 耦合面快照是否与源码同步（隐含依赖仅打印提示、不阻断），追加 `--implicit`（测试套件模式使用）开启隐含依赖门禁——用户定义测试缺失或语法损坏判 `exit 2`，存在未覆盖的隐含依赖或已失效的测试条目判 `exit 1`；`--recursive` 统一解析 `package.json#workspaces` 与 `pnpm-workspace.yaml` 对 workspace 内全部插件子包逐个执行并按 `2 > 1 > 0` 汇总退出码 |
 | **直接运行** | `verify [--repo <dir>] [--recursive] [--types-root <dir> \| --upstream <ver\|tag>]` | 在插件包根目录生成内存探针并通过双 `ts.Program` 隔离编译验证契约兼容性（同时校验仓内手写独立 `.d.ts` 内部引用完整性）；若仓库内尚无 `coupling.json` 耦合面快照，则在内存中直接完成数据收集与验证；`--recursive` 逐个验证 workspace 插件子包；`--types-root` 把上游 `.d.ts` 锚定到显式目录（离线），`--upstream <版本号\|tag>` 从 npm 包仓库（npm registry）按同版本（lockstep）拉取 `@deepseek-ai/dsh-*` 并与本地已安装的 `@deepseek-ai/cordis` 等基础框架包拼装混合符号链接树（开启 `preserveSymlinks`），同时探测 `package.json#dsh.client.inject` 引用包在 npm 包仓库（npm registry）中的存在性 |
-| **直接运行** | `bump [--root <dir>] [--check \| --print-only] [--keep-floor]` | 检查（`--check`）或统一升级 `@deepseek-ai/dsh-*` 依赖组与 `engines.dsh` 版本范围 |
-| **直接运行** | `compat [--root <dir>] [--manifest <package.json>]` | 调用 `@deepseek-ai/dsh-app-boot` 官方接口校验 `engines.dsh` 版本兼容范围配置是否正确 |
-| **直接运行** | `baseline [--root <dir>]` | 提取 `node_modules` 中已安装 `@deepseek-ai/*` 的版本与 `integrity` 哈希写入已安装依赖包基线（`baseline.json`） |
-| **仓库同步** | `sync [--into <consumerDir>] [--source <thisRepo>]` | 将通用验证脚本（`scripts/*.mjs`）与 DSH 耦合面测试库（`tests/seam/`）同步到插件仓库，并写入可移植的 `.dsh-seam.json` 清单（repo + ref + 哈希） |
-| **仓库同步** | `check [--into <consumerDir>]` | 纯离线门禁：校验插件仓库中的工具同步文件哈希与 `.dsh-seam.json` 清单是否一致（不依赖源仓、不联网） |
-| **仓库同步** | `outdated [--into <consumerDir>]` | 联网提示上游默认分支与最新 tag 相对当前同步版本的状态（仅作终端提醒，不阻断退出） |
+| **仓库同步** | `sync [--into <consumerDir>] [--source <thisRepo>] [--update]` | 将通用验证脚本（`scripts/*.mjs`）与 DSH 耦合面测试库（`tests/seam/`）单向同步到插件仓库（同步前通过 `git status --porcelain` 检查目标同步路径是否存在未提交修改，存在未提交修改时拒绝覆盖）；`--update` 联网检测 `dsh-seam` 远端最新正式 SemVer tag，若比插件仓当前同步版本新则自动拉取该最新 tag 并更新同步文件 |
 
 ### 2.2 `sync` 同步文件清单（`payload/` 映射）
 
@@ -78,9 +73,6 @@ usage: dsh-seam <command> [options]
 | `tests/seam/standard-specs.ts` | `tests/seam/standard-specs.ts` | 规格合并工具：把插件仓自定义的补充规则与豁免（如 `overrides`）合并进 `coupling.json` 耦合面数据（工具同步文件本身不含特定插件规则） |
 | `scripts/analyze-dsh-coupling.mjs` | `scripts/analyze-dsh-coupling.mjs` | AST 依赖扫描与隐含依赖检查脚本（对应 `scan`） |
 | `scripts/verify-coupling.mjs` | `scripts/verify-coupling.mjs` | 独立契约编译验证脚本（对应 `verify`） |
-| `scripts/bump-upstream.mjs` | `scripts/bump-upstream.mjs` | `@deepseek-ai/dsh-*` 依赖组与 `engines.dsh` 同步升级脚本（对应 `bump`） |
-| `scripts/write-baseline.mjs` | `scripts/write-baseline.mjs` | 已安装依赖包基线（`baseline.json`）哈希生成脚本（对应 `baseline`） |
-| `scripts/check-compat.mjs` | `scripts/check-compat.mjs` | `engines.dsh` 版本兼容范围校验脚本（对应 `compat`） |
 
 > `tests/seam/` 整体即 **DSH 耦合面测试库（`tests/seam/`）**：除上表两个文件承担的契约检查引擎与规格合并工具外，往上提供协同官方测试包与耦合面数据的高层耦合面测试原语，往下专注于 Cordis 运行层、在测试框架中执行真实 `new Context()` 插件挂载与用户定义测试（优先适配 Vitest，兼容 `node:test`），概览见 [§3.4](#dsh-耦合面测试库testsseam耦合面原语--测试运行期插件挂载与真实执行校验)。工具自身的机制回归测试（`payload/tests/mechanism/*.test.ts`）与自检夹具（`payload/tests/contracts/`）仅留在 `dsh-seam` 本仓自检，**不写入插件仓**，避免污染插件仓的 `tests/` 目录与测试命令。
 
@@ -102,7 +94,7 @@ usage: dsh-seam <command> [options]
 | --- | --- | --- | --- |
 | **零配置模式（即时体检）** | 无（0 文件写入） | 已安装依赖（`node_modules` 含 `typescript` 与 `@deepseek-ai/*`） | 在内存中扫描源码并编译验证，当场检查当前安装的 DSH 版本下字段类型、非空约束与事件签名是否兼容 |
 | **单文件契约模式（轻量门禁）** | 仅 `coupling.json` | + 提交 `package-lock.json`，CI 使用 `npm ci` | 锚定已知良好上游版本下的调用面与 `Context` 声明归属（防升级依赖后上游删字段退化为未声明属性漏报）；PR 中可审阅依赖变更；CI 自动拦截“改源码忘更 `coupling.json`”与“上游改动破坏显式类型契约” |
-| **测试套件模式（完整闭环）** | `coupling.json` + `.dsh-seam.json` + 工具同步文件（验证脚本与 DSH 耦合面测试库 `tests/seam/`）+ 用户定义测试（如 `tests/seam.test.ts`） | + 插件仓既有 **Vitest** 或 **`node:test`** 测试管线（优先适配 Vitest，兼容 `node:test`；Vitest 仓无需额外部署 `tsc -> dist-test -> node --test`）；若启用 `bump` 自动升级，还需 `@deepseek-ai/*` 使用精确版本号且 `engines.dsh` 上界设置为 `-0` 预发布上界（如 `>=0.2.2-rc.1 <0.3.0-0`） | 在单文件契约模式基础上增加：Cordis 运行层验证——真实 `new Context()` 插件挂载与事件驱动用例及运行时测试真实执行校验（DSH 耦合面测试库）、隐含依赖覆盖核对（`scan --check --implicit`）、人工覆盖规则（`overrides`）及上游依赖组升级闭环 |
+| **测试套件模式（完整闭环）** | `coupling.json` + 工具同步文件（验证脚本与 DSH 耦合面测试库 `tests/seam/`）+ 用户定义测试（如 `tests/seam.test.ts`） | + 插件仓既有 **Vitest** 或 **`node:test`** 测试管线（优先适配 Vitest，兼容 `node:test`；Vitest 仓无需额外部署 `tsc -> dist-test -> node --test`） | 在单文件契约模式基础上增加：Cordis 运行层验证——真实 `new Context()` 插件挂载与事件驱动用例及运行时测试真实执行校验（DSH 耦合面测试库）与隐含依赖覆盖核对（`scan --check --implicit`） |
 
 ---
 
@@ -157,24 +149,24 @@ npx github:YMoose/dsh-seam#v0.1.0 verify --repo .
 | 核心构件 | 来源 | 职责 |
 | --- | --- | --- |
 | ① `coupling.json` 耦合面快照 | 工具生成（`scan --write`） | 静态验证的参照基线，也是测试库在测试运行期读取的耦合面数据 |
-| ② DSH 耦合面测试库（`tests/seam/`）与验证脚本 | 工具 `sync` 同步（附 `.dsh-seam.json`） | 按职责分离协同——验证脚本（`scan --check --implicit` / `verify`）负责静态快照校验、类型探针编译验证与隐含依赖覆盖核对；测试库专注于 Cordis 运行层，往上提供协同官方测试包与耦合面数据的高层耦合面测试原语，往下在测试框架中执行真实 `new Context()` 插件挂载与用户定义测试，并校验测试真实执行 |
+| ② DSH 耦合面测试库（`tests/seam/`）与验证脚本 | 工具 `sync` 同步 | 按职责分离协同——验证脚本（`scan --check --implicit` / `verify`）负责静态快照校验、类型探针编译验证与隐含依赖覆盖核对；测试库专注于 Cordis 运行层，往上提供协同官方测试包与耦合面数据的高层耦合面测试原语，往下在测试框架中执行真实 `new Context()` 插件挂载与用户定义测试，并校验测试真实执行 |
 | ③ 用户定义测试（如 `tests/seam.test.ts`） | 插件开发者自建维护 | 借用耦合面测试库原语覆盖隐含依赖；一行调用接入测试框架，由测试库结合 `coupling.json` 与运行环境执行真实 `new Context()` 插件挂载与运行时测试 |
 
 #### 步骤 1：通过 `sync` 同步验证脚本与 DSH 耦合面测试库到插件仓库
 
 ```sh
-# 在插件仓库根目录执行（写入通用验证脚本 scripts/*.mjs、DSH 耦合面测试库 tests/seam/ 与 .dsh-seam.json）
+# 在插件仓库根目录执行（写入通用验证脚本 scripts/*.mjs 与 DSH 耦合面测试库 tests/seam/）
 npx github:YMoose/dsh-seam#v0.1.0 sync
 ```
 
-`sync` 只向插件仓写入两类文件——通用验证脚本（`scripts/*.mjs`）与 **DSH 耦合面测试库（`tests/seam/`）**，零额外工具依赖：两者在编译期仅依赖 `@deepseek-ai/cordis`、`typescript` 与 Node.js 内置模块，不在插件仓引入任何第三方工具库依赖；插件仓在 `devDependencies` 中按自身耦合面安装的 `@deepseek-ai/dsh-*` 上游包与官方测试包（如 `@deepseek-ai/dsh-agent-loop-testkit`、`@deepseek-ai/dsh-tool-testkit`、`@deepseek-ai/dsh-client-test-runtime`，由 `bump` 统一对齐版本），可在测试中通过 `Context` 组合或运行时动态加载直接协同。工具自身的机制回归测试（`payload/tests/mechanism/*.test.ts`）与自检夹具（`payload/tests/contracts/`）留在 `dsh-seam` 本仓自检，不写入插件仓污染 `tests/` 目录。
+`sync` 只向插件仓写入两类文件——通用验证脚本（`scripts/*.mjs`）与 **DSH 耦合面测试库（`tests/seam/`）**，零额外工具依赖：两者在编译期仅依赖 `@deepseek-ai/cordis`、`typescript` 与 Node.js 内置模块，不在插件仓引入任何第三方工具库依赖；插件仓在 `devDependencies` 中按自身耦合面安装的 `@deepseek-ai/dsh-*` 上游包与官方测试包（如 `@deepseek-ai/dsh-agent-loop-testkit`、`@deepseek-ai/dsh-tool-testkit`、`@deepseek-ai/dsh-client-test-runtime`），可在测试中通过 `Context` 组合或运行时动态加载直接协同。工具自身的机制回归测试（`payload/tests/mechanism/*.test.ts`）与自检夹具（`payload/tests/contracts/`）留在 `dsh-seam` 本仓自检，不写入插件仓污染 `tests/` 目录。
 
 #### 步骤 2：编写用户定义测试 `tests/seam.test.ts`（覆盖隐含依赖）
 
 当插件源码使用主动绕过静态类型检查的写法（L0：`as` 类型断言、`: any`、判别字面量拓宽为 `: string`、读取无结构 `JsonValue`），或依赖静态类型系统无力表达的运行时假设（如针对上游对象的 `WeakMap` 对象身份关联、协议正则）时，`tsc` 编译层无法在编译期证明其兼容性——这些耦合点统称**隐含依赖**。开发者只需在用户定义测试中完成两件事：
 
-1. **关联目标隐含依赖并编写运行时测试（`defineSeamTest`）**：通过隐含依赖的唯一标识（基于文件路径、所在函数与表达式特征确定，不绑死易偏移的行号）关联源码中的对应隐含依赖，并编写调用测试库原语的 `run` 测试函数（也可按需声明跨函数判空豁免 `overrides`），供 `scan --check --implicit` 核对覆盖率并由测试框架执行运行时断言。
-2. **接入测试框架执行运行时验证**：在同一测试文件中调用耦合面测试库入口，传入上述隐含依赖测试与插件专属豁免。运行 `vitest` 或 `node --test` 时，测试库结合本仓 `coupling.json` 与当前运行环境，自动执行真实 `new Context()` 插件挂载验证与隐含依赖运行时测试，并校验每条测试均产生了真实的插件挂载或事件交互。
+1. **关联目标隐含依赖并编写运行时测试（`defineSeamTest`）**：通过隐含依赖的唯一标识（基于文件路径、所在函数与表达式特征确定，不绑死易偏移的行号）关联源码中的对应隐含依赖，并编写调用测试库原语的 `run` 测试函数，供 `scan --check --implicit` 核对覆盖率并由测试框架执行运行时断言。
+2. **接入测试框架执行运行时验证**：在同一测试文件中调用耦合面测试库入口，传入上述隐含依赖测试。运行 `vitest` 或 `node --test` 时，测试库结合本仓 `coupling.json` 与当前运行环境，自动执行真实 `new Context()` 插件挂载验证与隐含依赖运行时测试，并校验每条测试均产生了真实的插件挂载或事件交互。
 
 #### 步骤 3：生成快照并接入日常 CI 与升级流程
 
@@ -182,8 +174,7 @@ npx github:YMoose/dsh-seam#v0.1.0 sync
 # 1. 生成或更新 coupling.json
 node scripts/analyze-dsh-coupling.mjs --write
 
-# 2. CI 检查：工具同步文件完整性校验 + 耦合面快照与隐含依赖门禁 + 静态探针编译验证 + 运行用户定义测试（Vitest / node:test）
-npx github:YMoose/dsh-seam#v0.1.0 check
+# 2. CI 检查：耦合面快照与隐含依赖门禁 + 静态探针编译验证 + 运行用户定义测试（Vitest / node:test）
 node scripts/analyze-dsh-coupling.mjs --check --implicit
 node scripts/verify-coupling.mjs
 npm test
@@ -191,11 +182,10 @@ npm test
 
 > 其中 `--check --implicit` 在默认的快照同步校验之上开启隐含依赖门禁：用户定义测试缺失或语法损坏判 `exit 2`，存在未覆盖的隐含依赖或已失效的测试条目判 `exit 1`。
 
-上游 `@deepseek-ai/dsh-*` 依赖升级流程：
+上游 `@deepseek-ai/dsh-*` 依赖与工具链升级流程：
 
-1. **同步升级依赖组**：运行 `node scripts/bump-upstream.mjs` 统一对齐 `package.json` 中的 `@deepseek-ai/dsh-*` 版本号与 `engines.dsh`，并执行 `npm install --ignore-scripts`。
-2. **先跑验证，后更基线**：运行 `node scripts/check-compat.mjs`、`node scripts/verify-coupling.mjs` 与全量 `npm test` 确认新版本兼容范围、静态类型契约与业务集成测试全部通过后，最后执行 `node scripts/write-baseline.mjs` 更新已安装依赖包基线（`baseline.json`），切勿在验证通过前先重写基线。
-3. **升级 `dsh-seam` 工具链**：执行 `npx github:YMoose/dsh-seam#<new-tag> sync` 同步新版验证脚本与 DSH 耦合面测试库，按需运行 `node scripts/analyze-dsh-coupling.mjs --write` 更新契约，并同步更新 CI 中 `check` 命令的 `<new-tag>`。
+1. **升级上游依赖并验证**：更新 `package.json` 中的 `@deepseek-ai/dsh-*` 依赖版本与 `engines.dsh` 并执行 `npm install --ignore-scripts`，随后运行 `node scripts/verify-coupling.mjs` 与全量 `npm test` 确认新版本静态类型契约与运行时测试全部通过。
+2. **升级 `dsh-seam` 工具链**：执行 `npx github:YMoose/dsh-seam#<tag> sync --update` 联网检测 `dsh-seam` 远端最新正式 tag 并自动拉取更新验证脚本与 DSH 耦合面测试库（或直接指定 `#<new-tag> sync`），按需运行 `node scripts/analyze-dsh-coupling.mjs --write` 更新契约。
 
 #### DSH 耦合面测试库（`tests/seam/`）：耦合面原语 + 测试运行期插件挂载与真实执行校验
 
@@ -211,29 +201,28 @@ npm test
 
 ## 4. 模块划分与功能架构
 
-`dsh-seam` 由统一 CLI 入口（`cli.mjs`）驱动四个功能模块，支持直接运行命令与通过 `sync` 同步验证脚本与 DSH 耦合面测试库到仓库两种方式：
+`dsh-seam` 由统一 CLI 入口（`cli.mjs`）驱动三个功能模块，支持直接运行命令与通过 `sync` 同步验证脚本与 DSH 耦合面测试库到仓库两种方式：
 
 ```text
                        ┌───────────────────────────────────────────┐
                        │              dsh-seam CLI                 │
-                       │  仓库同步: sync / check / outdated        │
-                       │  直接运行: scan / verify / bump / compat /│
-                       │            baseline                       │
-                       └─────┬───────────────┬───────────────┬─────┘
-                             │               │               │
-        ┌────────────────────▼───┐   ┌───────▼───────────┐   ┌▼──────────────────────────┐
-        │ 1. 契约扫描与隐含依赖  │   │ 2. 契约验证引擎   │   │ 3. 上游依赖升级与基线校验 │
-        │ analyze-dsh-coupling   │   │ engine.ts         │   │ bump-upstream             │
-        │                        ├──►│ standard-specs.ts │   │ check-compat              │
-        │ 产物: coupling.json    │   │ verify-coupling   │   │ write-baseline            │
-        │ 审计: 隐含依赖         │   │ (探针编译+测试库) │   │ 产物: baseline.json       │
-        └────────────────────────┘   └───────────────────┘   └───────────────────────────┘
+                       │  直接运行: scan / verify                  │
+                       │  仓库同步: sync                           │
+                       └──────────┬─────────────────────┬──────────┘
+                                  │                     │
+             ┌────────────────────▼───┐         ┌───────▼───────────┐
+             │ 1. 契约扫描与隐含依赖  │         │ 2. 契约验证引擎   │
+             │ analyze-dsh-coupling   │         │ engine.ts         │
+             │                        ├────────►│ standard-specs.ts │
+             │ 产物: coupling.json    │         │ verify-coupling   │
+             │ 审计: 隐含依赖         │         │ (探针编译+测试库) │
+             └────────────────────────┘         └───────────────────┘
 ```
 
 ### 模块一：契约扫描与隐含依赖检查（`scan`）
 对应实现：`payload/scripts/analyze-dsh-coupling.mjs`
 
-- **显式依赖提取**：在插件包根目录 `*.d.ts`、`src/`、`types/`（不含构建产物目录）下收集业务源码与仓内手写独立 `.d.ts`，调用 TypeScript 编译器构建隔离的 `ts.Program`，结合 **AST 语法树遍历**与 **`TypeChecker` 类型分析**（通过 `checker.getTypeAtLocation` 对比各属性读取位置在控制流分析下的收窄后类型与声明类型，提取前置类型收窄守卫与未判空非空约束 `pin: true`，并查询合并后的 `Context` 符号表区分 `Context` 已声明属性与 `Context` 未声明属性），生成结构化的 `coupling.json` 耦合面快照。文件头部携带溯源元数据（`schemaVersion`、`generator: { dshSeam, typescript }`、`generatedAt`，其中测试套件模式下本地运行同步脚本时 `generator.dshSeam` 从 `.dsh-seam.json` 的 `source.ref` 读取，见 [design.md §2.1](docs/design.md#21-耦合面数据)、[§2.2.2](docs/design.md#222-提取插件包数据)；`--write` 在静态耦合面数据内容未变时不重写文件，检测到磁盘已有高于当前工具支持版本的 `schemaVersion` 时对称拒绝覆写并返回 `exit 2`），快照本体包含 7 类信息：
+- **显式依赖提取**：在插件包根目录 `*.d.ts`、`src/`、`types/`（不含构建产物目录）下收集业务源码与仓内手写独立 `.d.ts`，调用 TypeScript 编译器构建隔离的 `ts.Program`，结合 **AST 语法树遍历**与 **`TypeChecker` 类型分析**（通过 `checker.getTypeAtLocation` 对比各属性读取位置在控制流分析下的收窄后类型与声明类型，提取前置类型收窄守卫与未判空非空约束 `pin: true`，并查询合并后的 `Context` 符号表区分 `Context` 已声明属性与 `Context` 未声明属性），生成结构化的 `coupling.json` 耦合面快照。文件头部携带版本信息（`schemaVersion`、`generator: { dshSeam, typescript }`、`generatedAt`，见 [design.md §2.1](docs/design.md#21-耦合面数据)、[§3.2.1](docs/design.md#321-couplingjson-耦合面快照)；`--write` 在静态耦合面数据内容未变时不重写文件，检测到磁盘已有高于当前工具支持版本的 `schemaVersion` 时对称拒绝覆写并返回 `exit 2`），快照本体包含 7 类信息：
   1. `packages`：从 `@deepseek-ai/*` 导入的类型与值符号；
   2. `injectedServices`：通过 `export const inject` 声明的 Cordis 依赖服务注入清单（静态层用于区分已签名/未签名的 `Context` 未声明属性，测试套件模式运行期供 `mountPlugin` 补齐边界测试 Mock 服务）；
   3. `srcHooks` / `testHooks`：`ctx.on()` / `ctx.emit()` 事件名称与回调参数形态；
@@ -254,19 +243,11 @@ npm test
 - **仓库内 DSH 耦合面测试库（`tests/seam/`）**：
   - 在插件仓既有的测试框架（优先适配 **Vitest**，兼容 **`node:test`**）中运行：往上提供协同官方测试包与耦合面数据的高层耦合面测试原语；往下专注于 Cordis 运行层，结合 `coupling.json` 耦合面快照、当前运行环境与用户定义测试，在测试运行期执行真实 `new Context()` 插件挂载与用户定义测试，并校验每条用户定义测试确实通过原语执行了插件挂载或事件驱动；不在运行期重复做静态类型探针编译验证（归 `verify` 脚本）与隐含依赖覆盖核对（归 `scan --check --implicit` 脚本）；另保留 `overrides` 供特定访问点做人工覆盖；概览见 [§3.4](#dsh-耦合面测试库testsseam耦合面原语--测试运行期插件挂载与真实执行校验)。
 
-### 模块三：上游依赖同步升级与基线校验（`bump` / `compat` / `baseline`）
-对应实现：`payload/scripts/bump-upstream.mjs`、`payload/scripts/check-compat.mjs`、`payload/scripts/write-baseline.mjs`（均属测试套件模式下由 `sync` 同步入插件仓的通用验证脚本 `scripts/*.mjs`）
-
-- **依赖组同版本升级（`bump`）**：查询 npm 包仓库（npm registry）`next` 标签，将 `package.json` 中所有 `@deepseek-ai/dsh-*` 依赖统一对齐到目标版本，同步更新 `engines.dsh`（支持默认单版本模式与 `--keep-floor` 保留最低兼容版本模式），并结合 npm 包仓库（npm registry）发布时间与已安装依赖包基线（`baseline.json`）记录的 `integrity` 哈希检测“版本号不变但重新发包”。
-- **`engines.dsh` 兼容范围校验（`compat`）**：直接调用 `@deepseek-ai/dsh-app-boot` 的 `evaluatePluginCompatibility` 官方接口，验证 `engines.dsh` 的最低版本准入与 `-0` 预发布版本上界拦截是否按预期生效。
-- **已安装依赖包基线（`baseline`）**：提取 `node_modules/@deepseek-ai/*` 实际安装版本与 `integrity` 哈希写入 `baseline.json`，供 `bump --check` 与插件仓基线测试比对。
-
-### 模块四：工具同步文件的同步与完整性检查（`sync` / `check` / `outdated`）
+### 模块三：工具同步文件的单向同步与远端更新（`sync`）
 对应实现：`cli.mjs`
 
-- **同步验证脚本与 DSH 耦合面测试库（`sync`）**：将 `payload/` 下的通用验证脚本（`scripts/*.mjs`）与 DSH 耦合面测试库（`tests/seam/`）复制到插件仓库（工具自身的机制回归测试与自检夹具留在本仓自检，不写入插件仓），并在 `.dsh-seam.json` 中记录来源仓库地址（`source.repo`，归一化为 https 形式）、来源提交（`source.ref`）与每个同步文件的 `sha256` 哈希——清单完全可移植，不含任何本机绝对路径。若检测到目标文件存在未提交回上游的本地修改，`sync` 会拒绝覆盖以保护本地排障现场；再次 sync 时会提示上一次同步落后来源仓多少个提交。
-- **工具同步文件完整性校验（`check`）**：**纯离线门禁**——只比对插件仓内工具同步文件与 `.dsh-seam.json` 记录的哈希，不定位 dsh-seam 源仓、不联网。外部 fork 的消费仓、无网 CI 均可直接运行；旧格式清单（含 `source.path`）兼容放行并提示重新 sync 补记溯源。
-- **上游新版本提醒（`outdated`）**：联网（`git ls-remote`）提示上游默认分支 HEAD 与 semver 最新 tag 相对当前同步版本的状态。仅作终端提醒，不具备阻断权力：网络不可达只提示跳过，恒退出 0；仅传参错误或缺清单时返回非零退出码。
+- **同步验证脚本与 DSH 耦合面测试库（`sync`）**：将 `payload/` 下的通用验证脚本（`scripts/analyze-dsh-coupling.mjs` 与 `scripts/verify-coupling.mjs`）和 DSH 耦合面测试库（`tests/seam/`）单向复制到插件仓库（工具自身的机制回归测试与自检夹具留在本仓自检，不写入插件仓）。同步前通过 `git status --porcelain` 检查插件仓库中目标同步路径（`tests/seam/` 及 `scripts/` 下的两个脚本）是否存在未提交的本地修改，若存在未提交修改则拒绝覆盖（`exit 2`）以保护工作区现场。
+- **远端版本检测与自动更新（`sync --update`）**：通过 `git ls-remote` 联网查询 `dsh-seam` 远端仓库的最新正式 SemVer tag，并与插件仓当前已同步的工具版本比对；若已是最新则提示并退出（`exit 0`），若远端存在新版正式 tag 则自动拉取该 tag 的验证脚本与测试库同步到插件仓库（网络不可达、远端无正式 tag 或目标路径存在未提交修改时返回 `exit 2`）。
 
 ---
 
@@ -297,12 +278,10 @@ npm test
 
 | 文件类别 | 具体文件 / 模块 | 所有权与职责边界 |
 | --- | --- | --- |
-| **工具同步文件** | 通用验证脚本 `scripts/*.mjs`、DSH 耦合面测试库 `tests/seam/` | 归属 `dsh-seam`：由 `sync` 单向复制到插件仓并由 `.dsh-seam.json` 锁定 SHA-256 哈希；不包含特定插件的业务规则（工具自身的机制回归测试与自检夹具留在本仓自检，不写入插件仓） |
+| **工具同步文件** | 通用验证脚本 `scripts/*.mjs`、DSH 耦合面测试库 `tests/seam/` | 归属 `dsh-seam`：由 `sync` 单向复制到插件仓（同步前通过 `git status --porcelain` 检查目标同步路径是否存在未提交修改，有未提交修改则拒绝覆盖）；不包含特定插件的业务规则（工具自身的机制回归测试与自检夹具留在本仓自检，不写入插件仓） |
 | **`coupling.json` 耦合面快照** | `coupling.json` | 归属插件仓（由 `scan --write` 生成）：持久化环境溯源、`tsc` 编译层静态耦合数据与 `injectedServices`，锚定已知良好上游版本下的调用面与 `Context` 声明归属，始终依托插件包根目录与 `package.json` 及手写独立 `.d.ts` 协同工作，并供测试套件模式运行期读取；随源码变更在 PR 中一起提交审阅 |
-| **用户定义测试** | `tests/seam.test.ts`（文件名示例） | 归属插件仓（**测试套件模式**下唯一需自建维护的构件）：借用 DSH 耦合面测试库原语覆盖隐含依赖并编写运行时断言，按需声明人工覆盖（`overrides`）；一行调用接入测试框架，由测试库在测试期执行真实 `new Context()` 插件挂载与运行时测试 |
-| **已安装依赖包基线与兼容配置** | `baseline.json`、`package.json`（`engines.dsh`） | 协同维护：工具链记录已安装 `@deepseek-ai/*` 的 `integrity` 哈希并在 `bump --check` 中检测同版本重发；已记录哈希与实际安装包的逐项比对由插件仓自己的基线测试执行 |
-
-- **长期核心模块 vs 阶段性辅助模块**（[problem-scope.md §1](docs/problem-scope.md#1-dsh-插件现况)）：`scan` 与 `verify`（耦合面数据提取与兼容性验证）应对动态插件缺乏双向兼容检查的长期架构问题，是长期核心模块；`bump`、`baseline`、`compat` 是针对上游预发布阶段（缺乏 SemVer 兼容承诺、`dist-tag` 不同步、同版本号重新发包）的阶段性辅助模块，待上游发布流程规范化后即可按条件退场。
+| **用户定义测试** | `tests/seam.test.ts`（文件名示例） | 归属插件仓（**测试套件模式**下唯一需自建维护的构件）：借用 DSH 耦合面测试库原语覆盖隐含依赖并编写运行时断言；一行调用接入测试框架，由测试库在测试期执行真实 `new Context()` 插件挂载与运行时测试 |
+| **宿主兼容范围与依赖配置** | `package.json`（`@deepseek-ai/dsh-*`、`engines.dsh`） | 归属插件仓：由 `verify` 在装配层校验依赖组同版对齐及 `engines.dsh` 准入范围 |
 
 ### 5.3 各边界面的语义与处理指引（查不了的部分交给谁）
 
@@ -325,7 +304,7 @@ npm test
 
 ## 6. 本仓库开发与设计文档
 
-- **问题空间与职责边界**：DSH 插件四项现况、三层生命周期兼容性问题空间（装配层 / `tsc` 编译层 / Cordis 运行层）、五层编译期类型来源（L0–L4）与工具/插件仓职责切分见 [docs/problem-scope.md](docs/problem-scope.md)。
+- **问题空间与职责边界**：DSH 插件现况、三层生命周期兼容性问题空间（装配层 / `tsc` 编译层 / Cordis 运行层）、五层编译期类型来源（L0–L4）与工具/插件仓职责切分见 [docs/problem-scope.md](docs/problem-scope.md)。
 - **核心设计与验证机制**：问题空间与工具结果空间边界（`exit 0` / `exit 1` / `exit 2` 真阴性与真阳性界限）、`coupling.json` 耦合面快照结构以及「收集数据（定位待检插件包 / 提取插件包数据）$\to$ 执行验证（准备环境 / 执行裁决）」两步验证机制见 [docs/design.md](docs/design.md)。
 - **开发契约与工程红线**：闭合职责边界原则、仓库布局、本地检查命令与代码工程约定见 [AGENTS.md](AGENTS.md)。
 
