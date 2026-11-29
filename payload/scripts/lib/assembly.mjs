@@ -1,11 +1,19 @@
-// 装配层检查（docs/problem-scope.md §2.1 / docs/design.md §2.3.2）：
-//   1. @deepseek-ai/dsh-* 依赖组严格同版对齐（2A：忽略 +build 元数据，禁跨版本混装与多版本嵌套副本）；
-//   2. engines.dsh SemVer 准入范围校验；
-//   3. package.json#dsh.client.inject 字段格式校验（离线）与 npm registry 存在性探测（仅 --upstream）。
+// 装配层检查（docs/problem-scope.md §2.1 / docs/design.md §2.3.1–§2.3.2）：
+//   1. 环境同步性前置检查（exit 2）：
+//      - 离线模式：本地 node_modules 中已安装的 @deepseek-ai/dsh-* 不满足 package.json 声明 → exit 2（提示更新本地依赖）；
+//      - --types-root 模式：外部传入的 types-root 目录内部版本混装 → exit 2（外部目标环境未对齐）。
+//   2. @deepseek-ai/dsh-* 依赖组严格同版对齐（2A，exit 1）：
+//      - 忽略 +build 元数据，禁 package.json 精确声明冲突、依赖树跨版本混装与多版本嵌套副本。
+//   3. engines.dsh SemVer 准入范围校验：
+//      - 语法非法一律 exit 1；
+//      - 离线模式以目标宿主版本（未装主包时取对齐后的 dsh-* 版本）比对，失配判 exit 1；
+//      - 跨版本预演（--upstream / --types-root）超出当前 engines.dsh 区间时仅给 ! 提示，不阻断。
+//   4. package.json#dsh.client.inject 字段格式校验（离线 exit 1）与 npm registry 存在性探测（仅 --upstream；子路径按根包名查、本地路径提示跳过）。
 
 import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
-import { isDshPackage, readPackageManifest, readPackageVersion } from './env.mjs';
+import { findPackageDir, isDshPackage, readPackageManifest, readPackageVersion } from './env.mjs';
+import { UnverifiedError } from './errors.mjs';
 import { toPosix } from './locate.mjs';
 import { npmView } from './npm.mjs';
 import { DEP_FIELDS, depField } from './package-json.mjs';
@@ -112,52 +120,12 @@ function reachableLocalNodeModules(root) {
 }
 
 /**
- * 检查 `@deepseek-ai/dsh` 与 `@deepseek-ai/dsh-*` 的严格同版对齐（2A）。
- * @param {string} root
- * @param {import('./package-json.mjs').Manifest} manifest
- * @param {import('./env.mjs').Environment} env
- * @returns {{ violations: AssemblyViolation[], notices: string[], alignedVersion: string | null, count: number }}
+ * 汇总 `entries` 中的版本分组，返回非法版本列表与多版本分组映射。
+ * @param {{ name: string, version: string, normalized: string | null, where: string }[]} entries
  */
-export function checkLockstep(root, manifest, env) {
-  if (env.mode === 'upstream') {
-    return { violations: [], notices: [], alignedVersion: env.hostVersion, count: env.packages.filter((p) => isDshPackage(p.name)).length };
-  }
-
-  /** @type {{ name: string, version: string, normalized: string | null, where: string }[]} */
-  const entries = [];
-  /** @type {Set<string>} */
-  const visitedNms = new Set();
-
-  if (env.mode === 'local') {
-    for (const nm of reachableLocalNodeModules(root)) {
-      scanNodeModulesForDsh(nm, root, entries, visitedNms);
-    }
-    // 同步核对 package.json 中的精确版本声明
-    for (const field of DEP_FIELDS) {
-      for (const [name, spec] of Object.entries(depField(manifest, field))) {
-        if (!isDshPackage(name)) continue;
-        const trimmed = spec.trim();
-        if (!EXACT_VERSION_RE.test(trimmed)) continue;
-        entries.push({
-          name,
-          version: trimmed,
-          normalized: normalizeLockstepVersion(trimmed),
-          where: `package.json#${field}`,
-        });
-      }
-    }
-  } else {
-    // --types-root 模式：核对目标 types-root 依赖树内部的 dsh-* 同版对齐（不与插件本地旧 package.json 冲突）
-    const targetNm = join(env.envRoot, 'node_modules');
-    scanNodeModulesForDsh(targetNm, env.envRoot, entries, visitedNms);
-  }
-
-  if (entries.length === 0) {
-    return { violations: [], notices: [], alignedVersion: null, count: 0 };
-  }
-
-  /** @type {AssemblyViolation[]} */
-  const violations = [];
+function groupByVersion(entries) {
+  /** @type {{ name: string, version: string, where: string }[]} */
+  const unparseable = [];
   /** @type {Map<string, string[]>} */
   const byVersion = new Map();
   /** @type {Map<string, Set<string>>} */
@@ -165,10 +133,7 @@ export function checkLockstep(root, manifest, env) {
 
   for (const e of entries) {
     if (e.normalized === null) {
-      violations.push({
-        category: 'lockstep',
-        message: `${e.name} 的版本号无法按 SemVer 解析：${e.version}（${e.where}）`,
-      });
+      unparseable.push({ name: e.name, version: e.version, where: e.where });
       continue;
     }
     const list = byVersion.get(e.normalized) ?? [];
@@ -179,19 +144,148 @@ export function checkLockstep(root, manifest, env) {
     pSet.add(e.normalized);
     versionsByPkg.set(e.name, pSet);
   }
+  return { unparseable, byVersion, versionsByPkg };
+}
 
-  if (byVersion.size > 1) {
-    const groups = [...byVersion.entries()]
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-      .map(([v, items]) => `  - ${v}: ${items.join(', ')}`)
-      .join('\n');
-    const dupPkgs = [...versionsByPkg.entries()]
-      .filter(([, vs]) => vs.size > 1)
-      .map(([pkg, vs]) => `${pkg}（${[...vs].sort().join(' vs ')}）`);
-    const dupNote = dupPkgs.length > 0 ? `\n  存在多版本并存的包：${dupPkgs.join(', ')}` : '';
+/**
+ * @param {Map<string, string[]>} byVersion
+ * @param {Map<string, Set<string>>} versionsByPkg
+ */
+function formatVersionGroups(byVersion, versionsByPkg) {
+  const groups = [...byVersion.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([v, items]) => `  - ${v}: ${items.join(', ')}`)
+    .join('\n');
+  const dupPkgs = [...versionsByPkg.entries()]
+    .filter(([, vs]) => vs.size > 1)
+    .map(([pkg, vs]) => `${pkg}（${[...vs].sort().join(' vs ')}）`);
+  const dupNote = dupPkgs.length > 0 ? `\n  存在多版本并存的包：${dupPkgs.join(', ')}` : '';
+  return `${groups}${dupNote}`;
+}
+
+/**
+ * 离线本地模式前置校验：已安装的 `node_modules/@deepseek-ai/dsh*` 是否满足 `package.json` 自身声明。
+ * 不同步（如改了 package.json 但未重装依赖）属于本地环境未更新，抛 UnverifiedError（exit 2）。
+ * @param {string} root
+ * @param {import('./package-json.mjs').Manifest} manifest
+ */
+function assertLocalNodeModulesSynced(root, manifest) {
+  /** @type {string[]} */
+  const mismatches = [];
+  for (const field of DEP_FIELDS) {
+    for (const [name, rawSpec] of Object.entries(depField(manifest, field))) {
+      if (!isDshPackage(name)) continue;
+      const spec = rawSpec.trim();
+      const installedDir = findPackageDir(root, name);
+      if (!installedDir) continue;
+      const installedVer = readPackageVersion(installedDir);
+      if (installedVer === null || !parseVersion(installedVer)) continue;
+      if (EXACT_VERSION_RE.test(spec)) {
+        if (normalizeLockstepVersion(installedVer) !== normalizeLockstepVersion(spec)) {
+          mismatches.push(`${name}：本地 node_modules 已安装 ${installedVer}，与 package.json#${field} 声明的 ${spec} 不一致`);
+        }
+      } else if (isValidRange(spec)) {
+        if (!satisfies(installedVer, spec)) {
+          mismatches.push(`${name}：本地 node_modules 已安装 ${installedVer}，不满足 package.json#${field} 声明的 ${spec}`);
+        }
+      }
+    }
+  }
+  if (mismatches.length > 0) {
+    throw new UnverifiedError(`本地 node_modules 与 package.json 中的 @deepseek-ai/dsh-* 声明不同步：\n  - ${mismatches.join('\n  - ')}`, {
+      hint: '本地依赖环境已过时，请先重新执行 npm install / pnpm install 更新 node_modules 后再验证',
+    });
+  }
+}
+
+/**
+ * 检查 `@deepseek-ai/dsh` 与 `@deepseek-ai/dsh-*` 的严格同版对齐（2A / 2-1A）。
+ * @param {string} root
+ * @param {import('./package-json.mjs').Manifest} manifest
+ * @param {import('./env.mjs').Environment} env
+ * @returns {{ violations: AssemblyViolation[], notices: string[], alignedVersion: string | null, count: number }}
+ */
+export function checkLockstep(root, manifest, env) {
+  if (env.mode === 'upstream') {
+    return {
+      violations: [],
+      notices: [],
+      alignedVersion: env.hostVersion,
+      count: env.packages.filter((p) => isDshPackage(p.name)).length,
+    };
+  }
+
+  /** @type {Set<string>} */
+  const visitedNms = new Set();
+
+  if (env.mode === 'types-root') {
+    // 2-1A：--types-root 是调用方传入的外部目标目录；其内部版本混装归因环境输入异常（exit 2），不栽赃给插件
+    /** @type {{ name: string, version: string, normalized: string | null, where: string }[]} */
+    const entries = [];
+    scanNodeModulesForDsh(join(env.envRoot, 'node_modules'), env.envRoot, entries, visitedNms);
+    if (entries.length === 0) return { violations: [], notices: [], alignedVersion: null, count: 0 };
+    const { unparseable, byVersion, versionsByPkg } = groupByVersion(entries);
+    if (unparseable.length > 0) {
+      const detail = unparseable.map((u) => `${u.name}@${u.version}（${u.where}）`).join(', ');
+      throw new UnverifiedError(`外部 --types-root 中包含无法按 SemVer 解析的版本：${detail}`);
+    }
+    if (byVersion.size > 1) {
+      throw new UnverifiedError(
+        `外部 --types-root 目录中的 @deepseek-ai/dsh-* 未同版对齐（检测到 ${byVersion.size} 个不同版本）：\n${formatVersionGroups(byVersion, versionsByPkg)}`,
+        { hint: '请确保 --types-root 指向同一版本的 @deepseek-ai/dsh-* 依赖目录' },
+      );
+    }
+    return { violations: [], notices: [], alignedVersion: [...byVersion.keys()][0] ?? null, count: entries.length };
+  }
+
+  // 离线本地模式：
+  // 1) 先检查 package.json 自身精确声明是否自相矛盾（冲突 → 2A exit 1）
+  /** @type {{ name: string, version: string, normalized: string | null, where: string }[]} */
+  const exactDecls = [];
+  for (const field of DEP_FIELDS) {
+    for (const [name, spec] of Object.entries(depField(manifest, field))) {
+      if (!isDshPackage(name)) continue;
+      const trimmed = spec.trim();
+      if (!EXACT_VERSION_RE.test(trimmed)) continue;
+      exactDecls.push({
+        name,
+        version: trimmed,
+        normalized: normalizeLockstepVersion(trimmed),
+        where: `package.json#${field}`,
+      });
+    }
+  }
+  const declGroups = groupByVersion(exactDecls);
+  if (declGroups.byVersion.size <= 1) {
+    // 2) package.json 自身无精确声明冲突时，先校验本地 node_modules 是否跟上了 package.json（不同步 → exit 2 提示重装）
+    assertLocalNodeModulesSynced(root, manifest);
+  }
+
+  // 3) 综合核对本地可见依赖树（含嵌套副本）与 package.json 精确声明的 2A 严格同版对齐（混装 → exit 1）
+  /** @type {{ name: string, version: string, normalized: string | null, where: string }[]} */
+  const entries = [];
+  for (const nm of reachableLocalNodeModules(root)) {
+    scanNodeModulesForDsh(nm, root, entries, visitedNms);
+  }
+  entries.push(...exactDecls);
+
+  if (entries.length === 0) {
+    return { violations: [], notices: [], alignedVersion: null, count: 0 };
+  }
+
+  /** @type {AssemblyViolation[]} */
+  const violations = [];
+  const { unparseable, byVersion, versionsByPkg } = groupByVersion(entries);
+  for (const u of unparseable) {
     violations.push({
       category: 'lockstep',
-      message: `@deepseek-ai/dsh-* 依赖组版本未同版对齐（检测到 ${byVersion.size} 个不同版本）：\n${groups}${dupNote}`,
+      message: `${u.name} 的版本号无法按 SemVer 解析：${u.version}（${u.where}）`,
+    });
+  }
+  if (byVersion.size > 1) {
+    violations.push({
+      category: 'lockstep',
+      message: `@deepseek-ai/dsh-* 依赖组版本未同版对齐（检测到 ${byVersion.size} 个不同版本）：\n${formatVersionGroups(byVersion, versionsByPkg)}`,
     });
     return { violations, notices: [], alignedVersion: null, count: entries.length };
   }
@@ -201,13 +295,13 @@ export function checkLockstep(root, manifest, env) {
 }
 
 /**
- * 校验 `package.json#engines.dsh` 范围语法及目标宿主版本准入。
+ * 校验 `package.json#engines.dsh` 范围语法及目标宿主版本准入（2-2B）。
  * @param {import('./package-json.mjs').Manifest} manifest
  * @param {string | null} targetHostVersion
- * @param {boolean} hasLockstepViolation
+ * @param {{ isPreview: boolean, hasLockstepViolation: boolean }} opts
  * @returns {{ violations: AssemblyViolation[], notices: string[], checked: boolean }}
  */
-export function checkEnginesDsh(manifest, targetHostVersion, hasLockstepViolation) {
+export function checkEnginesDsh(manifest, targetHostVersion, opts) {
   const engines = manifest.engines;
   if (!engines || typeof engines !== 'object' || Array.isArray(engines) || !Object.hasOwn(engines, 'dsh')) {
     return { violations: [], notices: [], checked: false };
@@ -229,7 +323,7 @@ export function checkEnginesDsh(manifest, targetHostVersion, hasLockstepViolatio
     };
   }
   if (targetHostVersion === null) {
-    const notices = hasLockstepViolation
+    const notices = opts.hasLockstepViolation
       ? []
       : [`未检测到目标宿主版本，跳过 package.json#engines.dsh（${range}）区间比对`];
     return { violations: [], notices, checked: true };
@@ -242,6 +336,13 @@ export function checkEnginesDsh(manifest, targetHostVersion, hasLockstepViolatio
     };
   }
   if (!satisfies(targetHostVersion, range)) {
+    if (opts.isPreview) {
+      return {
+        violations: [],
+        notices: [`目标预览版本 ${targetHostVersion} 超出当前 package.json#engines.dsh（${range}）范围，升级时需同步更新 engines.dsh`],
+        checked: true,
+      };
+    }
     return {
       violations: [
         {
@@ -257,7 +358,7 @@ export function checkEnginesDsh(manifest, targetHostVersion, hasLockstepViolatio
 }
 
 /**
- * 从模块说明符提取 npm 包名（去掉子路径）；本地相对/绝对路径返回 null。
+ * 从模块说明符提取 npm 包名（去掉子路径）；本地相对/绝对路径返回 null（4A）。
  * @param {string} spec
  */
 function npmPackageNameOf(spec) {
@@ -272,7 +373,7 @@ function npmPackageNameOf(spec) {
 }
 
 /**
- * 校验 `package.json#dsh.client.inject` 格式（离线）；`--upstream` 模式下额外向 npm registry 探测包存在性。
+ * 校验 `package.json#dsh.client.inject` 格式（离线）；`--upstream` 模式下额外向 npm registry 探测包存在性（4A）。
  * @param {import('./package-json.mjs').Manifest} manifest
  * @param {boolean} probeRegistry
  * @returns {Promise<{ violations: AssemblyViolation[], notices: string[], count: number }>}
@@ -348,7 +449,10 @@ export async function runAssemblyChecks(opts) {
   const { root, manifest, env } = opts;
   const lockstep = checkLockstep(root, manifest, env);
   const targetHostVersion = env.hostVersion ?? lockstep.alignedVersion;
-  const engines = checkEnginesDsh(manifest, targetHostVersion, lockstep.violations.length > 0);
+  const engines = checkEnginesDsh(manifest, targetHostVersion, {
+    isPreview: env.mode !== 'local',
+    hasLockstepViolation: lockstep.violations.length > 0,
+  });
   const clientInject = await checkClientInject(manifest, env.mode === 'upstream');
 
   return {

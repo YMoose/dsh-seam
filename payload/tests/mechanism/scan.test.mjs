@@ -422,6 +422,18 @@ export function f(s: Session) {
   // 全部准确覆盖 → 0
   writeFileSync(join(dir, 'tests', 'seam.test.ts'), `defineSeamTest(${JSON.stringify(ids[0])}, () => {});\n`);
   assert.equal(runSeamCli(['scan', '--check', '--implicit', '--root', dir]).code, 0);
+
+  // 3A 边界：源码 0 处隐含依赖，但缺用户定义测试文件 → exit 2；补上 runSeamTests 空表后 → exit 0
+  const zeroImplicit = createPluginFixture(t, {
+    files: {
+      'src/index.ts': `import type { Session } from '@deepseek-ai/dsh-session';\nexport function g(s: Session) { return s.id; }\n`,
+    },
+  });
+  assert.equal(runSeamCli(['scan', '--write', '--root', zeroImplicit]).code, 0);
+  assert.equal(runSeamCli(['scan', '--check', '--implicit', '--root', zeroImplicit]).code, 2);
+  mkdirSync(join(zeroImplicit, 'tests'), { recursive: true });
+  writeFileSync(join(zeroImplicit, 'tests', 'seam.test.ts'), `runSeamTests({ plugin: {}, tests: [] });\n`);
+  assert.equal(runSeamCli(['scan', '--check', '--implicit', '--root', zeroImplicit]).code, 0);
 });
 
 test('缺 node_modules/@deepseek-ai 返回 2；纯 dsh 扩展插件输出 manifest 声明面提示并返回 0；CLI 参数边界', (t) => {

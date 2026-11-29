@@ -19,7 +19,7 @@ import {
   writeFakeUpstream,
 } from './helpers.mjs';
 
-test('装配层 2A 严格 lockstep：同版(+build 忽略)通过(0)、跨版本混装(1)、嵌套多版本副本(1)、package.json 精确声明冲突(1)', (t) => {
+test('装配层 2A / 2-1A：同版(+build 忽略)通过(0)、依赖树混装(1)、嵌套副本(1)、package.json 自相矛盾(1)、node_modules 与 package.json 不同步(2)、外部 types-root 混装(2)', (t) => {
   // 1. 同版对齐（含 +build 元数据忽略、SemVer range 不冲突）→ 0
   const okDir = createPluginFixture(t, {
     manifest: {
@@ -47,7 +47,7 @@ export function apply(ctx: Context) { void ctx.sessions.get('1'); }
   assert.equal(ok.code, 0, ok.stderr + ok.stdout);
   assert.match(ok.stdout, /lockstep 0\.2\.2-rc\.5/);
 
-  // 2. node_modules 中两个 @deepseek-ai/dsh-* 版本不一致 → 1
+  // 2. node_modules 中两个 @deepseek-ai/dsh-* 均满足范围 ^0.2.2-rc.3，但实际混装不同版本 → 1
   const mixDir = createPluginFixture(t, {
     manifest: {
       name: 'lockstep-mix',
@@ -95,17 +95,21 @@ export function apply(ctx: Context) { void ctx.sessions.get('1'); }
   assert.match(failNested.stderr, /装配层\/lockstep/);
   assert.match(failNested.stderr, /多版本并存/);
 
-  // 4. package.json 精确声明版本与已安装版本不一致 → 1
-  const pinDriftDir = createPluginFixture(t, {
+  // 4. package.json 自身精确声明自相矛盾 → 1
+  const selfConflictDir = createPluginFixture(t, {
     manifest: {
-      name: 'lockstep-pin-drift',
+      name: 'lockstep-self-conflict',
       version: '1.0.0',
       type: 'module',
       peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
-      devDependencies: { '@deepseek-ai/dsh-session': '0.2.2-rc.4' },
+      devDependencies: {
+        '@deepseek-ai/dsh-session': '0.2.2-rc.5',
+        '@deepseek-ai/dsh-tools': '0.2.2-rc.3',
+      },
     },
     upstreams: {
       '@deepseek-ai/dsh-session': { version: '0.2.2-rc.5', dts: DEFAULT_SESSION_DTS },
+      '@deepseek-ai/dsh-tools': { version: '0.2.2-rc.3', dts: `export interface Tool {}\n` },
     },
     files: {
       'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
@@ -114,21 +118,65 @@ export function apply(ctx: Context) { void ctx.sessions.get('1'); }
 `,
     },
   });
-  const failPin = runSeamCli(['verify', '--root', pinDriftDir]);
-  assert.equal(failPin.code, 1, failPin.stderr + failPin.stdout);
-  assert.match(failPin.stderr, /装配层\/lockstep/);
+  const failSelfConflict = runSeamCli(['verify', '--root', selfConflictDir]);
+  assert.equal(failSelfConflict.code, 1, failSelfConflict.stderr + failSelfConflict.stdout);
+  assert.match(failSelfConflict.stderr, /装配层\/lockstep/);
 
-  // 5. --types-root 跨版本验证：本地旧 package.json 不应干扰，但 types-root 自身混装必判 1
+  // 5. 本地 node_modules 与 package.json 声明不同步（精确版本或范围均不满足）→ exit 2 且提示更新依赖
+  const staleExactDir = createPluginFixture(t, {
+    manifest: {
+      name: 'stale-nm-exact',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: { '@deepseek-ai/dsh-session': '0.2.2-rc.5' },
+    },
+    upstreams: {
+      '@deepseek-ai/dsh-session': { version: '0.2.2-rc.3', dts: DEFAULT_SESSION_DTS },
+    },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) { void ctx.sessions.get('1'); }
+`,
+    },
+  });
+  const staleExact = runSeamCli(['verify', '--root', staleExactDir]);
+  assert.equal(staleExact.code, 2, staleExact.stderr + staleExact.stdout);
+  assert.match(staleExact.stderr, /不同步/);
+  assert.match(staleExact.stderr, /npm install/);
+
+  const staleRangeDir = createPluginFixture(t, {
+    manifest: {
+      name: 'stale-nm-range',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: { '@deepseek-ai/dsh-session': '^0.2.2-rc.5' },
+    },
+    upstreams: {
+      '@deepseek-ai/dsh-session': { version: '0.2.2-rc.3', dts: DEFAULT_SESSION_DTS },
+    },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) { void ctx.sessions.get('1'); }
+`,
+    },
+  });
+  assert.equal(runSeamCli(['verify', '--root', staleRangeDir]).code, 2);
+
+  // 6. 2-1A：--types-root 跨版本验证中，外部目录自身版本混装 → exit 2（外部环境输入不合法，不栽赃给插件）
   const mixedTypesRoot = createTypesRoot(t, {
     '@deepseek-ai/dsh-session': { version: '0.3.0-rc.1', dts: DEFAULT_SESSION_DTS },
     '@deepseek-ai/dsh-tools': { version: '0.2.2-rc.5', dts: `export interface Tool {}\n` },
   });
   const failTypesMix = runSeamCli(['verify', '--root', okDir, '--types-root', mixedTypesRoot]);
-  assert.equal(failTypesMix.code, 1, failTypesMix.stderr + failTypesMix.stdout);
-  assert.match(failTypesMix.stderr, /装配层\/lockstep/);
+  assert.equal(failTypesMix.code, 2, failTypesMix.stderr + failTypesMix.stdout);
+  assert.match(failTypesMix.stderr, /--types-root/);
 });
 
-test('装配层 engines.dsh 准入校验：满足(0)、失配(1)、非法范围(1)、跨版本 types-root 失配(1) 与无宿主版本提示(0)', (t) => {
+test('装配层 engines.dsh（边界 1 + 2-2B）：本地满足(0)/失配(1)、非法范围一律(1)、跨版本预演超区间仅提示不阻断(0)、无宿主版本提示(0)', (t) => {
   const dir = createPluginFixture(t, {
     manifest: {
       name: 'engines-plugin',
@@ -149,20 +197,44 @@ export function apply(ctx: Context) { void ctx.sessions.get('1'); }
     },
   });
 
-  // 未单独安装 @deepseek-ai/dsh，按同版对齐的 dsh-session@0.2.2-rc.5 核对 engines.dsh → 0
+  // 1. 本地未单独安装 @deepseek-ai/dsh，按同版对齐的 dsh-session@0.2.2-rc.5 核对 engines.dsh → 0
   const ok = runSeamCli(['verify', '--root', dir]);
   assert.equal(ok.code, 0, ok.stderr + ok.stdout);
   assert.match(ok.stdout, /engines\.dsh/);
 
-  // 目标 types-root 为 0.3.0-0（越过上界 <0.3.0-0）→ 1
+  // 2. 本地对齐版本超出 engines.dsh → 离线模式直接判 exit 1
+  const localMismatch = createPluginFixture(t, {
+    manifest: {
+      name: 'engines-local-mismatch',
+      version: '1.0.0',
+      type: 'module',
+      engines: { dsh: '>=0.2.2-rc.1 <0.2.2-rc.5' },
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: { '@deepseek-ai/dsh-session': '0.2.2-rc.5' },
+    },
+    upstreams: {
+      '@deepseek-ai/dsh-session': { version: '0.2.2-rc.5', dts: DEFAULT_SESSION_DTS },
+    },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) { void ctx.sessions.get('1'); }
+`,
+    },
+  });
+  const failLocal = runSeamCli(['verify', '--root', localMismatch]);
+  assert.equal(failLocal.code, 1, failLocal.stderr + failLocal.stdout);
+  assert.match(failLocal.stderr, /装配层\/engines\.dsh/);
+
+  // 3. 2-2B：跨版本预演（--types-root 为 0.3.0-0，越过上界 <0.3.0-0）→ 仅输出 ! 提示，不阻断（exit 0）
   const outOfRange = createTypesRoot(t, {
     '@deepseek-ai/dsh-session': { version: '0.3.0-0', dts: DEFAULT_SESSION_DTS },
   });
-  const failRange = runSeamCli(['verify', '--root', dir, '--types-root', outOfRange]);
-  assert.equal(failRange.code, 1, failRange.stderr + failRange.stdout);
-  assert.match(failRange.stderr, /装配层\/engines\.dsh/);
+  const previewNotice = runSeamCli(['verify', '--root', dir, '--types-root', outOfRange]);
+  assert.equal(previewNotice.code, 0, previewNotice.stderr + previewNotice.stdout);
+  assert.match(previewNotice.stdout, /超出当前 package\.json#engines\.dsh/);
 
-  // 非法 engines.dsh 语法 → 1
+  // 4. 非法 engines.dsh 语法 → 本地与跨版本模式均判 exit 1
   const badSyntax = createPluginFixture(t, {
     manifest: {
       name: 'bad-engines',
@@ -174,8 +246,9 @@ export function apply(ctx: Context) { void ctx.sessions.get('1'); }
   const failSyntax = runSeamCli(['verify', '--root', badSyntax]);
   assert.equal(failSyntax.code, 1, failSyntax.stderr + failSyntax.stdout);
   assert.match(failSyntax.stderr, /装配层\/engines\.dsh/);
+  assert.equal(runSeamCli(['verify', '--root', badSyntax, '--types-root', outOfRange]).code, 1);
 
-  // 纯 engines.dsh 插件无本地 dsh 包 → 跳过区间比对并提示，返回 0
+  // 5. 纯 engines.dsh 插件无本地 dsh 包 → 跳过区间比对并提示，返回 0
   const noHost = createPluginFixture(t, {
     manifest: { name: 'engines-only', version: '1.0.0', engines: { dsh: '>=0.2.0' } },
     withCordis: false,

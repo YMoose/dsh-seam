@@ -489,9 +489,9 @@ export function apply(ctx: Context) {
 
   assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 0);
 
-  // 直接升级本地 node_modules，把 Context.sessions 删除
+  // 直接升级本地 node_modules（满足 ^0.2.2-rc.5），把 Context.sessions 删除
   writeFakeUpstream(dir, '@deepseek-ai/dsh-session', {
-    version: '0.3.0-rc.1',
+    version: '0.2.3-rc.1',
     dts: `import type { Context } from '@deepseek-ai/cordis';
 export interface Session { id: string; title: string; }
 declare module '@deepseek-ai/cordis' {
