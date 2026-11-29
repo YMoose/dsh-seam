@@ -118,7 +118,8 @@ digraph ConclusionSpace {
          - 空值保护分析边界：仅追踪同函数内的不可变局部别名链，并检查其所有最终消费点，任一消费点未受空值保护即记为非空约束。带显式类型注解的局部绑定直接按注解语义裁决。跨函数/闭包、可变重赋值及容器存取不纳入追踪，在边界处直接视为消费点。
 
 **未能完成验证（`exit 2`）的触发条件**
-   - 磁盘 `coupling.json` 耦合面快照或配置文件缺失、JSON/TS 语法损坏或非合法对象结构（如 `coupling.json` 耦合面快照缺 `fieldPaths` 对象、开启隐含依赖门禁时用户定义测试缺失或损坏）。
+   - 磁盘 `coupling.json` 耦合面快照或配置文件缺失、JSON/TS 语法损坏或非合法对象结构（如 `coupling.json` 耦合面快照缺 `fieldPaths` 对象
+   - 开启 `--check --implicit` 隐含依赖门禁时，仓内不存在任何用户定义测试文件或测试文件语法损坏，即使当前源码隐含依赖数为 0 亦判 `exit 2`。
    - 磁盘 `coupling.json` 耦合面快照中的包名、类型名与属性标识符未通过代码合成白名单校验。
    - `scan --write` 检测到磁盘已有高于当前工具支持版本的快照格式版本（对称拒绝覆写以防销毁未知字段）。
 
@@ -128,7 +129,7 @@ digraph ConclusionSpace {
 
 #### 2.3.1 准备环境
 
-装配供比对的目标上游依赖树并加载 TypeScript 编译器内核。
+准备供比对的目标上游依赖包（`node_modules`）并加载 TypeScript 编译器内核。
 
 **环境装配与编译器内核加载**
    - 向上查找本地 `node_modules` 与拼装跨版本混合符号链接树：
@@ -140,6 +141,8 @@ digraph ConclusionSpace {
 
 **未能完成验证（`exit 2`）的触发条件**
    - 未找到目标 `@deepseek-ai/*` 依赖环境：插件存在静态类型耦合或声明了 `@deepseek-ai/*` 依赖，但本地（含父级 workspace）未安装 `node_modules/@deepseek-ai`，且未通过 `--types-root` 或 `--upstream` 指定外部类型目录
+   - 本地 `node_modules` 与插件 `package.json` 声明不同步：离线验证时，本地 `node_modules` 中实际安装的 `@deepseek-ai/dsh-*` 版本不满足插件 `package.json` 自身声明的版本要求（本地依赖未更新，提示重新安装依赖后再验证）
+   - `--types-root` 目录内 `@deepseek-ai/dsh-*` 版本不一致：跨版本验证传入的 `--types-root` 目录中包含多个不同版本的 `@deepseek-ai/dsh` / `@deepseek-ai/dsh-*`
    - 宿主机无法启动 `npm` / `tar` / `git` 子进程（`ENOENT` / exit 127），npm 包仓库（npm registry）网络超时或非 `E404` 故障
    - 命令行 `--upstream <spec>` 传入的目标版本在 npm 包仓库（npm registry）中不存在
    - 磁盘 `coupling.json` 耦合面快照的格式版本不受当前工具支持（高于支持版本，或校验/验证遇到不兼容的旧版）
@@ -151,11 +154,11 @@ digraph ConclusionSpace {
 
 **装配层检查机制**
    - 离线静态核对（默认 `verify` 随 `tsc` 编译层一并执行，不触发网络请求）：
-      - `@deepseek-ai/dsh-*` 依赖组：核对已安装依赖树及 `package.json` 精确声明中的全部 `@deepseek-ai/dsh` 与 `@deepseek-ai/dsh-*` 版本号是否同版对齐，无跨版本混装与多版本嵌套副本；
-      - 目标宿主版本：按 SemVer 规范核对是否满足 `engines.dsh` 准入范围；
+      - `@deepseek-ai/dsh-*` 依赖组：离线模式下核对本地 `node_modules` 已安装版本及插件 `package.json` 精确声明中的全部 `@deepseek-ai/dsh` 与 `@deepseek-ai/dsh-*` 版本号是否同版对齐，无跨版本混装与多版本嵌套副本；
+      - 目标宿主版本：校验 `engines.dsh` SemVer 范围语法合法性，并在离线模式下以本地宿主版本（未单独安装 `@deepseek-ai/dsh` 主包时取同版对齐后的 `@deepseek-ai/dsh-*` 版本）核对准入范围；跨版本预演（`--upstream` / `--types-root`）下目标版本超出当前 `engines.dsh` 区间时仅终端提示升级需同步调整 `engines.dsh`，不作阻断；
       - `package.json#dsh.client.inject` 字段格式合法性校验。
    - 联网存在性探测（`verify --upstream` 显式触发）：
-      - 宿主注入模块存在性探测：向 npm 包仓库（npm registry）查询 `package.json#dsh.client.inject` 引用包是否存在。
+      - 宿主注入模块存在性探测：向 npm 包仓库（npm registry）查询 `package.json#dsh.client.inject` 引用包是否存在。带子路径的说明符按根包名查询，本地相对/绝对路径输出提示并跳过 registry 探测。
 
 **`tsc` 编译层检查机制（探针代码合成与 `ts.Program` 隔离编译）**
    对于原生 `tsc` 编译盲区（对应 [problem-scope.md §2.2.3](problem-scope.md#223-在插件仓直接跑原生-tsc无法覆盖的问题) 的问题），工具不直接编译插件整仓源码，而是根据提取的耦合面数据在内存中合成探针并构造不同功能的 `ts.Program`：
