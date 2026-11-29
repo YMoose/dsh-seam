@@ -1,0 +1,577 @@
+// 准备环境：本地 node_modules / --types-root / --upstream。
+// 跨版本模式把目标 dsh-* 与本地（或 types-root 中）的 cordis 等基础包拼进同一棵临时 node_modules，
+// 并开启 preserveSymlinks，保证各包的 `declare module '@deepseek-ai/cordis'` 挂到同一个 Context 上。
+
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { UnverifiedError } from './errors.mjs';
+import { findLocalUpstreamDir } from './locate.mjs';
+import { npmPack, npmView, runProcess } from './npm.mjs';
+import { upstreamDependencies } from './package-json.mjs';
+import { compareVersions, parseVersion } from './semver.mjs';
+
+export const PROBE_BASENAME = '__dsh_seam_probe__.mts';
+const HOST_PACKAGE = '@deepseek-ai/dsh';
+const SCOPE = '@deepseek-ai';
+
+/**
+ * @typedef {'local' | 'types-root' | 'upstream'} EnvMode
+ * @typedef {{ name: string, version: string | null, source: 'local' | 'types-root' | 'upstream' }} EnvPackage
+ * @typedef {object} Environment
+ * @property {EnvMode} mode
+ * @property {string} envRoot 探针虚拟文件所在目录（其 node_modules 即目标依赖树）
+ * @property {string} probeFile 探针虚拟文件绝对路径
+ * @property {boolean} preserveSymlinks
+ * @property {string | null} hostVersion 目标宿主 `@deepseek-ai/dsh` 版本（取不到为 null）
+ * @property {string} label 终端展示用的环境描述
+ * @property {EnvPackage[]} packages 目标依赖树中参与验证的上游包
+ * @property {string[]} missingUpstreamPackages `--upstream` 目标版本中不存在且被静态耦合面直接引用的 dsh 子包（判 exit 1）
+ * @property {string[]} notices
+ * @property {() => void} dispose 清理临时目录（幂等）
+ */
+
+/** @param {string} name */
+export function isDshPackage(name) {
+  return name === HOST_PACKAGE || name.startsWith(`${HOST_PACKAGE}-`);
+}
+
+/**
+ * 从目录向上查找 `node_modules/<name>`（需含 package.json）；找不到返回 null。
+ * @param {string} startDir
+ * @param {string} name
+ */
+export function findPackageDir(startDir, name) {
+  let cur = resolve(startDir);
+  while (true) {
+    const candidate = join(cur, 'node_modules', ...name.split('/'));
+    if (existsSync(join(candidate, 'package.json'))) return candidate;
+    const parent = dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+/**
+ * 读取包目录下 package.json；不存在或损坏返回 null。
+ * @param {string} dir
+ * @returns {Record<string, unknown> | null}
+ */
+export function readPackageManifest(dir) {
+  try {
+    const data = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+    return data && typeof data === 'object' && !Array.isArray(data) ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+/** @param {string} dir */
+export function readPackageVersion(dir) {
+  const m = readPackageManifest(dir);
+  return m && typeof m.version === 'string' ? m.version : null;
+}
+
+/**
+ * 包 manifest 中 dependencies / peerDependencies / optionalDependencies 里声明的 dsh 包。
+ * @param {Record<string, unknown>} manifest
+ * @returns {Map<string, string>}
+ */
+function dshDependencies(manifest) {
+  /** @type {Map<string, string>} */
+  const out = new Map();
+  for (const field of ['dependencies', 'peerDependencies', 'optionalDependencies']) {
+    const deps = manifest[field];
+    if (!deps || typeof deps !== 'object' || Array.isArray(deps)) continue;
+    for (const [name, spec] of Object.entries(deps)) {
+      if (isDshPackage(name) && typeof spec === 'string' && !out.has(name)) out.set(name, spec);
+    }
+  }
+  return out;
+}
+
+/**
+ * 从插件根目录向上的所有 node_modules（近者优先）。
+ * @param {string} root
+ */
+function localNodeModulesDirs(root) {
+  /** @type {string[]} */
+  const out = [];
+  let cur = resolve(root);
+  while (true) {
+    const nm = join(cur, 'node_modules');
+    if (existsSync(nm) && isDirectory(nm)) out.push(nm);
+    const parent = dirname(cur);
+    if (parent === cur) return out;
+    cur = parent;
+  }
+}
+
+/** @param {string} target @param {string} linkPath */
+function linkDir(target, linkPath) {
+  mkdirSync(dirname(linkPath), { recursive: true });
+  symlinkSync(target, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+}
+
+/** @param {string} p */
+function isDirectory(p) {
+  try {
+    return statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** @param {string} p */
+function entryExists(p) {
+  try {
+    lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 把一个 node_modules 的顶层条目（含 scope 下的条目）软链进目标 node_modules；已存在的条目不覆盖。
+ * @param {string} fromNm
+ * @param {string} toNm
+ * @param {(name: string) => boolean} accept 包名过滤
+ */
+function linkTopLevelEntries(fromNm, toNm, accept) {
+  for (const entry of readdirSync(fromNm)) {
+    if (entry.startsWith('.')) continue;
+    const abs = join(fromNm, entry);
+    if (!isDirectory(abs)) continue;
+    if (entry.startsWith('@')) {
+      for (const sub of readdirSync(abs)) {
+        if (sub.startsWith('.')) continue;
+        const name = `${entry}/${sub}`;
+        const src = join(abs, sub);
+        const dest = join(toNm, entry, sub);
+        if (!accept(name) || !isDirectory(src) || entryExists(dest)) continue;
+        linkDir(src, dest);
+      }
+      continue;
+    }
+    const dest = join(toNm, entry);
+    if (!accept(entry) || entryExists(dest)) continue;
+    linkDir(abs, dest);
+  }
+}
+
+/**
+ * pnpm 等软链布局下，已链接的非 dsh 包（如 cordis）的同级依赖可能在 realpath 所在的 node_modules 中；
+ * 作为兜底补充软链其中的非 dsh 包，保证 preserveSymlinks 开启后依赖仍可解析。
+ * @param {string} nm
+ */
+function linkPnpmSiblingDeps(nm) {
+  const scopeDir = join(nm, SCOPE);
+  if (!isDirectory(scopeDir)) return;
+  /** @type {Set<string>} */
+  const extraNms = new Set();
+  for (const sub of readdirSync(scopeDir)) {
+    const p = join(scopeDir, sub);
+    if (!isDirectory(p) || isDshPackage(`${SCOPE}/${sub}`)) continue;
+    try {
+      const real = realpathSync(p);
+      const parentNm = dirname(dirname(real));
+      if (basename(parentNm) === 'node_modules' && parentNm !== nm) extraNms.add(parentNm);
+    } catch {
+      // 忽略坏软链
+    }
+  }
+  for (const extra of extraNms) linkTopLevelEntries(extra, nm, (name) => !isDshPackage(name));
+}
+
+/**
+ * 解析 `--upstream <spec>` 为具体的 `@deepseek-ai/dsh` 版本；不存在 → exit 2。
+ * @param {string} spec
+ */
+export async function resolveHostVersion(spec) {
+  const trimmed = spec.trim();
+  if (!trimmed) throw new UnverifiedError('--upstream 缺少版本号或标签');
+  const r = await npmView(`${HOST_PACKAGE}@${trimmed}`, ['version']);
+  if (!r.found) {
+    throw new UnverifiedError(`--upstream 指定的版本在 npm registry 中不存在：${HOST_PACKAGE}@${trimmed}`);
+  }
+  const parsed = (Array.isArray(r.data) ? r.data : [r.data])
+    .filter((v) => typeof v === 'string')
+    .map((v) => parseVersion(v))
+    .filter((v) => v !== null);
+  if (parsed.length === 0) throw new UnverifiedError(`无法从 npm registry 解析 ${HOST_PACKAGE}@${trimmed} 的版本号`);
+  parsed.sort(compareVersions);
+  return parsed[parsed.length - 1].raw;
+}
+
+/**
+ * @param {string} tarball
+ * @param {string} workDir 解压用临时目录
+ * @param {string} dest 包目录最终位置
+ */
+async function extractPackage(tarball, workDir, dest) {
+  mkdirSync(workDir, { recursive: true });
+  const r = await runProcess('tar', ['-xzf', tarball, '-C', workDir]);
+  if (r.code !== 0) {
+    throw new UnverifiedError(`解压 ${basename(tarball)} 失败：${(r.stderr || r.stdout).trim() || `exit ${r.code}`}`);
+  }
+  const pkgDir = join(workDir, 'package');
+  if (!existsSync(join(pkgDir, 'package.json'))) throw new UnverifiedError(`压缩包 ${basename(tarball)} 中缺少 package/package.json`);
+  mkdirSync(dirname(dest), { recursive: true });
+  renameSync(pkgDir, dest);
+}
+
+/**
+ * @typedef {object} PrepareOptions
+ * @property {string} root 插件包根目录
+ * @property {import('./package-json.mjs').Manifest} manifest
+ * @property {string[]} packages 耦合面引用到的上游包（包名，不含子路径）
+ * @property {string} [upstream] `--upstream <spec>`
+ * @property {string} [resolvedHostVersion] 已预先解析好的宿主版本号（供 `--recursive --upstream` 复用）
+ * @property {string} [typesRoot] `--types-root <dir>`
+ */
+
+/**
+ * @param {PrepareOptions} opts
+ * @returns {Promise<Environment>}
+ */
+export async function prepareEnvironment(opts) {
+  if (opts.upstream !== undefined) return prepareUpstream(opts);
+  if (opts.typesRoot !== undefined) return prepareTypesRoot(opts);
+  return prepareLocal(opts);
+}
+
+/**
+ * 本地模式：从插件根目录向上解析已安装的依赖。
+ * @param {PrepareOptions} opts
+ * @returns {Environment}
+ */
+function prepareLocal(opts) {
+  const { root, manifest, packages } = opts;
+  const declared = upstreamDependencies(manifest).size > 0;
+  if ((packages.length > 0 || declared) && !findLocalUpstreamDir(root)) {
+    throw new UnverifiedError('未找到目标 @deepseek-ai/* 依赖环境（本地及父级 workspace 均没有 node_modules/@deepseek-ai）', {
+      hint: '请先安装依赖，或通过 --types-root <dir> / --upstream <ver> 指定目标类型环境',
+    });
+  }
+  /** @type {EnvPackage[]} */
+  const list = [];
+  for (const name of packages) {
+    const dir = findPackageDir(root, name);
+    if (!dir) {
+      throw new UnverifiedError(`本地未安装耦合面引用的上游包：${name}`, { hint: '请先安装依赖后再验证' });
+    }
+    list.push({ name, version: readPackageVersion(dir), source: 'local' });
+  }
+  const hostDir = findPackageDir(root, HOST_PACKAGE);
+  return {
+    mode: 'local',
+    envRoot: root,
+    probeFile: join(root, PROBE_BASENAME),
+    preserveSymlinks: false,
+    hostVersion: hostDir ? readPackageVersion(hostDir) : null,
+    label: '本地 node_modules',
+    packages: list,
+    missingUpstreamPackages: [],
+    notices: [],
+    dispose: () => {},
+  };
+}
+
+/**
+ * --types-root 目录本身是 node_modules，或包含 node_modules。
+ * @param {string} dir
+ */
+function resolveTypesRoot(dir) {
+  const abs = resolve(dir);
+  if (!isDirectory(abs)) throw new UnverifiedError(`--types-root 目录不存在：${abs}`);
+  const nested = join(abs, 'node_modules');
+  const nm = isDirectory(nested) ? nested : abs;
+  if (!isDirectory(join(nm, SCOPE))) {
+    throw new UnverifiedError(`--types-root 中没有 ${SCOPE} 目录：${nm}`, { hint: '请指向目标版本的 node_modules（或包含它的目录）' });
+  }
+  return nm;
+}
+
+/**
+ * `--types-root <dir>` 模式：dsh-* 严格取自 types-root，其余包本地优先、types-root 兜底。
+ * @param {PrepareOptions} opts
+ * @returns {Environment}
+ */
+function prepareTypesRoot(opts) {
+  const { root, packages } = opts;
+  const typesNm = resolveTypesRoot(/** @type {string} */ (opts.typesRoot));
+
+  const tmp = mkdtempSync(join(tmpdir(), 'dsh-seam-env-'));
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    rmSync(tmp, { recursive: true, force: true });
+  };
+  try {
+    const nm = join(tmp, 'node_modules');
+    mkdirSync(join(nm, SCOPE), { recursive: true });
+
+    // dsh-* 全部且仅从 types-root 取，防止回退到本地旧版 dsh-* 造成假阴性
+    linkTopLevelEntries(typesNm, nm, (name) => isDshPackage(name));
+    // 非 dsh-* 包本地优先（近者优先），types-root 兜底，最后补 pnpm 同级依赖
+    for (const localNm of localNodeModulesDirs(root)) linkTopLevelEntries(localNm, nm, (name) => !isDshPackage(name));
+    linkTopLevelEntries(typesNm, nm, (name) => !isDshPackage(name));
+    linkPnpmSiblingDeps(nm);
+
+    /** @type {EnvPackage[]} */
+    const list = [];
+    for (const name of packages) {
+      const dir = join(nm, ...name.split('/'));
+      if (!existsSync(join(dir, 'package.json'))) {
+        if (isDshPackage(name)) {
+          throw new UnverifiedError(`--types-root 中缺少耦合面引用的上游包：${name}`, {
+            hint: `请确认 ${typesNm} 包含目标版本的 ${name}`,
+          });
+        }
+        throw new UnverifiedError(`目标依赖树中缺少耦合面引用的基础包：${name}`, {
+          hint: '请先在本地安装该包，或在 --types-root 中提供该包',
+        });
+      }
+      list.push({ name, version: readPackageVersion(dir), source: isDshPackage(name) ? 'types-root' : 'local' });
+    }
+
+    const hostDir = join(nm, ...HOST_PACKAGE.split('/'));
+    const hostVersion = existsSync(join(hostDir, 'package.json')) ? readPackageVersion(hostDir) : null;
+    return {
+      mode: 'types-root',
+      envRoot: tmp,
+      probeFile: join(tmp, PROBE_BASENAME),
+      preserveSymlinks: true,
+      hostVersion,
+      label: `--types-root ${typesNm}`,
+      packages: list,
+      missingUpstreamPackages: [],
+      notices: [],
+      dispose,
+    };
+  } catch (err) {
+    dispose();
+    throw err;
+  }
+}
+
+/**
+ * 懒查询目标宿主 `@deepseek-ai/dsh@<hostVersion>` 的 manifest 中显式声明的子包版本。
+ * @param {string} hostVersion
+ * @returns {Promise<Map<string, string>>}
+ */
+async function fetchHostManifestDeps(hostVersion) {
+  /** @type {Map<string, string>} */
+  const out = new Map();
+  const r = await npmView(`${HOST_PACKAGE}@${hostVersion}`, ['dependencies', 'peerDependencies', 'optionalDependencies']);
+  if (!r.found || !r.data || typeof r.data !== 'object' || Array.isArray(r.data)) return out;
+  const obj = /** @type {Record<string, unknown>} */ (r.data);
+  // 若仅有一个依赖段存在，npm view 可能直接返回该段；否则返回 { dependencies, peerDependencies, optionalDependencies }
+  const hasSectionKey = ['dependencies', 'peerDependencies', 'optionalDependencies'].some((k) => Object.hasOwn(obj, k));
+  if (hasSectionKey) return dshDependencies(obj);
+  for (const [name, spec] of Object.entries(obj)) {
+    if (isDshPackage(name) && typeof spec === 'string') out.set(name, spec);
+  }
+  return out;
+}
+
+/**
+ * `--upstream <spec>` 模式（2B 严格同版规则）：
+ * - 先解析宿主 `@deepseek-ai/dsh@<spec>` 为具体版本 `V`（不存在 → exit 2）；
+ * - 目标版本下按同版 `V`（或宿主 manifest 显式声明版本）拉取所需 `@deepseek-ai/dsh-*` 及其传递闭包；
+ * - 某子包在 `V` 下返回 E404/ETARGET 时绝不回退旧版或本地 node_modules：
+ *   - 被静态耦合面直接引用 → 记入 `missingUpstreamPackages`（由 verify 判 exit 1）；
+ *   - 仅声明于 `package.json` 未被静态耦合面引用 → 输出提示并跳过；
+ *   - 由上游目标版本包自身传递依赖声明但 registry 缺失 → exit 2。
+ * @param {PrepareOptions} opts
+ * @returns {Promise<Environment>}
+ */
+async function prepareUpstream(opts) {
+  const { root, manifest, packages } = opts;
+  const hostVersion = opts.resolvedHostVersion ?? (await resolveHostVersion(/** @type {string} */ (opts.upstream)));
+
+  const tmp = mkdtempSync(join(tmpdir(), 'dsh-seam-env-'));
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    rmSync(tmp, { recursive: true, force: true });
+  };
+  try {
+    const nm = join(tmp, 'node_modules');
+    mkdirSync(join(nm, SCOPE), { recursive: true });
+    const tarDir = join(tmp, 'tarballs');
+    mkdirSync(tarDir, { recursive: true });
+    /** @type {string[]} */
+    const notices = [];
+    /** @type {string[]} */
+    const missingUpstreamPackages = [];
+    /** @type {Map<string, EnvPackage>} */
+    const placed = new Map();
+
+    const referencedSet = new Set(packages.filter(isDshPackage));
+    /** @type {Map<string, { origin: 'referenced' | 'manifest' | 'transitive', declaredSpec?: string }>} */
+    const queue = new Map();
+    for (const name of referencedSet) {
+      queue.set(name, { origin: 'referenced' });
+    }
+    for (const name of upstreamDependencies(manifest).keys()) {
+      if (isDshPackage(name) && !queue.has(name)) {
+        queue.set(name, { origin: 'manifest' });
+      }
+    }
+
+    /** @type {Map<string, string> | null} */
+    let hostManifestDeps = null;
+    const getHostManifestDeps = async () => {
+      if (hostManifestDeps === null) hostManifestDeps = await fetchHostManifestDeps(hostVersion);
+      return hostManifestDeps;
+    };
+
+    let seq = 0;
+    for (const [name, meta] of queue) {
+      const dest = join(nm, ...name.split('/'));
+      let tarball = await npmPack(`${name}@${hostVersion}`, tarDir);
+      if (!tarball && meta.declaredSpec !== undefined && meta.declaredSpec !== hostVersion) {
+        tarball = await npmPack(`${name}@${meta.declaredSpec}`, tarDir);
+      }
+      if (!tarball && name !== HOST_PACKAGE) {
+        const hostDeps = await getHostManifestDeps();
+        const hostSpec = hostDeps.get(name);
+        if (hostSpec !== undefined && hostSpec !== hostVersion && hostSpec !== meta.declaredSpec) {
+          tarball = await npmPack(`${name}@${hostSpec}`, tarDir);
+        }
+      }
+      if (!tarball) {
+        if (meta.origin === 'referenced') {
+          missingUpstreamPackages.push(name);
+          continue;
+        }
+        if (meta.origin === 'manifest') {
+          notices.push(`目标版本 ${hostVersion} 中不存在 ${name}（仅声明于 package.json，未被静态耦合面引用，已跳过）`);
+          continue;
+        }
+        throw new UnverifiedError(`目标版本 ${hostVersion} 的传递依赖 ${name} 在 npm registry 中不存在（无法装配完整上游依赖树）`);
+      }
+
+      await extractPackage(tarball, join(tmp, 'extract', String(seq++)), dest);
+      placed.set(name, { name, version: readPackageVersion(dest), source: 'upstream' });
+      const m = readPackageManifest(dest);
+      if (m) {
+        for (const [dep, spec] of dshDependencies(m)) {
+          if (!queue.has(dep)) queue.set(dep, { origin: 'transitive', declaredSpec: spec });
+        }
+      }
+    }
+
+    // 非 dsh-* 基础包从本地 node_modules 软链过来（cordis、cosmokit、@types/* 等）
+    for (const localNm of localNodeModulesDirs(root)) linkTopLevelEntries(localNm, nm, (name) => !isDshPackage(name));
+    linkPnpmSiblingDeps(nm);
+
+    const missingSet = new Set(missingUpstreamPackages);
+    /** @type {EnvPackage[]} */
+    const list = [];
+    for (const name of packages) {
+      if (missingSet.has(name)) continue;
+      const hit = placed.get(name);
+      if (hit) {
+        list.push(hit);
+        continue;
+      }
+      const dir = join(nm, ...name.split('/'));
+      if (!existsSync(join(dir, 'package.json'))) {
+        throw new UnverifiedError(`目标依赖树中缺少耦合面引用的基础包：${name}`, {
+          hint: '请先在本地安装该包（cordis 等基础框架包从本地获取）',
+        });
+      }
+      list.push({ name, version: readPackageVersion(dir), source: 'local' });
+    }
+
+    return {
+      mode: 'upstream',
+      envRoot: tmp,
+      probeFile: join(tmp, PROBE_BASENAME),
+      preserveSymlinks: true,
+      hostVersion,
+      label: `--upstream ${opts.upstream}（${HOST_PACKAGE}@${hostVersion}）`,
+      packages: list,
+      missingUpstreamPackages: missingUpstreamPackages.sort(),
+      notices,
+      dispose,
+    };
+  } catch (err) {
+    dispose();
+    throw err;
+  }
+}
+
+/**
+ * 判断文件路径是否位于插件根目录内且不在 node_modules 下。
+ * @param {string} fileName
+ * @param {string} pluginRoot
+ */
+export function isPluginSourcePath(fileName, pluginRoot) {
+  const rel = relative(resolve(pluginRoot), resolve(fileName));
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return false;
+  return !rel.replace(/\\/g, '/').split('/').includes('node_modules');
+}
+
+/**
+ * 构造承载虚拟探针/入口文件的 CompilerHost：
+ * - 虚拟文件只存在于内存，不写盘；
+ * - 跨版本模式下，插件自身文件中的裸模块说明符重定向为从虚拟文件所在位置解析（相对路径照常解析）。
+ * @param {typeof import('typescript')} ts
+ * @param {Environment} env
+ * @param {string} pluginRoot
+ * @param {import('typescript').CompilerOptions} options
+ * @param {string} virtualFile
+ * @param {string} virtualContent
+ * @returns {import('typescript').CompilerHost}
+ */
+export function createVirtualHost(ts, env, pluginRoot, options, virtualFile, virtualContent) {
+  const base = ts.createCompilerHost(options, true);
+  const canon = (/** @type {string} */ f) => base.getCanonicalFileName(resolve(f));
+  const virtualCanon = canon(virtualFile);
+  const isVirtual = (/** @type {string} */ f) => canon(f) === virtualCanon;
+  const cache = ts.createModuleResolutionCache(env.envRoot, (f) => base.getCanonicalFileName(f), options);
+
+  /** @type {import('typescript').CompilerHost} */
+  const host = Object.assign(Object.create(base), {
+    getCurrentDirectory: () => env.envRoot,
+    fileExists(/** @type {string} */ fileName) {
+      return isVirtual(fileName) ? true : base.fileExists(fileName);
+    },
+    readFile(/** @type {string} */ fileName) {
+      return isVirtual(fileName) ? virtualContent : base.readFile(fileName);
+    },
+    getSourceFile(
+      /** @type {string} */ fileName,
+      /** @type {import('typescript').ScriptTarget | import('typescript').CreateSourceFileOptions} */ langOrOptions,
+      /** @type {((message: string) => void) | undefined} */ onError,
+      /** @type {boolean | undefined} */ shouldCreate,
+    ) {
+      if (isVirtual(fileName)) return ts.createSourceFile(fileName, virtualContent, langOrOptions);
+      return base.getSourceFile(fileName, langOrOptions, onError, shouldCreate);
+    },
+    resolveModuleNameLiterals(
+      /** @type {readonly import('typescript').StringLiteralLike[]} */ literals,
+      /** @type {string} */ containingFile,
+      /** @type {import('typescript').ResolvedProjectReference | undefined} */ redirectedReference,
+      /** @type {import('typescript').CompilerOptions} */ opts,
+      /** @type {import('typescript').SourceFile} */ containingSourceFile,
+    ) {
+      const fromPlugin = env.mode !== 'local' && isPluginSourcePath(containingFile, pluginRoot);
+      return literals.map((lit) => {
+        const spec = lit.text;
+        const isBare = !spec.startsWith('.') && !spec.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(spec);
+        const from = fromPlugin && isBare ? virtualFile : containingFile;
+        const mode = ts.getModeForUsageLocation(containingSourceFile, lit, opts);
+        return ts.resolveModuleName(spec, from, opts, host, cache, redirectedReference, mode);
+      });
+    },
+  });
+  return host;
+}
+
