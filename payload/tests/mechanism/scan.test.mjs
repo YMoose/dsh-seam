@@ -437,6 +437,19 @@ export function f(s: Session) {
 });
 
 test('缺 node_modules/@deepseek-ai 返回 2；纯 dsh 扩展插件输出 manifest 声明面提示并返回 0；CLI 参数边界', (t) => {
+  // 形态 4A：完全无 DSH 声明的普通目录 → scan / scan --write / scan --check / verify 均返回 2，且 --write 绝不落盘空 coupling.json
+  const nonPlugin = createPluginFixture(t, {
+    withCordis: false,
+    upstreams: {},
+    manifest: { name: 'plain-non-plugin', version: '1.0.0' },
+  });
+  const npWrite = runSeamCli(['scan', '--write', '--root', nonPlugin]);
+  assert.equal(npWrite.code, 2);
+  assert.match(npWrite.stderr, /不是 DSH 插件包/);
+  assert.equal(existsSync(join(nonPlugin, 'coupling.json')), false, '非插件目录 scan --write 绝不能落盘 coupling.json');
+  assert.equal(runSeamCli(['scan', '--check', '--root', nonPlugin]).code, 2);
+  assert.equal(runSeamCli(['verify', '--root', nonPlugin]).code, 2);
+
   // 声明了 @deepseek-ai/* 依赖但未安装 node_modules → exit 2
   const noNm = createPluginFixture(t, { withCordis: false });
   assert.equal(runSeamCli(['scan', '--root', noNm]).code, 2);

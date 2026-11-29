@@ -618,6 +618,30 @@ test('verify 前置错误与退出码 2 边界：互斥参数、缺失 node_modu
   assert.equal(goneDts.code, 2);
   assert.match(goneDts.stderr, /独立声明文件不存在/);
 
+  // 场景 3 顺序约束：同时存在损坏/旧版/缺 fieldPaths 的 coupling.json 与缺失 node_modules 时，
+  // 必须先完成 2.2.2 输入/Schema 校验报错，而非先报 2.3.1 缺依赖
+  const badSnapAndNoNm = createPluginFixture(t, {
+    withCordis: false,
+    upstreams: {},
+    files: { 'coupling.json': '{ bad json' },
+  });
+  const rBadFirst = runSeamCli(['verify', '--root', badSnapAndNoNm]);
+  assert.equal(rBadFirst.code, 2);
+  assert.match(rBadFirst.stderr, /coupling\.json/);
+  assert.doesNotMatch(rBadFirst.stderr, /未找到目标 @deepseek-ai\/\* 依赖环境/);
+
+  writeFileSync(join(badSnapAndNoNm, 'coupling.json'), JSON.stringify({ schemaVersion: 1, fieldPaths: {} }));
+  const rLegacyFirst = runSeamCli(['verify', '--root', badSnapAndNoNm]);
+  assert.equal(rLegacyFirst.code, 2);
+  assert.match(rLegacyFirst.stderr, /schemaVersion|scan --write/);
+  assert.doesNotMatch(rLegacyFirst.stderr, /未找到目标 @deepseek-ai\/\* 依赖环境/);
+
+  writeFileSync(join(badSnapAndNoNm, 'coupling.json'), JSON.stringify({ schemaVersion: 2, package: 'test-plugin' }));
+  const rMissingFpFirst = runSeamCli(['verify', '--root', badSnapAndNoNm]);
+  assert.equal(rMissingFpFirst.code, 2);
+  assert.match(rMissingFpFirst.stderr, /fieldPaths/);
+  assert.doesNotMatch(rMissingFpFirst.stderr, /未找到目标 @deepseek-ai\/\* 依赖环境/);
+
   // 无 node_modules/@deepseek-ai（单文件快照模式且无 --types-root）→ 2
   const noNm = createPluginFixture(t, {
     withCordis: false,
