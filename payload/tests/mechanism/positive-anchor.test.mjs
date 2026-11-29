@@ -1,0 +1,400 @@
+// 正向锚合成仓基准（G8）与 workspace 发现器单源对齐（probe-loop ↔ locate.mjs）机制测试。
+// 防止发现器退化为部分漏扫（0 < M' < M）或扫描器/表面解析退化为 0/0 空契约导致 routine 假绿。
+
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join, relative } from 'node:path';
+import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { locateWorkspacePlugins, toPosix } from '../../scripts/lib/locate.mjs';
+import {
+  DEFAULT_SESSION_DTS,
+  REPO_ROOT,
+  ROOT_CLI,
+  buildFakeTarball,
+  createFakeNpmBin,
+  linkCordis,
+  writeFakeUpstream,
+} from './helpers.mjs';
+
+const PROBE_LOOP_PATH = join(REPO_ROOT, 'ci', 'probe-loop.mjs');
+const PROBE_HISTORY_PATH = join(REPO_ROOT, 'ci', 'probe-history.mjs');
+
+/**
+ * @param {string} cwd
+ * @param {string[]} args
+ */
+function git(cwd, args) {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  }).trim();
+}
+
+test('SSOT 对齐：ci/probe-loop.mjs#workspacePluginDirs 与 locate.mjs 在 ** / 中间通配 / !排除 / 流式 YAML / 去重上完全一致', async (t) => {
+  if (!existsSync(PROBE_LOOP_PATH)) return t.skip('缺少 ci/probe-loop.mjs');
+  const mod = /** @type {{ workspacePluginDirs: (repo: string) => string[] }} */ (
+    await import(pathToFileURL(PROBE_LOOP_PATH).href)
+  );
+
+  const root = mkdtempSync(join(tmpdir(), 'dsh-seam-ssot-ws-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  // 同时配置 package.json#workspaces 与 pnpm-workspace.yaml（含 **、中间通配、!排除、流式数组与重复项）
+  writeFileSync(
+    join(root, 'package.json'),
+    JSON.stringify(
+      {
+        name: 'complex-mono',
+        private: true,
+        workspaces: ['packages/**', 'apps/*/plugin'],
+      },
+      null,
+      2,
+    ),
+  );
+  writeFileSync(
+    join(root, 'pnpm-workspace.yaml'),
+    `packages: ["packages/**", "!packages/ignored-plugin", "./packages/nested/p-alpha"]\n`,
+  );
+
+  const mkPkg = (/** @type {string} */ rel, /** @type {Record<string, unknown>} */ pkg) => {
+    const dir = join(root, ...rel.split('/'));
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'package.json'), JSON.stringify(pkg, null, 2));
+  };
+
+  // M = 3 个应命中的插件子包（涵盖 3 种准入形态与多种目录深度）
+  mkPkg('packages/nested/p-alpha', { name: 'p-alpha', devDependencies: { '@deepseek-ai/dsh-session': '0.2.2-rc.5' } });
+  mkPkg('packages/p-manifest', { name: 'p-manifest', dsh: { client: { inject: ['@deepseek-ai/dsh-client-ui-layout'] } } });
+  mkPkg('apps/web/plugin', { name: 'p-web', engines: { dsh: '>=0.2.0' } });
+  // 1 个普通非插件子包（应被跳过）
+  mkPkg('packages/shared-util', { name: 'shared-util', version: '1.0.0' });
+  // 1 个被 ! 排除的插件子包（不应命中）
+  mkPkg('packages/ignored-plugin', { name: 'p-ignored', dsh: {} });
+
+  const expected = ['apps/web/plugin', 'packages/nested/p-alpha', 'packages/p-manifest'];
+  const corePlugins = locateWorkspacePlugins(root).plugins.map((p) => toPosix(relative(root, p.root)));
+  const ciPlugins = mod.workspacePluginDirs(root).map((p) => toPosix(relative(root, p)));
+
+  assert.deepEqual(corePlugins, expected, '核心 locateWorkspacePlugins 应精确命中 M=3 个插件子包');
+  assert.deepEqual(ciPlugins, corePlugins, 'ci/probe-loop.mjs#workspacePluginDirs 必须与核心 locate.mjs 发现结果逐项一致');
+
+  // packages: ['.'] 反爬升根单包仓：workspacePluginDirs 应排除根自身（返回空数组以走单根模式）
+  const singleRoot = mkdtempSync(join(tmpdir(), 'dsh-seam-ssot-dot-'));
+  t.after(() => rmSync(singleRoot, { recursive: true, force: true }));
+  writeFileSync(join(singleRoot, 'package.json'), JSON.stringify({ name: 'single', dsh: {} }));
+  writeFileSync(join(singleRoot, 'pnpm-workspace.yaml'), "packages:\n  - '.'\n");
+  assert.deepEqual(mod.workspacePluginDirs(singleRoot), []);
+});
+
+test('CI 正向锚合成仓基准（G8）：精确发现 M=2 插件子包、probe-history 三点矩阵检出 K=2 处真实破坏且适配后 FIXED=0', (t) => {
+  if (!existsSync(PROBE_HISTORY_PATH)) return t.skip('缺少 ci/probe-history.mjs');
+
+  const work = mkdtempSync(join(tmpdir(), 'dsh-seam-pos-anchor-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+
+  const v1Dts = `import type { Context } from '@deepseek-ai/cordis';
+export interface Session {
+  id: string;
+  title: string;
+  status: 'open' | 'closed' | 'archived';
+}
+export interface SessionService {
+  get(id: string): Session | undefined;
+}
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    sessions: SessionService;
+  }
+}
+`;
+
+  // V2 引入两处跨子包真实破坏：1) 删除 Session.title；2) 从 Session.status 联合中删除 'archived'
+  const v2Dts = `import type { Context } from '@deepseek-ai/cordis';
+export interface Session {
+  id: string;
+  status: 'open' | 'closed';
+}
+export interface SessionService {
+  get(id: string): Session | undefined;
+}
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    sessions: SessionService;
+  }
+}
+`;
+
+  // 构建离线假 npm registry（V1 = 0.2.2-rc.5，V2 = 0.2.3-rc.1）
+  const tgzDir = join(work, 'tgz');
+  mkdirSync(tgzDir, { recursive: true });
+  const tgzHostV1 = join(tgzDir, 'dsh-0.2.2-rc.5.tgz');
+  const tgzHostV2 = join(tgzDir, 'dsh-0.2.3-rc.1.tgz');
+  const tgzSessV1 = join(tgzDir, 'dsh-session-0.2.2-rc.5.tgz');
+  const tgzSessV2 = join(tgzDir, 'dsh-session-0.2.3-rc.1.tgz');
+  buildFakeTarball(join(work, 'pack-hv1'), '@deepseek-ai/dsh', { version: '0.2.2-rc.5', dts: 'export {};\n' }, tgzHostV1);
+  buildFakeTarball(join(work, 'pack-hv2'), '@deepseek-ai/dsh', { version: '0.2.3-rc.1', dts: 'export {};\n' }, tgzHostV2);
+  buildFakeTarball(join(work, 'pack-sv1'), '@deepseek-ai/dsh-session', { version: '0.2.2-rc.5', dts: v1Dts }, tgzSessV1);
+  buildFakeTarball(join(work, 'pack-sv2'), '@deepseek-ai/dsh-session', { version: '0.2.3-rc.1', dts: v2Dts }, tgzSessV2);
+
+  const fakeBin = createFakeNpmBin(t, {
+    views: {
+      '@deepseek-ai/dsh@0.2.2-rc.5': { status: 0, stdout: '"0.2.2-rc.5"\n' },
+      '@deepseek-ai/dsh@0.2.3-rc.1': { status: 0, stdout: '"0.2.3-rc.1"\n' },
+    },
+    packs: {
+      '@deepseek-ai/dsh@0.2.2-rc.5': tgzHostV1,
+      '@deepseek-ai/dsh@0.2.3-rc.1': tgzHostV2,
+      '@deepseek-ai/dsh-session@0.2.2-rc.5': tgzSessV1,
+      '@deepseek-ai/dsh-session@0.2.3-rc.1': tgzSessV2,
+    },
+  });
+
+  // 搭建合成 git monorepo（位于 workspace/synth-mono，probe-history 直接复用其 git 历史与 node_modules）
+  const wsDir = join(work, 'ws');
+  const repo = join(wsDir, 'synth-mono');
+  mkdirSync(repo, { recursive: true });
+  git(repo, ['init', '-b', 'main']);
+  git(repo, ['config', 'user.name', 'test']);
+  git(repo, ['config', 'user.email', 'test@example.com']);
+
+  writeFileSync(join(repo, '.gitignore'), 'node_modules/\n');
+  writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: 'synth-mono', private: true }, null, 2));
+  writeFileSync(
+    join(repo, 'pnpm-workspace.yaml'),
+    "packages:\n  - 'packages/**'\n  - '!packages/ignored-plugin'\n",
+  );
+
+  // M = 2 个插件子包（含深层嵌套 packages/group/p-alpha 校验 ** 递归发现）+ 1 个非插件子包 + 1 个被排除子包
+  const alphaDir = join(repo, 'packages', 'group', 'p-alpha');
+  const betaDir = join(repo, 'packages', 'p-beta');
+  const utilDir = join(repo, 'packages', 'shared-util');
+  const ignoredDir = join(repo, 'packages', 'ignored-plugin');
+  mkdirSync(join(alphaDir, 'src'), { recursive: true });
+  mkdirSync(join(betaDir, 'src'), { recursive: true });
+  mkdirSync(utilDir, { recursive: true });
+  mkdirSync(ignoredDir, { recursive: true });
+
+  writeFileSync(
+    join(alphaDir, 'package.json'),
+    JSON.stringify({ name: 'p-alpha', version: '1.0.0', devDependencies: { '@deepseek-ai/dsh-session': '0.2.2-rc.5' } }, null, 2),
+  );
+  writeFileSync(
+    join(betaDir, 'package.json'),
+    JSON.stringify({ name: 'p-beta', version: '1.0.0', devDependencies: { '@deepseek-ai/dsh-session': '0.2.2-rc.5' } }, null, 2),
+  );
+  writeFileSync(join(utilDir, 'package.json'), JSON.stringify({ name: 'shared-util', version: '1.0.0' }, null, 2));
+  writeFileSync(
+    join(ignoredDir, 'package.json'),
+    JSON.stringify({ name: 'ignored-plugin', version: '1.0.0', devDependencies: { '@deepseek-ai/dsh-session': '0.2.2-rc.5' } }, null, 2),
+  );
+
+  // Commit P（适配前）：兼容 V1，但在 V2 上两子包各命中 1 处真实破坏（K = 2）
+  writeFileSync(
+    join(alphaDir, 'src', 'index.ts'),
+    `import type { Context } from '@deepseek-ai/cordis';\nimport type {} from '@deepseek-ai/dsh-session';\nexport function apply(ctx: Context) {\n  const s = ctx.sessions.get('1');\n  if (s) console.log(s.title);\n}\n`,
+  );
+  writeFileSync(
+    join(betaDir, 'src', 'index.ts'),
+    `import type { Context } from '@deepseek-ai/cordis';\nimport type {} from '@deepseek-ai/dsh-session';\nexport function apply(ctx: Context) {\n  const s = ctx.sessions.get('2');\n  if (s && s.status === 'archived') console.log(s.id);\n}\n`,
+  );
+  git(repo, ['add', '.']);
+  git(repo, ['commit', '-m', 'P: compatible with 0.2.2-rc.5']);
+  const commitP = git(repo, ['rev-parse', 'HEAD']);
+
+  // Commit C_partial（半适配）：仅修复 p-alpha，p-beta 仍遗留 1 处破坏
+  writeFileSync(
+    join(alphaDir, 'src', 'index.ts'),
+    `import type { Context } from '@deepseek-ai/cordis';\nimport type {} from '@deepseek-ai/dsh-session';\nexport function apply(ctx: Context) {\n  const s = ctx.sessions.get('1');\n  if (s) console.log(s.id);\n}\n`,
+  );
+  git(repo, ['add', '.']);
+  git(repo, ['commit', '-m', 'C_partial: adapt p-alpha only']);
+  const commitPartial = git(repo, ['rev-parse', 'HEAD']);
+
+  // Commit C_full（全适配）：同时修复 p-beta，V2 下两处破坏均消除（FIXED = ∅）
+  writeFileSync(
+    join(betaDir, 'src', 'index.ts'),
+    `import type { Context } from '@deepseek-ai/cordis';\nimport type {} from '@deepseek-ai/dsh-session';\nexport function apply(ctx: Context) {\n  const s = ctx.sessions.get('2');\n  if (s && s.status === 'closed') console.log(s.id);\n}\n`,
+  );
+  git(repo, ['add', '.']);
+  git(repo, ['commit', '-m', 'C_full: adapt both p-alpha and p-beta to 0.2.3-rc.1']);
+  const commitFull = git(repo, ['rev-parse', 'HEAD']);
+
+  // 安装主仓本地依赖（cordis + V1 上游包），供 probe-history 软链进 worktree
+  linkCordis(repo);
+  writeFakeUpstream(repo, '@deepseek-ai/dsh-session', { version: '0.2.2-rc.5', dts: v1Dts });
+
+  // 定量锚定下界 1：核心发现器精确发现 M = 2 个插件子包、跳过 shared-util、排除 ignored-plugin
+  const discovered = locateWorkspacePlugins(repo);
+  assert.deepEqual(
+    discovered.plugins.map((p) => toPosix(relative(repo, p.root))),
+    ['packages/group/p-alpha', 'packages/p-beta'],
+  );
+  assert.deepEqual(
+    discovered.skipped.map((s) => toPosix(relative(repo, s))),
+    ['packages/shared-util'],
+  );
+
+  const envTmp = mkdtempSync(join(tmpdir(), 'dsh-seam-pos-tmp-'));
+  t.after(() => rmSync(envTmp, { recursive: true, force: true }));
+  /** @type {NodeJS.ProcessEnv} */
+  const childEnv = {
+    ...process.env,
+    PATH: `${fakeBin}${delimiter}${process.env.PATH ?? ''}`,
+    TMPDIR: envTmp,
+    TMP: envTmp,
+    TEMP: envTmp,
+  };
+  delete childEnv.NODE_TEST_CONTEXT;
+
+  /**
+   * @param {{ from: string, to: string, expect: string }} histCase
+   * @param {string} tag
+   */
+  const runProbeHistory = (histCase, tag) => {
+    const listFile = join(work, `plugins-${tag}.json`);
+    const reportFile = join(work, `report-${tag}.txt`);
+    writeFileSync(
+      listFile,
+      JSON.stringify(
+        {
+          plugins: [
+            {
+              repo: 'https://example.invalid/org/synth-mono',
+              level: 0,
+              history: [
+                {
+                  from: histCase.from,
+                  to: histCase.to,
+                  dshFrom: '0.2.2-rc.5',
+                  dshTo: '0.2.3-rc.1',
+                  expect: histCase.expect,
+                },
+              ],
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+    );
+    const res = spawnSync(
+      process.execPath,
+      [PROBE_HISTORY_PATH, '--check', '--list', listFile, '--workspace', wsDir, '--report', reportFile],
+      { encoding: 'utf8', env: childEnv, timeout: 120_000 },
+    );
+    const report = existsSync(reportFile) ? readFileSync(reportFile, 'utf8') : '';
+    return { code: res.status ?? -1, stdout: res.stdout ?? '', stderr: res.stderr ?? '', report };
+  };
+
+  // 定量锚定下界 2（全适配正向锚）：expect "detected" 通过，且精确证明 NEW=2 (K>0) 与 FIXED=0
+  const okDetected = runProbeHistory({ from: commitP, to: commitFull, expect: 'detected' }, 'detected');
+  assert.equal(okDetected.code, 0, okDetected.stderr + okDetected.stdout);
+  assert.match(okDetected.report, /PASS\s+NEW=2 FIXED=0/);
+
+  // 反向护栏 1（半适配必判失败）：遗留 1 处未修时断言 INCOMPLETE（NEW=2 FIXED=1）且 exit 1
+  const failPartial = runProbeHistory({ from: commitP, to: commitPartial, expect: 'detected' }, 'partial');
+  assert.equal(failPartial.code, 1, failPartial.stderr + failPartial.stdout);
+  assert.match(failPartial.report, /INCOMPLETE\s+NEW=2 FIXED=1/);
+
+  // 反向护栏 2（抗退化）：对存在 K=2 破坏的案例声明 expect "routine" 必须失败（exit 1）
+  const failRoutine = runProbeHistory({ from: commitP, to: commitFull, expect: 'routine' }, 'routine');
+  assert.equal(failRoutine.code, 1, failRoutine.stderr + failRoutine.stdout);
+  assert.match(failRoutine.report, /VALIDATED\s+NEW=2 FIXED=0/);
+});
+
+test('5A 分流对齐：probeRepo(L0) 支持纯清单插件与非 hoist monorepo 完整闭环，并准确区分缺依赖 skip 与非插件 skip', async (t) => {
+  if (!existsSync(PROBE_LOOP_PATH) || !existsSync(ROOT_CLI)) return t.skip('缺少 ci/probe-loop.mjs 或 cli.mjs');
+  const mod = /** @type {{ probeRepo: (repo: string, cli: string, level?: number) => { row: string[], failures: string[], notes: string[] } }} */ (
+    await import(pathToFileURL(PROBE_LOOP_PATH).href)
+  );
+
+  const mkGitDir = (/** @type {string} */ prefix) => {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    git(dir, ['init', '-b', 'main']);
+    git(dir, ['config', 'user.name', 'test']);
+    git(dir, ['config', 'user.email', 'test@example.com']);
+    return dir;
+  };
+
+  // 1. 纯清单插件（只含 dsh.client.inject，天生无 node_modules/@deepseek-ai）→ 必须走完 L0 六步闭环且复原干净
+  const manifestOnly = mkGitDir('dsh-seam-5a-manifest-');
+  writeFileSync(
+    join(manifestOnly, 'package.json'),
+    JSON.stringify(
+      {
+        name: 'manifest-only-plugin',
+        version: '1.0.0',
+        dsh: { client: { inject: ['@deepseek-ai/dsh-client-ui-layout'] } },
+      },
+      null,
+      2,
+    ),
+  );
+  git(manifestOnly, ['add', '.']);
+  git(manifestOnly, ['commit', '-m', 'init']);
+  const rManifest = mod.probeRepo(manifestOnly, ROOT_CLI, 0);
+  assert.deepEqual(rManifest.failures, []);
+  assert.equal(rManifest.row[1], 'probed', `纯清单插件应跑通 L0 闭环，实得: ${JSON.stringify(rManifest.row)}`);
+  assert.match(rManifest.row[2], /0\/0/);
+  assert.equal(existsSync(join(manifestOnly, 'coupling.json')), false, 'L0 闭环结束后必须清理新建的 coupling.json');
+
+  // 2. 非 hoist 的 monorepo（根目录无 node_modules，依赖装在子包 packages/p-sub/node_modules）→ 走完 recursive L0 闭环
+  const nonHoist = mkGitDir('dsh-seam-5a-nonhoist-');
+  const subDir = join(nonHoist, 'packages', 'p-sub');
+  mkdirSync(join(subDir, 'src'), { recursive: true });
+  writeFileSync(join(nonHoist, '.gitignore'), '**/node_modules/\n');
+  writeFileSync(join(nonHoist, 'package.json'), JSON.stringify({ name: 'non-hoist-mono', private: true, workspaces: ['packages/*'] }, null, 2));
+  writeFileSync(
+    join(subDir, 'package.json'),
+    JSON.stringify({ name: 'p-sub', version: '1.0.0', devDependencies: { '@deepseek-ai/dsh-session': '0.2.2-rc.5' } }, null, 2),
+  );
+  writeFileSync(
+    join(subDir, 'src', 'index.ts'),
+    `import type { Context } from '@deepseek-ai/cordis';\nimport type {} from '@deepseek-ai/dsh-session';\nexport function apply(ctx: Context) { const s = ctx.sessions.get('1'); if (s) console.log(s.title); }\n`,
+  );
+  git(nonHoist, ['add', '.']);
+  git(nonHoist, ['commit', '-m', 'init']);
+  linkCordis(subDir);
+  writeFakeUpstream(subDir, '@deepseek-ai/dsh-session', { version: '0.2.2-rc.5', dts: DEFAULT_SESSION_DTS });
+
+  const rNonHoist = mod.probeRepo(nonHoist, ROOT_CLI, 0);
+  assert.deepEqual(rNonHoist.failures, []);
+  assert.equal(rNonHoist.row[1], 'probed*', `非 hoist monorepo 应走 --recursive 闭环，实得: ${JSON.stringify(rNonHoist.row)}`);
+  assert.equal(existsSync(join(subDir, 'coupling.json')), false);
+
+  // 3. 声明了 @deepseek-ai/* 依赖但未装 node_modules → skip 且明确标明缺依赖
+  const missingDeps = mkGitDir('dsh-seam-5a-missing-');
+  writeFileSync(
+    join(missingDeps, 'package.json'),
+    JSON.stringify({ name: 'missing-deps-plugin', version: '1.0.0', devDependencies: { '@deepseek-ai/dsh-session': '0.2.2-rc.5' } }, null, 2),
+  );
+  git(missingDeps, ['add', '.']);
+  git(missingDeps, ['commit', '-m', 'init']);
+  const rMissing = mod.probeRepo(missingDeps, ROOT_CLI, 0);
+  assert.deepEqual(rMissing.failures, []);
+  assert.equal(rMissing.row[1], 'skip');
+  assert.match(rMissing.row[2], /missing node_modules\/@deepseek-ai/);
+
+  // 4. 非 DSH 插件目录（无依赖、无 dsh/engines.dsh、无插件子包）→ skip 且明确标明非插件包
+  const nonPlugin = mkGitDir('dsh-seam-5a-plain-');
+  writeFileSync(join(nonPlugin, 'package.json'), JSON.stringify({ name: 'plain-lib', version: '1.0.0' }, null, 2));
+  git(nonPlugin, ['add', '.']);
+  git(nonPlugin, ['commit', '-m', 'init']);
+  const rPlain = mod.probeRepo(nonPlugin, ROOT_CLI, 0);
+  assert.deepEqual(rPlain.failures, []);
+  assert.equal(rPlain.row[1], 'skip');
+  assert.match(rPlain.row[2], /not a DSH plugin package/);
+});

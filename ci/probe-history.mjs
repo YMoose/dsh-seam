@@ -77,15 +77,11 @@ function dshVersionsAt(repo, ref) {
 }
 
 /** 对 worktree 跑 verify --upstream <version>，返回 { exit, surfaces }。
- *  surfaces = 失败表面集合（✖ 行去掉 (at …)/(line N) 位置后缀的归一化标题）。
- *  验证真正完成时输出必含「probes compile clean」判定行；缺失说明装配失败
- *  （--upstream 拉包 notarget / cannot fetch 等），此时抛错而非返回空集——
+ *  surfaces = 失败表面集合（`✗ [...]` 行去掉 `@ ...` 位置后缀的归一化标题）。
+ *  只有 exit 0/1 才表示验证完整执行；exit 2 或其他异常直接抛错而非返回空集——
  *  空集会让差集运算退化成假 routine（dsh-image-pathify 首轮实测的坑）。
- *  workspace 判定只用 workspacePluginDirs（读子包 package.json 的 dsh 声明，
- *  不依赖 node_modules——历史回放不装依赖，DSH 系列由 --upstream 遮蔽）；
- *  不能叠加 probe-loop 的 hasDshDeps（它只认物理 node_modules/@deepseek-ai，
- *  全新 clone 上恒 false，会把 pnpm workspace 仓打成单仓路径、根目录扫出
- *  空包集而 failUsage——agentero 首轮 check 的实测）。 */
+ *  workspace 判定只用 workspacePluginDirs（复用 locate.mjs，读子包 package.json
+ *  的 dsh 声明，不依赖 node_modules——历史回放由 --upstream 遮蔽 DSH 系列）。 */
 function verifyAt(worktree, version) {
   const recursive = workspacePluginDirs(worktree).length > 0
   const args = recursive
@@ -102,7 +98,8 @@ function verifyAt(worktree, version) {
   for (const line of output.split('\n')) {
     const trimmed = line.trimStart()
     if (!trimmed.startsWith('✗ [')) continue
-    surfaces.add(trimmed.replace(/\s*@\s*[^\n]+$/, '').trim())
+    // 只剥离行尾的 ` @ file:line` 位置后缀（前后均有空白），绝不能误截 scoped 包名 `@deepseek-ai/...`
+    surfaces.add(trimmed.replace(/\s+@\s+[^\n]+$/, '').trim())
   }
   return { exit: result.status, surfaces, output }
 }
@@ -113,7 +110,7 @@ function attachWorktree(repo, ref, dir) {
   const added = git(repo, ['worktree', 'add', '--detach', dir, ref])
   if (added.status !== 0) throw new Error(`worktree add ${ref} failed: ${String(added.stderr).trim().slice(0, 160)}`)
   if (existsSync(join(repo, 'node_modules')) && !existsSync(join(dir, 'node_modules'))) {
-    symlinkSync(join(repo, 'node_modules'), join(dir, 'node_modules'), 'dir')
+    symlinkSync(join(repo, 'node_modules'), join(dir, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir')
   }
 }
 
@@ -135,6 +132,9 @@ function runCase(repo, from, to, dshFrom, dshTo) {
         : 'incomplete'
     return { verdict, newSurfaces, fixed, details: { pAtFrom: pAtFrom.exit, pAtTo: pAtTo.exit, cAtTo: cAtTo.exit } }
   } finally {
+    // 先移除 worktree 内的 node_modules 软链/junction，避免 Windows 下 git worktree remove 异常
+    rmSync(join(workspace, 'P', 'node_modules'), { recursive: true, force: true })
+    rmSync(join(workspace, 'C', 'node_modules'), { recursive: true, force: true })
     git(repo, ['worktree', 'remove', '--force', join(workspace, 'P')], { timeout: 30_000 })
     git(repo, ['worktree', 'remove', '--force', join(workspace, 'C')], { timeout: 30_000 })
     rmSync(workspace, { recursive: true, force: true })
