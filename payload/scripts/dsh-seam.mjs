@@ -9,6 +9,7 @@ import { SCAN_SPEC, runScan } from './lib/commands/scan.mjs';
 import { VERIFY_SPEC, runVerify } from './lib/commands/verify.mjs';
 import { EXIT_OK, EXIT_UNVERIFIED, UnverifiedError, UsageError } from './lib/errors.mjs';
 import { log } from './lib/log.mjs';
+import { TOOL_VERSION } from './lib/version.mjs';
 
 /**
  * @typedef {{ spec: import('./lib/args.mjs').CommandSpec, run: (parsed: import('./lib/args.mjs').ParsedArgs) => number | Promise<number> }} CommandEntry
@@ -36,12 +37,20 @@ export async function runCli(argv) {
       process.stdout.write(USAGE + '\n');
       return EXIT_OK;
     }
+    if ((command === '--version' || command === '-v') && rest.length === 0) {
+      process.stdout.write(TOOL_VERSION + '\n');
+      return EXIT_OK;
+    }
     if (!command || command.startsWith('-')) {
       throw new UsageError('缺少子命令', { hint: `可用命令：${Object.keys(COMMANDS).join(', ')}` });
     }
     const entry = Object.hasOwn(COMMANDS, command) ? COMMANDS[command] : undefined;
     if (!entry) {
       throw new UsageError(`未知命令：${command}`, { hint: `可用命令：${Object.keys(COMMANDS).join(', ')}` });
+    }
+    if (rest.includes('--help') || rest.includes('-h')) {
+      process.stdout.write(`usage: ${entry.spec.usage ?? `dsh-seam ${command}`}\n`);
+      return EXIT_OK;
     }
     const parsed = parseArgs(command, rest, entry.spec);
     return await entry.run(parsed);

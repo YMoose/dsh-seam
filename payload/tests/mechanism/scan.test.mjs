@@ -480,8 +480,22 @@ test('缺 node_modules/@deepseek-ai 返回 2；纯 dsh 扩展插件输出 manife
   assert.equal('dsh' in snap, false);
   assert.equal(runSeamCli(['scan', '--check', '--root', pureJs]).code, 0);
 
-  // CLI 非法用法 → exit 2；--help → exit 0
+  // CLI 非法用法 → exit 2；根/子命令 --help/-h 与根 --version/-v → exit 0
   assert.equal(runSeamCli(['--help']).code, 0);
+  assert.equal(runSeamCli(['-h']).code, 0);
+  const vFlag = runSeamCli(['--version']);
+  assert.equal(vFlag.code, 0, vFlag.stderr);
+  assert.match(vFlag.stdout.trim(), /^\d+\.\d+\.\d+/);
+  assert.equal(runSeamCli(['-v']).code, 0);
+  const scanHelp = runSeamCli(['scan', '--help']);
+  assert.equal(scanHelp.code, 0, scanHelp.stderr);
+  assert.match(scanHelp.stdout, /dsh-seam scan/);
+  assert.equal(runSeamCli(['scan', '-h']).code, 0);
+  const verifyHelp = runSeamCli(['verify', '--help']);
+  assert.equal(verifyHelp.code, 0, verifyHelp.stderr);
+  assert.match(verifyHelp.stdout, /dsh-seam verify/);
+  assert.equal(runSeamCli(['verify', '-h']).code, 0);
+  assert.equal(runSeamCli(['scan', '--version']).code, 2);
   assert.equal(runSeamCli([]).code, 2);
   assert.equal(runSeamCli(['no-such-cmd']).code, 2);
   assert.equal(runSeamCli(['scan', '--unknown']).code, 2);
@@ -490,9 +504,15 @@ test('缺 node_modules/@deepseek-ai 返回 2；纯 dsh 扩展插件输出 manife
   assert.equal(runSeamCli(['scan', '--json', '--recursive']).code, 2);
   assert.equal(runSeamCli(['scan', '--implicit']).code, 2);
 
-  // 根 cli.mjs 转发（存在时）
+  // 根 cli.mjs 转发与 --version / sync --help（存在时）
   if (existsSync(ROOT_CLI)) {
     assert.equal(runSeamCli(['scan', '--check', '--root', pureJs], { bin: ROOT_CLI }).code, 0);
+    assert.equal(runSeamCli(['--version'], { bin: ROOT_CLI }).code, 0);
+    assert.equal(runSeamCli(['-v'], { bin: ROOT_CLI }).code, 0);
+    const syncHelp = runSeamCli(['sync', '--help'], { bin: ROOT_CLI });
+    assert.equal(syncHelp.code, 0, syncHelp.stderr);
+    assert.match(syncHelp.stdout, /dsh-seam sync/);
+    assert.equal(runSeamCli(['sync', '-h'], { bin: ROOT_CLI }).code, 0);
   }
 });
 

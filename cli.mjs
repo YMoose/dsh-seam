@@ -14,6 +14,7 @@ import { toPosix } from './payload/scripts/lib/locate.mjs';
 import { log } from './payload/scripts/lib/log.mjs';
 import { runProcess } from './payload/scripts/lib/npm.mjs';
 import { compareVersions, parseVersion } from './payload/scripts/lib/semver.mjs';
+import { TOOL_VERSION } from './payload/scripts/lib/version.mjs';
 
 const DEFAULT_SOURCE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REMOTE = 'https://github.com/YMoose/dsh-seam';
@@ -384,6 +385,10 @@ export async function runRootCli(argv) {
       process.stdout.write(USAGE + '\n');
       return EXIT_OK;
     }
+    if ((command === '--version' || command === '-v') && rest.length === 0) {
+      process.stdout.write(TOOL_VERSION + '\n');
+      return EXIT_OK;
+    }
     if (!command || command.startsWith('-')) {
       throw new UsageError('缺少子命令', { hint: '可用命令：scan, verify, sync' });
     }
@@ -391,6 +396,10 @@ export async function runRootCli(argv) {
       return await runPayloadCli(argv);
     }
     if (command === 'sync') {
+      if (rest.includes('--help') || rest.includes('-h')) {
+        process.stdout.write(`usage: ${SYNC_SPEC.usage}\n`);
+        return EXIT_OK;
+      }
       const parsed = parseArgs('sync', rest, SYNC_SPEC);
       return await runSync(parsed);
     }
