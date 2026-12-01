@@ -6,10 +6,12 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { UnverifiedError } from './errors.mjs';
-import { findLocalUpstreamDir } from './locate.mjs';
+import { findLocalUpstreamDir, findPackageDir } from './locate.mjs';
 import { npmPack, npmView, runProcess } from './npm.mjs';
 import { upstreamDependencies } from './package-json.mjs';
 import { compareVersions, parseVersion } from './semver.mjs';
+
+export { findPackageDir };
 
 export const PROBE_BASENAME = '__dsh_seam_probe__.mts';
 const HOST_PACKAGE = '@deepseek-ai/dsh';
@@ -34,22 +36,6 @@ const SCOPE = '@deepseek-ai';
 /** @param {string} name */
 export function isDshPackage(name) {
   return name === HOST_PACKAGE || name.startsWith(`${HOST_PACKAGE}-`);
-}
-
-/**
- * 从目录向上查找 `node_modules/<name>`（需含 package.json）；找不到返回 null。
- * @param {string} startDir
- * @param {string} name
- */
-export function findPackageDir(startDir, name) {
-  let cur = resolve(startDir);
-  while (true) {
-    const candidate = join(cur, 'node_modules', ...name.split('/'));
-    if (existsSync(join(candidate, 'package.json'))) return candidate;
-    const parent = dirname(cur);
-    if (parent === cur) return null;
-    cur = parent;
-  }
 }
 
 /**

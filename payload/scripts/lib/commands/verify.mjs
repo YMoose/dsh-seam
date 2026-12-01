@@ -15,7 +15,7 @@ import { log } from '../log.mjs';
 import { manifestAdvisory } from '../package-json.mjs';
 import { buildSiteIndex, requiredPackages, runProbe } from '../probe.mjs';
 import { discoverWorkspacePlugins, runRecursiveOnPlugins } from '../recursive.mjs';
-import { collectTestPackages, readTsconfig } from '../sources.mjs';
+import { collectLocalAmbientModules, collectTestPackages, readTsconfig } from '../sources.mjs';
 import { loadTypeScript } from '../ts-loader.mjs';
 
 /** @type {import('../args.mjs').CommandSpec} */
@@ -91,7 +91,7 @@ function printNonBlockingNotices(snap, scan, manifest) {
     }
   }
   if (scan && scan.implicit.length > 0) {
-    log.notice(`检测到 ${scan.implicit.length} 处隐含依赖（L0，需由运行时测试覆盖）：`);
+    log.notice(`检测到 ${scan.implicit.length} 处隐含依赖（需由运行时测试覆盖）：`);
     for (const item of scan.implicit) {
       log.detail(`${item.id}  (${item.file}:${item.line})`, 1);
     }
@@ -122,7 +122,7 @@ export async function runVerifyOnTarget(target, opts) {
   if (disk !== null) {
     dataMode = 'snapshot';
     snapshot = disk;
-    if (findLocalUpstreamDir(target.root)) {
+    if (findLocalUpstreamDir(target.root) || requiredPackages(snapshot).length === 0) {
       try {
         enrichmentScan = scanPlugin(target);
         siteIndex = buildSiteIndex(enrichmentScan);
@@ -147,7 +147,12 @@ export async function runVerifyOnTarget(target, opts) {
     }
   }
 
-  const extraDeclPackages = declarationFiles.length > 0 ? collectTestPackages(ts, declarationFiles) : [];
+  const ambient =
+    declarationFiles.length > 0
+      ? collectLocalAmbientModules(ts, target.root, declarationFiles, target.manifest, snapshot.upstream.packages)
+      : null;
+  const extraDeclPackages =
+    declarationFiles.length > 0 ? collectTestPackages(ts, declarationFiles, ambient?.modules) : [];
   const packages = requiredPackages(snapshot, extraDeclPackages);
   const env = await prepareEnvironment({
     root: target.root,

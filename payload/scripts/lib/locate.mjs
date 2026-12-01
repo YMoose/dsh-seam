@@ -43,6 +43,22 @@ export function findLocalUpstreamDir(startDir) {
 }
 
 /**
+ * 从目录向上查找 `node_modules/<name>`（需含 package.json）；找不到返回 null。
+ * @param {string} startDir
+ * @param {string} name
+ */
+export function findPackageDir(startDir, name) {
+  let cur = resolve(startDir);
+  while (true) {
+    const candidate = join(cur, 'node_modules', ...name.split('/'));
+    if (existsSync(join(candidate, 'package.json'))) return candidate;
+    const parent = dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+/**
  * 单包模式：目标目录必须是 DSH 插件包根目录。
  * 不是插件包时，若其 workspace 子包中存在插件包则提示 `--recursive`。
  * @param {string} dir

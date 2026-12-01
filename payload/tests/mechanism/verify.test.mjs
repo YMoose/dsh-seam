@@ -2,7 +2,7 @@
 // 单文件契约模式、--types-root、0/0 合法插件（exit 0 + 显式提示）与前置 exit 2 边界。
 
 import assert from 'node:assert/strict';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
@@ -674,4 +674,119 @@ test('verify 前置错误与退出码 2 边界：互斥参数、缺失 node_modu
     });
     assert.equal(runSeamCli(['verify', '--repo', okDir], { bin: ROOT_CLI }).code, 0);
   }
+});
+
+test('L2 本地自定义模块声明（Boundary A）：未声明未安装归入隐含依赖、不进上游包集合、内部真实引用仍由 dts-check 校验', (t) => {
+  const dir = createPluginFixture(t, {
+    files: {
+      'src/dsh-modules.d.ts': `declare module '@deepseek-ai/dsh-tools' {
+  import type { Session } from '@deepseek-ai/dsh-session';
+  export interface ToolExec { name: string; session?: Session; }
+  export function defineTool(name: string): ToolExec;
+}
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
+  export interface SlotMap {}
+}
+`,
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type { Session } from '@deepseek-ai/dsh-session';
+import { defineTool, type ToolExec } from '@deepseek-ai/dsh-tools';
+import type {} from '@deepseek-ai/dsh-client-ui-slots/client';
+
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
+  interface SlotMap { myPlugin: string; }
+}
+
+export function apply(ctx: Context, s: Session) {
+  const a: ToolExec = defineTool('a');
+  const b: ToolExec = defineTool('b');
+  console.log(a.name, b.name, s.title, ctx.sessions.get('1'));
+}
+`,
+    },
+  });
+
+  // 1. 扫描：本地自定义模块声明不进 imports / upstream.packages / augmentations / fieldPaths，且以 declare module 为单位合并为 2 条 ambient 隐含依赖（不按 2 次调用拆条）
+  const scanJson = runSeamCli(['scan', '--json', '--root', dir]);
+  assert.equal(scanJson.code, 0, scanJson.stderr);
+  const snap = JSON.parse(scanJson.stdout);
+  assert.deepEqual(snap.imports, ['@deepseek-ai/cordis', '@deepseek-ai/dsh-session']);
+  assert.deepEqual(snap.upstream.packages, ['@deepseek-ai/cordis', '@deepseek-ai/dsh-session']);
+  assert.deepEqual(snap.augmentations, []);
+  assert.equal(Object.keys(snap.fieldPaths).some((k) => k.includes('dsh-tools')), false);
+  assert.deepEqual(snap.declarationFiles, ['src/dsh-modules.d.ts']);
+
+  // 2. 零配置 verify 与单文件契约 verify 及 --types-root 跨版本 verify 均通过（exit 0），且终端提示隐含依赖
+  const vZero = runSeamCli(['verify', '--root', dir]);
+  assert.equal(vZero.code, 0, vZero.stderr + vZero.stdout);
+  assert.match(vZero.stdout, /ambient:declare module "@deepseek-ai\/dsh-tools"/);
+  assert.match(vZero.stdout, /ambient:declare module "@deepseek-ai\/dsh-client-ui-slots\/client"/);
+  assert.match(vZero.stdout, /独立 \.d\.ts 检查通过/);
+
+  assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 0);
+  const vSnap = runSeamCli(['verify', '--root', dir]);
+  assert.equal(vSnap.code, 0, vSnap.stderr + vSnap.stdout);
+
+  const nextTypes = createTypesRoot(t, { '@deepseek-ai/dsh-session': { dts: DEFAULT_SESSION_DTS } });
+  const vCross = runSeamCli(['verify', '--root', dir, '--types-root', nextTypes]);
+  assert.equal(vCross.code, 0, vCross.stderr + vCross.stdout);
+
+  // 3. scan --check --implicit 要求 defineSeamTest 覆盖每条 ambient 声明
+  mkdirSync(join(dir, 'tests'), { recursive: true });
+  writeFileSync(join(dir, 'tests', 'seam.test.ts'), `runSeamTests({ plugin: {}, tests: [] });\n`);
+  assert.equal(runSeamCli(['scan', '--check', '--implicit', '--root', dir]).code, 1);
+  writeFileSync(
+    join(dir, 'tests', 'seam.test.ts'),
+    [
+      `defineSeamTest('src/dsh-modules.d.ts#<top>:ambient:declare module "@deepseek-ai/dsh-tools"', () => {});`,
+      `defineSeamTest('src/dsh-modules.d.ts#<top>:ambient:declare module "@deepseek-ai/dsh-client-ui-slots/client"', () => {});`,
+    ].join('\n') + '\n',
+  );
+  assert.equal(runSeamCli(['scan', '--check', '--implicit', '--root', dir]).code, 0);
+
+  // 4. 独立 .d.ts 内部对真实上游包的类型引用断裂（Session 被删除）→ dts-check 仍能拦截并报 exit 1
+  const brokenTypes = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: `import type { Context } from '@deepseek-ai/cordis';\nexport interface SessionService { get(id: string): undefined; }\ndeclare module '@deepseek-ai/cordis' { interface Context { sessions: SessionService; } }\n`,
+    },
+  });
+  const vBrokenDts = runSeamCli(['verify', '--root', dir, '--types-root', brokenTypes]);
+  assert.equal(vBrokenDts.code, 1, vBrokenDts.stderr + vBrokenDts.stdout);
+  assert.match(vBrokenDts.stderr, /TS2305/);
+
+  // 5. 已有真实上游包（package.json 声明且已安装）+ 本地 .d.ts 扩展：不归入 ambient 隐含依赖，保持真实静态耦合
+  const anchoredDir = createPluginFixture(t, {
+    files: {
+      'src/local-ext.d.ts': `declare module '@deepseek-ai/dsh-session' { export interface LocalExtra { flag: boolean; } }\n`,
+      'src/index.ts': `import type { Session } from '@deepseek-ai/dsh-session';\nexport function f(s: Session) { return s.id; }\n`,
+    },
+  });
+  const anchoredSummary = runSeamCli(['scan', '--root', anchoredDir]);
+  assert.equal(anchoredSummary.code, 0, anchoredSummary.stderr);
+  assert.doesNotMatch(anchoredSummary.stdout, /:ambient:/);
+  assert.equal(runSeamCli(['verify', '--root', anchoredDir]).code, 0);
+
+  // 6. 无本地 .d.ts 兜底的悬空导入 → 仍由环境准备阶段报 exit 2（本地未安装）
+  const danglingDir = createPluginFixture(t, {
+    files: {
+      'src/index.ts': `import type { Ghost } from '@deepseek-ai/dsh-ghost';\nexport function g(x: Ghost) { void x; }\n`,
+    },
+  });
+  const vDangling = runSeamCli(['verify', '--root', danglingDir]);
+  assert.equal(vDangling.code, 2, vDangling.stderr + vDangling.stdout);
+  assert.match(vDangling.stderr, /本地未安装耦合面引用的上游包：@deepseek-ai\/dsh-ghost/);
+
+  // 7. 纯本地自定义模块声明插件（无 @deepseek-ai/* 依赖且无 node_modules/@deepseek-ai）→ scan 与 verify 均 exit 0
+  const ambientOnlyDir = createPluginFixture(t, {
+    withCordis: false,
+    upstreams: {},
+    manifest: { name: 'ambient-only-plugin', version: '1.0.0', dsh: {} },
+    files: {
+      'src/dsh-modules.d.ts': `declare module '@deepseek-ai/dsh-tools' { export function ping(): void; }\n`,
+      'src/index.ts': `import { ping } from '@deepseek-ai/dsh-tools';\nexport function run() { ping(); }\n`,
+    },
+  });
+  const rAmbOnly = runSeamCli(['verify', '--root', ambientOnlyDir]);
+  assert.equal(rAmbOnly.code, 0, rAmbOnly.stderr + rAmbOnly.stdout);
+  assert.match(rAmbOnly.stdout, /ambient:declare module "@deepseek-ai\/dsh-tools"/);
 });

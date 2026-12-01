@@ -1,10 +1,11 @@
-// 隐含依赖（L0，闭合集合）检测与 defineSeamTest 覆盖核对。
-// 只在生产 .ts（不含 .d.ts）里检测五类写法：
-//   as      —— `as` / `<T>` 断言（排除 `as const`），操作数或目标类型牵涉上游
-//   any     —— 显式 `: any` 参数/变量，其上下文类型或初值牵涉上游
-//   widen   —— `: string` / `: number` 标注的变量，初值是上游字面量联合字段
+// 隐含依赖（闭合集合）检测与 defineSeamTest 覆盖核对。
+// 检测六类写法（前五类在生产 .ts 中检测，ambient 以仓内独立 .d.ts 的单个 declare module 声明为单位）：
+//   as           —— `as` / `<T>` 断言（排除 `as const`），操作数或目标类型牵涉上游
+//   any          —— 显式 `: any` 参数/变量，其上下文类型或初值牵涉上游
+//   widen        —— `: string` / `: number` 标注的变量，初值是上游字面量联合字段
 //   unstructured —— 上游锚定接收者上经索引签名或 any 继续读属性
-//   nonnull —— 对上游锚定表达式使用 `!`
+//   nonnull      —— 对上游锚定表达式使用 `!`
+//   ambient      —— 独立 .d.ts 中无真实上游包锚定的 `@deepseek-ai/*` 本地自定义模块声明
 // ID：`相对路径#外层函数链:kind:规范化表达式文本`（不含行号；同文件重复依次加 ~2、~3）。
 
 import { createHash } from 'node:crypto';
@@ -35,10 +36,11 @@ export function normalizeText(text) {
  * @param {import('./typeref.mjs').TypeNamer} api.nameType
  * @param {(call: import('typescript').CallExpression) => { event: string, method: string } | null} api.hookInfo
  * @param {(t: import('typescript').Type) => boolean} api.isErrorType
+ * @param {readonly import('./sources.mjs').AmbientModuleDecl[]} [api.ambientDeclarations]
  * @returns {ImplicitDep[]}
  */
 export function detectImplicit(api) {
-  const { ts, checker, files, root, pathOf, nameType, hookInfo, isErrorType } = api;
+  const { ts, checker, files, root, pathOf, nameType, hookInfo, isErrorType, ambientDeclarations = [] } = api;
   const SK = ts.SyntaxKind;
   const TF = ts.TypeFlags;
 
@@ -198,6 +200,21 @@ export function detectImplicit(api) {
       ts.forEachChild(node, visit);
     };
     visit(sf);
+  }
+  /** @type {Map<string, number>} */
+  const ambientSeen = new Map();
+  for (const decl of ambientDeclarations) {
+    const text = `declare module ${JSON.stringify(decl.module)}`;
+    const base = `${decl.file}#<top>:ambient:${text}`;
+    const n = (ambientSeen.get(base) ?? 0) + 1;
+    ambientSeen.set(base, n);
+    out.push({
+      id: n === 1 ? base : `${base}~${n}`,
+      kind: 'ambient',
+      file: decl.file,
+      line: decl.line,
+      text,
+    });
   }
   return out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }

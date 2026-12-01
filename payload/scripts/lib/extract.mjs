@@ -3,7 +3,7 @@
 import { UnverifiedError } from './errors.mjs';
 import { findLocalUpstreamDir } from './locate.mjs';
 import { upstreamDependencies, manifestName } from './package-json.mjs';
-import { collectSources, collectTestPackages, isDeclarationFile, packageOfModule, relPath } from './sources.mjs';
+import { collectLocalAmbientModules, collectSources, collectTestPackages, isDeclarationFile, packageOfModule, relPath } from './sources.mjs';
 import { loadTypeScript } from './ts-loader.mjs';
 import { ANY, IDENT_RE, MODULE_RE, NAME_RE, createTypeRefConverter, isSafeLiteral, isSafeName } from './typeref.mjs';
 import { createWorldPrograms } from './worlds.mjs';
@@ -55,7 +55,8 @@ export function scanPlugin(target) {
   const { ts, source } = loadTypeScript(root);
   const sources = collectSources(ts, root);
   const manifestUp = [...upstreamDependencies(manifest).keys()].sort();
-  const hasProdUpstreamImport = sources.production.some((f) => collectTestPackages(ts, [f]).length > 0);
+  const ambient = collectLocalAmbientModules(ts, root, sources.declarationFiles, manifest);
+  const hasProdUpstreamImport = sources.production.some((f) => collectTestPackages(ts, [f], ambient.modules).length > 0);
   if ((manifestUp.length > 0 || hasProdUpstreamImport) && !findLocalUpstreamDir(root)) {
     throw new UnverifiedError('未找到本地 @deepseek-ai/* 依赖目录（node_modules/@deepseek-ai）', {
       hint: '请先在插件仓或工作区根目录安装依赖后再扫描',
@@ -63,7 +64,7 @@ export function scanPlugin(target) {
   }
   const options = compilerOptionsFor(ts, sources.options, sources.tsconfigPath !== null);
   const { real, nullable, host } = createWorldPrograms(ts, sources.production, options);
-  const analyzer = createAnalyzer(ts, real, nullable, host, options, root, sources.production);
+  const analyzer = createAnalyzer(ts, real, nullable, host, options, root, sources.production, ambient);
   const result = analyzer.run();
   return {
     root,
@@ -121,8 +122,9 @@ function compilerOptionsFor(ts, base, hasTsconfig) {
  * @param {import('typescript').CompilerOptions} options
  * @param {string} root
  * @param {string[]} productionFiles
+ * @param {{ decls: import('./sources.mjs').AmbientModuleDecl[], modules: Set<string> }} ambient
  */
-function createAnalyzer(ts, real, nullable, host, options, root, productionFiles) {
+function createAnalyzer(ts, real, nullable, host, options, root, productionFiles, ambient) {
   const checker = real.getTypeChecker();
   const nChecker = nullable.getTypeChecker();
   const SK = ts.SyntaxKind;
@@ -164,7 +166,7 @@ function createAnalyzer(ts, real, nullable, host, options, root, productionFiles
       else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) spec = /** @type {import('typescript').Expression} */ (node.argument.literal);
       else if (ts.isCallExpression(node) && node.expression.kind === SK.ImportKeyword) spec = node.arguments[0];
       if (spec && ts.isStringLiteralLike(spec) && spec.text.startsWith('@deepseek-ai/') && MODULE_RE.test(spec.text)) {
-        if (!importUsages.has(spec.text)) importUsages.set(spec.text, { from: sf, usage: spec });
+        if (!ambient.modules.has(spec.text) && !importUsages.has(spec.text)) importUsages.set(spec.text, { from: sf, usage: spec });
       }
       ts.forEachChild(node, visit);
     };
@@ -183,7 +185,7 @@ function createAnalyzer(ts, real, nullable, host, options, root, productionFiles
     }
   };
   const anchorFile = files[0];
-  const cordisSym = anchorFile ? moduleSymbolOf(CORDIS, anchorFile) : undefined;
+  const cordisSym = !ambient.modules.has(CORDIS) && anchorFile ? moduleSymbolOf(CORDIS, anchorFile) : undefined;
   addModule(CORDIS, cordisSym);
   for (const name of imports) {
     const u = /** @type {{ from: import('typescript').SourceFile, usage: import('typescript').StringLiteralLike }} */ (importUsages.get(name));
@@ -950,7 +952,7 @@ function createAnalyzer(ts, real, nullable, host, options, root, productionFiles
     for (const stmt of sf.statements) {
       if (!ts.isModuleDeclaration(stmt) || !ts.isStringLiteral(stmt.name)) continue;
       const moduleName = stmt.name.text;
-      if (!MODULE_RE.test(moduleName) || !stmt.body || !ts.isModuleBlock(stmt.body)) continue;
+      if (!MODULE_RE.test(moduleName) || ambient.modules.has(moduleName) || !stmt.body || !ts.isModuleBlock(stmt.body)) continue;
       for (const decl of stmt.body.statements) {
         if (!ts.isInterfaceDeclaration(decl) || !IDENT_RE.test(decl.name.text)) continue;
         /** @type {AugmentationMember[]} */
@@ -1070,6 +1072,7 @@ function createAnalyzer(ts, real, nullable, host, options, root, productionFiles
       nameType,
       hookInfo,
       isErrorType,
+      ambientDeclarations: ambient.decls,
     });
 
     /** @type {Set<string>} */

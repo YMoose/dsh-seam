@@ -3,9 +3,12 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { UnverifiedError } from './errors.mjs';
-import { toPosix } from './locate.mjs';
+import { findPackageDir, toPosix } from './locate.mjs';
+import { upstreamDependencies } from './package-json.mjs';
+import { MODULE_RE } from './typeref.mjs';
 
 /** @typedef {typeof import('typescript')} TS */
+/** @typedef {{ module: string, pkg: string, file: string, line: number }} AmbientModuleDecl */
 
 const TS_EXT = ['.ts', '.tsx', '.mts', '.cts'];
 const TEST_EXT = [...TS_EXT, '.js', '.jsx', '.mjs', '.cjs'];
@@ -135,17 +138,79 @@ export function collectSources(ts, root) {
 }
 
 /**
- * 测试文件中导入的 `@deepseek-ai/*` 包名（去掉子路径）。
+ * 判断独立 `.d.ts` 是否为外部模块文件（含顶层 import/export 时，`declare module` 是模块增强而非环境模块声明）。
+ * @param {TS} ts
+ * @param {import('typescript').SourceFile} sf
+ */
+function isExternalModuleFile(ts, sf) {
+  for (const stmt of sf.statements) {
+    if (
+      ts.isImportDeclaration(stmt) ||
+      ts.isImportEqualsDeclaration(stmt) ||
+      ts.isExportDeclaration(stmt) ||
+      ts.isExportAssignment(stmt)
+    ) {
+      return true;
+    }
+    if (ts.canHaveModifiers(stmt) && (ts.getModifiers(stmt) ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 提取仓内独立 `.d.ts` 中的无真实上游锚定本地自定义 `@deepseek-ai/*` 模块声明：
+ * 仅当目标包既未在 `package.json` 依赖段声明、也未在本地 `node_modules` 安装（且不在已知真实上游包集合中）时归入。
+ * @param {TS} ts
+ * @param {string} root
+ * @param {string[]} declarationFiles 绝对路径
+ * @param {import('./package-json.mjs').Manifest} manifest
+ * @param {readonly string[]} [knownUpstreamPackages]
+ * @returns {{ decls: AmbientModuleDecl[], modules: Set<string> }}
+ */
+export function collectLocalAmbientModules(ts, root, declarationFiles, manifest, knownUpstreamPackages = []) {
+  const manifestUp = upstreamDependencies(manifest);
+  const knownSet = new Set(knownUpstreamPackages);
+  /** @type {AmbientModuleDecl[]} */
+  const decls = [];
+  /** @type {Set<string>} */
+  const modules = new Set();
+
+  for (const file of declarationFiles) {
+    const sf = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+    if (isExternalModuleFile(ts, sf)) continue;
+    const rel = relPath(root, file);
+    for (const stmt of sf.statements) {
+      if (!ts.isModuleDeclaration(stmt) || !ts.isStringLiteral(stmt.name)) continue;
+      const moduleName = stmt.name.text;
+      if (!MODULE_RE.test(moduleName)) continue;
+      const pkg = packageOfModule(moduleName);
+      if (!pkg) continue;
+      if (manifestUp.has(pkg) || knownSet.has(pkg) || findPackageDir(root, pkg) !== null) continue;
+      const line = sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1;
+      decls.push({ module: moduleName, pkg, file: rel, line });
+      modules.add(moduleName);
+    }
+  }
+
+  return { decls, modules };
+}
+
+/**
+ * 文件中导入的 `@deepseek-ai/*` 包名（去掉子路径；可选排除本地自定义模块说明符）。
  * @param {TS} ts
  * @param {string[]} files
+ * @param {ReadonlySet<string>} [excludedModules]
  * @returns {string[]}
  */
-export function collectTestPackages(ts, files) {
+export function collectTestPackages(ts, files, excludedModules) {
   /** @type {Set<string>} */
   const out = new Set();
   for (const file of files) {
     const info = ts.preProcessFile(readFileSync(file, 'utf8'), true, true);
     for (const ref of info.importedFiles) {
+      if (excludedModules?.has(ref.fileName)) continue;
       const pkg = packageOfModule(ref.fileName);
       if (pkg) out.add(pkg);
     }

@@ -92,7 +92,7 @@ function printNotices(snap, scan, manifest) {
     }
   }
   if (scan.implicit.length > 0) {
-    log.notice(`检测到 ${scan.implicit.length} 处隐含依赖（L0，需由运行时测试覆盖）：`);
+    log.notice(`检测到 ${scan.implicit.length} 处隐含依赖（需由运行时测试覆盖）：`);
     for (const item of scan.implicit) {
       log.detail(`${item.id}  (${item.file}:${item.line})`, 1);
     }
