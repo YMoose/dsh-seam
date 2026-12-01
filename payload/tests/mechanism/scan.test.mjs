@@ -537,3 +537,48 @@ export function apply(ctx: Context) {
   writeFileSync(join(dir, 'tsconfig.json'), '{ broken tsconfig');
   assert.equal(runSeamCli(['scan', '--root', dir]).code, 2);
 });
+
+test('TypeRef 转换防循环递归与超深嵌套：本地自引用 JsonValue、递归数组、递归泛型与 15 层嵌套数组均安全收敛', (t) => {
+  const dir = createPluginFixture(t, {
+    upstreams: {
+      '@deepseek-ai/dsh-session': {
+        dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Box<T> { value: T; }
+export interface SessionService {
+  send(payload: unknown): void;
+  sendBox<T>(payload: Box<T>): void;
+}
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: SessionService; }
+}
+`,
+      },
+    },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type { Box } from '@deepseek-ai/dsh-session';
+
+type LocalJsonValue = string | number | boolean | null | LocalJsonValue[] | { [key: string]: LocalJsonValue };
+type LocalRecArr = string | LocalRecArr[];
+type LocalDeepBox = Box<LocalDeepBox>;
+type LocalDeepArr = string[][][][][][][][][][][][][][][];
+
+export function apply(ctx: Context, j: LocalJsonValue, r: LocalRecArr, b: LocalDeepBox, d: LocalDeepArr) {
+  ctx.sessions.send(j);
+  ctx.sessions.send(r);
+  ctx.sessions.sendBox(b);
+  ctx.sessions.send(d);
+}
+`,
+    },
+  });
+
+  const scan = scanPlugin(locatePlugin(dir));
+  const snap = buildSnapshot(scan);
+  const ctxPaths = snap.fieldPaths['type:@deepseek-ai/cordis:Context']?.paths ?? [];
+  assert.ok(ctxPaths.length >= 2);
+  // 通过 CLI write + verify 确认合成的 TypeRef 全部满足 checkTypeRef 深度限制且可编译通过
+  assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 0);
+  const v = runSeamCli(['verify', '--root', dir]);
+  assert.equal(v.code, 0, v.stderr);
+});

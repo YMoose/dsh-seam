@@ -22,6 +22,7 @@ export const PRIM_NAMES = /** @type {const} */ ([
   'string', 'number', 'boolean', 'bigint', 'symbol', 'undefined', 'null', 'void', 'unknown', 'any', 'never', 'object',
 ]);
 export const MAX_OBJ_DEPTH = 3;
+export const MAX_TYPEREF_DEPTH = 10;
 export const MAX_OBJ_PROPS = 20;
 const MAX_LITERAL = 200;
 
@@ -54,13 +55,17 @@ export function isSafeName(n) {
  */
 export function createTypeRefConverter(ts, checker, namer) {
   const F = ts.TypeFlags;
+  /** @type {Set<import('typescript').Type>} */
+  const visiting = new Set();
 
   /**
    * @param {import('typescript').Type} type
    * @param {number} depth
+   * @param {number} objDepth
    * @returns {TypeRef}
    */
-  function convert(type, depth) {
+  function convert(type, depth, objDepth) {
+    if (depth >= MAX_TYPEREF_DEPTH) return ANY;
     const f = type.flags;
     if (f & F.Any) return ANY;
     if (f & F.Unknown) return prim('unknown');
@@ -68,54 +73,64 @@ export function createTypeRefConverter(ts, checker, namer) {
     if (f & F.Void) return prim('void');
     if (f & F.Undefined) return prim('undefined');
     if (f & F.Null) return prim('null');
-    if (f & F.EnumLiteral || f & F.Enum) {
+    if (visiting.has(type)) return ANY;
+    visiting.add(type);
+    try {
+      if (f & F.EnumLiteral || f & F.Enum) {
+        const named = namer(type);
+        return named ? refOf(named, depth, objDepth) : ANY;
+      }
+      if (f & F.StringLiteral || f & F.NumberLiteral) {
+        const v = /** @type {import('typescript').LiteralType} */ (type).value;
+        return isSafeLiteral(v) ? { k: 'lit', v: /** @type {string | number} */ (v) } : f & F.StringLiteral ? prim('string') : prim('number');
+      }
+      if (f & F.BooleanLiteral) return { k: 'lit', v: /** @type {{ intrinsicName?: string }} */ (type).intrinsicName === 'true' };
+      if (f & F.Boolean) return prim('boolean');
+      if (f & F.String) return prim('string');
+      if (f & F.Number) return prim('number');
+      if (f & F.BigInt || f & F.BigIntLiteral) return prim('bigint');
+      if (f & F.ESSymbolLike) return prim('symbol');
+      if (f & F.NonPrimitive) return prim('object');
       const named = namer(type);
-      return named ? refOf(named, depth) : ANY;
-    }
-    if (f & F.StringLiteral || f & F.NumberLiteral) {
-      const v = /** @type {import('typescript').LiteralType} */ (type).value;
-      return isSafeLiteral(v) ? { k: 'lit', v: /** @type {string | number} */ (v) } : f & F.StringLiteral ? prim('string') : prim('number');
-    }
-    if (f & F.BooleanLiteral) return { k: 'lit', v: /** @type {{ intrinsicName?: string }} */ (type).intrinsicName === 'true' };
-    if (f & F.Boolean) return prim('boolean');
-    if (f & F.String) return prim('string');
-    if (f & F.Number) return prim('number');
-    if (f & F.BigInt || f & F.BigIntLiteral) return prim('bigint');
-    if (f & F.ESSymbolLike) return prim('symbol');
-    if (f & F.NonPrimitive) return prim('object');
-    const named = namer(type);
-    if (named) return refOf(named, depth);
-    if (type.isUnion()) return unionOf(type.types.map((t) => convert(t, depth)));
-    if (f & F.Intersection) return ANY;
-    if (f & F.Object) {
-      if (isArray(type)) {
-        const [elem] = checker.getTypeArguments(/** @type {import('typescript').TypeReference} */ (type));
-        return { k: 'arr', e: elem ? convert(elem, depth + 1) : ANY };
-      }
-      if (depth >= MAX_OBJ_DEPTH) return ANY;
-      const calls = checker.getSignaturesOfType(type, ts.SignatureKind.Call);
-      const ctors = checker.getSignaturesOfType(type, ts.SignatureKind.Construct);
-      const props = checker.getPropertiesOfType(type);
-      const indexes = checker.getIndexInfosOfType(type);
-      if (ctors.length > 0 || indexes.length > 0) return ANY;
-      if (calls.length === 1 && props.length === 0) return fnOf(calls[0], depth);
-      if (calls.length === 0 && props.length <= MAX_OBJ_PROPS) {
-        if (type.getSymbol()?.flags && !(/** @type {import('typescript').ObjectType} */ (type).objectFlags & ts.ObjectFlags.Anonymous) && !(/** @type {import('typescript').ObjectType} */ (type).objectFlags & ts.ObjectFlags.ObjectLiteral)) {
-          // 具名但不可按上游导出名命名的对象类型（插件本地 interface 等）：不展开
-          return ANY;
+      if (named) return refOf(named, depth, objDepth);
+      if (type.isUnion()) return unionOf(type.types.map((t) => convert(t, depth + 1, objDepth)));
+      if (f & F.Intersection) return ANY;
+      if (f & F.Object) {
+        if (isArray(type)) {
+          const [elem] = checker.getTypeArguments(/** @type {import('typescript').TypeReference} */ (type));
+          return { k: 'arr', e: elem ? convert(elem, depth + 1, objDepth + 1) : ANY };
         }
-        /** @type {{ n: string, o?: true, t: TypeRef }[]} */
-        const p = [];
-        for (const sym of props) {
-          if (!isSafeName(sym.name)) return ANY;
-          const t = convert(checker.getTypeOfSymbol(sym), depth + 1);
-          p.push(sym.flags & ts.SymbolFlags.Optional ? { n: sym.name, o: true, t } : { n: sym.name, t });
+        if (objDepth >= MAX_OBJ_DEPTH) return ANY;
+        const calls = checker.getSignaturesOfType(type, ts.SignatureKind.Call);
+        const ctors = checker.getSignaturesOfType(type, ts.SignatureKind.Construct);
+        const props = checker.getPropertiesOfType(type);
+        const indexes = checker.getIndexInfosOfType(type);
+        if (ctors.length > 0 || indexes.length > 0) return ANY;
+        if (calls.length === 1 && props.length === 0) return fnOf(calls[0], depth, objDepth);
+        if (calls.length === 0 && props.length <= MAX_OBJ_PROPS) {
+          if (
+            type.getSymbol()?.flags &&
+            !(/** @type {import('typescript').ObjectType} */ (type).objectFlags & ts.ObjectFlags.Anonymous) &&
+            !(/** @type {import('typescript').ObjectType} */ (type).objectFlags & ts.ObjectFlags.ObjectLiteral)
+          ) {
+            // 具名但不可按上游导出名命名的对象类型（插件本地 interface 等）：不展开
+            return ANY;
+          }
+          /** @type {{ n: string, o?: true, t: TypeRef }[]} */
+          const p = [];
+          for (const sym of props) {
+            if (!isSafeName(sym.name)) return ANY;
+            const t = convert(checker.getTypeOfSymbol(sym), depth + 1, objDepth + 1);
+            p.push(sym.flags & ts.SymbolFlags.Optional ? { n: sym.name, o: true, t } : { n: sym.name, t });
+          }
+          p.sort((a, b) => (a.n < b.n ? -1 : a.n > b.n ? 1 : 0));
+          return { k: 'obj', p };
         }
-        p.sort((a, b) => (a.n < b.n ? -1 : a.n > b.n ? 1 : 0));
-        return { k: 'obj', p };
       }
+      return ANY;
+    } finally {
+      visiting.delete(type);
     }
-    return ANY;
   }
 
   /** @param {import('typescript').Type} type */
@@ -129,33 +144,35 @@ export function createTypeRefConverter(ts, checker, namer) {
   /**
    * @param {{ module: string, name: string, args: import('typescript').Type[] }} named
    * @param {number} depth
+   * @param {number} objDepth
    * @returns {TypeRef}
    */
-  function refOf(named, depth) {
+  function refOf(named, depth, objDepth) {
     if (!MODULE_RE.test(named.module) || !IDENT_RE.test(named.name)) return ANY;
     if (named.args.length === 0) return { k: 'ref', m: named.module, n: named.name };
-    return { k: 'ref', m: named.module, n: named.name, a: named.args.map((t) => convert(t, depth + 1)) };
+    return { k: 'ref', m: named.module, n: named.name, a: named.args.map((t) => convert(t, depth + 1, objDepth + 1)) };
   }
 
   /**
    * @param {import('typescript').Signature} sig
    * @param {number} depth
+   * @param {number} objDepth
    * @returns {TypeRef}
    */
-  function fnOf(sig, depth) {
+  function fnOf(sig, depth, objDepth) {
     /** @type {TypeRef[]} */
     const p = [];
     for (const param of sig.getParameters()) {
       const decl = param.valueDeclaration;
       if (decl && ts.isParameter(decl) && decl.dotDotDotToken) return ANY;
-      p.push(convert(checker.getTypeOfSymbol(param), depth + 1));
+      p.push(convert(checker.getTypeOfSymbol(param), depth + 1, objDepth + 1));
     }
-    return { k: 'fn', n: p.length, p, r: convert(checker.getReturnTypeOfSignature(sig), depth + 1) };
+    return { k: 'fn', n: p.length, p, r: convert(checker.getReturnTypeOfSignature(sig), depth + 1, objDepth + 1) };
   }
 
   return {
     /** @param {import('typescript').Type} type */
-    toTypeRef: (type) => convert(type, 0),
+    toTypeRef: (type) => convert(type, 0, 0),
   };
 }
 
