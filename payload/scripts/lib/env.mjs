@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { UnverifiedError } from './errors.mjs';
 import { findLocalUpstreamDir, findPackageDir } from './locate.mjs';
-import { npmPack, npmView, runProcess } from './npm.mjs';
+import { killActiveProcesses, npmPack, npmView, runProcess } from './npm.mjs';
 import { upstreamDependencies } from './package-json.mjs';
 import { compareVersions, parseVersion } from './semver.mjs';
 
@@ -33,10 +33,12 @@ function cleanupActiveTempDirs() {
 }
 
 const onSigInt = () => {
+  killActiveProcesses();
   cleanupActiveTempDirs();
   process.exit(130);
 };
 const onSigTerm = () => {
+  killActiveProcesses();
   cleanupActiveTempDirs();
   process.exit(143);
 };
@@ -79,7 +81,7 @@ function createManagedTempDir(prefix) {
  * @property {EnvPackage[]} packages 目标依赖树中参与验证的上游包
  * @property {string[]} missingUpstreamPackages `--upstream` 目标版本中不存在且被静态耦合面直接引用的 dsh 子包（判 exit 1）
  * @property {string[]} notices
- * @property {() => void} dispose 清理临时目录（幂等）
+ * @property {() => void | Promise<void>} dispose 清理临时目录（幂等）
  */
 
 /** @param {string} name */
@@ -246,15 +248,19 @@ export async function resolveHostVersion(spec) {
  * @param {string} tarball
  * @param {string} workDir 解压用临时目录
  * @param {string} dest 包目录最终位置
+ * @param {{ signal?: AbortSignal }} [options]
  */
-async function extractPackage(tarball, workDir, dest) {
+async function extractPackage(tarball, workDir, dest, options = {}) {
+  if (options.signal?.aborted) throw new UnverifiedError('解压已取消');
   mkdirSync(workDir, { recursive: true });
-  const r = await runProcess('tar', ['-xzf', tarball, '-C', workDir]);
+  const r = await runProcess('tar', ['-xzf', tarball, '-C', workDir], { signal: options.signal });
+  if (options.signal?.aborted) throw new UnverifiedError('解压已取消');
   if (r.code !== 0) {
     throw new UnverifiedError(`解压 ${basename(tarball)} 失败：${(r.stderr || r.stdout).trim() || `exit ${r.code}`}`);
   }
   const pkgDir = join(workDir, 'package');
   if (!existsSync(join(pkgDir, 'package.json'))) throw new UnverifiedError(`压缩包 ${basename(tarball)} 中缺少 package/package.json`);
+  if (options.signal?.aborted) throw new UnverifiedError('解压已取消');
   mkdirSync(dirname(dest), { recursive: true });
   renameSync(pkgDir, dest);
 }
@@ -396,12 +402,15 @@ function prepareTypesRoot(opts) {
 /**
  * 懒查询目标宿主 `@deepseek-ai/dsh@<hostVersion>` 的 manifest 中显式声明的子包版本。
  * @param {string} hostVersion
+ * @param {{ signal?: AbortSignal }} [options]
  * @returns {Promise<Map<string, string>>}
  */
-async function fetchHostManifestDeps(hostVersion) {
+async function fetchHostManifestDeps(hostVersion, options = {}) {
   /** @type {Map<string, string>} */
   const out = new Map();
-  const r = await npmView(`${HOST_PACKAGE}@${hostVersion}`, ['dependencies', 'peerDependencies', 'optionalDependencies']);
+  const r = await npmView(`${HOST_PACKAGE}@${hostVersion}`, ['dependencies', 'peerDependencies', 'optionalDependencies'], {
+    signal: options.signal,
+  });
   if (!r.found || !r.data || typeof r.data !== 'object' || Array.isArray(r.data)) return out;
   const obj = /** @type {Record<string, unknown>} */ (r.data);
   // 若仅有一个依赖段存在，npm view 可能直接返回该段；否则返回 { dependencies, peerDependencies, optionalDependencies }
@@ -419,22 +428,39 @@ async function fetchHostManifestDeps(hostVersion) {
  *   hostVersion: string,
  *   getHostManifestDeps: () => Promise<Map<string, string>>,
  *   fetchPackage: (pkgSpec: string) => Promise<CachedUpstreamPkg | null>,
- *   dispose: () => void,
+ *   dispose: () => Promise<void>,
  * }} UpstreamCache
  */
 
 /**
- * 创建 `--upstream` 共享缓存（按 `name@spec` 去重拉取与解压、限制并发度、隔离每次 pack 目录防文件名碰撞，并在退出/中断时自动清理）。
+ * 创建 `--upstream` 共享缓存（按 `name@spec` 去重拉取与解压、限制并发度、隔离每次 pack 目录防文件名碰撞，并在释放/中断时中止在途任务后清理）。
  * @param {string} hostVersion
  * @returns {UpstreamCache}
  */
 export function createUpstreamCache(hostVersion) {
-  const { dir: cacheRoot, dispose } = createManagedTempDir('dsh-seam-cache-');
+  const { dir: cacheRoot, dispose: disposeDir } = createManagedTempDir('dsh-seam-cache-');
   const tarDir = join(cacheRoot, 'tarballs');
   const pkgsDir = join(cacheRoot, 'packages');
   const extractDir = join(cacheRoot, 'extract');
   mkdirSync(tarDir, { recursive: true });
   mkdirSync(pkgsDir, { recursive: true });
+
+  const ac = new AbortController();
+  let disposed = false;
+  /** @type {Promise<void> | null} */
+  let disposePromise = null;
+  /** @type {Set<Promise<unknown>>} */
+  const inFlight = new Set();
+
+  /** @param {Promise<unknown>} p */
+  const track = (p) => {
+    inFlight.add(p);
+    // 吞掉已被外层 Promise.all 提前抛弃的在途任务 rejection，避免触发 unhandledRejection
+    p.then(
+      () => {},
+      () => {},
+    ).finally(() => inFlight.delete(p));
+  };
 
   /** @type {Promise<Map<string, string>> | null} */
   let hostManifestDepsPromise = null;
@@ -451,9 +477,11 @@ export function createUpstreamCache(hostVersion) {
    * @returns {Promise<T>}
    */
   const runLimited = async (task) => {
+    if (disposed) throw new UnverifiedError('上游缓存已释放');
     if (active >= UPSTREAM_CONCURRENCY) {
       await new Promise((res) => waiters.push(() => res(undefined)));
     }
+    if (disposed) throw new UnverifiedError('上游缓存已释放');
     active++;
     try {
       return await task();
@@ -469,13 +497,16 @@ export function createUpstreamCache(hostVersion) {
     const existing = entries.get(pkgSpec);
     if (existing) return existing;
     const p = runLimited(async () => {
+      if (disposed) throw new UnverifiedError('上游缓存已释放');
       const id = String(seq++);
       const workTarDir = join(tarDir, id);
       mkdirSync(workTarDir, { recursive: true });
-      const tarball = await npmPack(pkgSpec, workTarDir);
+      const tarball = await npmPack(pkgSpec, workTarDir, { signal: ac.signal });
+      if (disposed) throw new UnverifiedError('上游缓存已释放');
       if (!tarball) return null;
       const dest = join(pkgsDir, id);
-      await extractPackage(tarball, join(extractDir, id), dest);
+      await extractPackage(tarball, join(extractDir, id), dest, { signal: ac.signal });
+      if (disposed) throw new UnverifiedError('上游缓存已释放');
       const manifest = readPackageManifest(dest);
       return {
         dir: dest,
@@ -483,15 +514,31 @@ export function createUpstreamCache(hostVersion) {
         deps: manifest ? dshDependencies(manifest) : new Map(),
       };
     });
+    track(p);
     entries.set(pkgSpec, p);
     return p;
   };
 
   const getHostManifestDeps = () => {
     if (hostManifestDepsPromise === null) {
-      hostManifestDepsPromise = fetchHostManifestDeps(hostVersion);
+      hostManifestDepsPromise = fetchHostManifestDeps(hostVersion, { signal: ac.signal });
+      track(hostManifestDepsPromise);
     }
     return hostManifestDepsPromise;
+  };
+
+  const dispose = () => {
+    if (disposePromise) return disposePromise;
+    disposed = true;
+    ac.abort();
+    while (waiters.length > 0) waiters.shift()?.();
+    disposePromise = (async () => {
+      if (inFlight.size > 0) {
+        await Promise.allSettled([...inFlight]);
+      }
+      disposeDir();
+    })();
+    return disposePromise;
   };
 
   return { hostVersion, getHostManifestDeps, fetchPackage, dispose };
@@ -515,9 +562,9 @@ async function prepareUpstream(opts) {
   const ownedCache = opts.upstreamCache ? null : createUpstreamCache(hostVersion);
   const cache = opts.upstreamCache ?? /** @type {UpstreamCache} */ (ownedCache);
   const { dir: tmp, dispose: disposeTmp } = createManagedTempDir('dsh-seam-env-');
-  const dispose = () => {
+  const dispose = async () => {
     disposeTmp();
-    ownedCache?.dispose();
+    await ownedCache?.dispose();
   };
   try {
     const nm = join(tmp, 'node_modules');
@@ -628,7 +675,7 @@ async function prepareUpstream(opts) {
       dispose,
     };
   } catch (err) {
-    dispose();
+    await dispose();
     throw err;
   }
 }

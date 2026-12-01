@@ -231,7 +231,7 @@ export async function runVerifyOnTarget(target, opts) {
     printNonBlockingNotices(snapshot, enrichmentScan, target.manifest);
     return EXIT_OK;
   } finally {
-    env.dispose();
+    await env.dispose();
   }
 }
 
@@ -253,7 +253,7 @@ export async function runVerify(parsed) {
         runVerifyOnTarget(target, { upstream, resolvedHostVersion, upstreamCache, typesRoot }),
       );
     } finally {
-      upstreamCache?.dispose();
+      await upstreamCache?.dispose();
     }
   }
   const target = locatePlugin(dir);

@@ -165,7 +165,7 @@ export function buildFakeTarball(workDir, pkgName, spec, outTarball) {
  * @param {{ after: (fn: () => void) => void }} t
  * @param {{
  *   views?: Record<string, { status: number, stdout?: string, stderr?: string }>,
- *   packs?: Record<string, string>,
+ *   packs?: Record<string, string | { tarball?: string, status?: number, stderr?: string, delayMs?: number }>,
  *   logFile?: string,
  * }} config
  * @returns {string} 可置于 PATH 最前的 binDir
@@ -181,7 +181,7 @@ export function createFakeNpmBin(t, config) {
   const implPath = join(work, 'npm-shim.mjs');
   writeFileSync(
     implPath,
-    `import { appendFileSync, copyFileSync, readFileSync } from 'node:fs';
+    `import { appendFileSync, copyFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 const cfg = JSON.parse(readFileSync(${JSON.stringify(cfgPath)}, 'utf8'));
 const args = process.argv.slice(2);
@@ -203,12 +203,27 @@ if (cmd === 'pack') {
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--pack-destination' && args[i + 1]) dest = args[i + 1];
   }
-  const tarSrc = cfg.packs?.[spec];
-  if (tarSrc) {
-    const file = basename(tarSrc);
-    copyFileSync(tarSrc, join(dest, file));
+  const entry = cfg.packs?.[spec];
+  if (typeof entry === 'string') {
+    const file = basename(entry);
+    mkdirSync(dest, { recursive: true });
+    copyFileSync(entry, join(dest, file));
     process.stdout.write(JSON.stringify([{ filename: file }]) + '\\n');
     process.exit(0);
+  }
+  if (entry && typeof entry === 'object') {
+    if (entry.delayMs > 0) await new Promise((r) => setTimeout(r, entry.delayMs));
+    if (entry.status !== undefined && entry.status !== 0) {
+      if (entry.stderr) process.stderr.write(entry.stderr);
+      process.exit(entry.status);
+    }
+    if (entry.tarball) {
+      const file = basename(entry.tarball);
+      mkdirSync(dest, { recursive: true });
+      copyFileSync(entry.tarball, join(dest, file));
+      process.stdout.write(JSON.stringify([{ filename: file }]) + '\\n');
+      process.exit(0);
+    }
   }
   process.stderr.write('npm error code ETARGET\\n');
   process.exit(1);

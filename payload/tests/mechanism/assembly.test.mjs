@@ -651,3 +651,61 @@ export function apply(ctx: Context) {
   assert.equal(packLines.filter((l) => l === 'pack @deepseek-ai/dsh-brand@0.3.0-rc.1').length, 1, '传递依赖 dsh-brand 应跨子包只 pack 一次');
   assert.deepEqual(readdirSync(envTmp), [], '所有临时环境目录与缓存目录必须清理干净');
 });
+
+test('verify --upstream 并发拉取首个失败时立即中止在途任务，不拖住进程且零缓存目录残留', (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'dsh-seam-abort-cache-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+
+  const tarStore = join(work, 'tars');
+  mkdirSync(tarStore, { recursive: true });
+  const sessionTar = join(tarStore, 'dsh-session-0.3.0-rc.1.tgz');
+  buildFakeTarball(work, '@deepseek-ai/dsh-session', { version: '0.3.0-rc.1', dts: DEFAULT_SESSION_DTS }, sessionTar);
+
+  const dir = createPluginFixture(t, {
+    manifest: {
+      name: 'concurrent-abort-plugin',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: {
+        '@deepseek-ai/dsh-brand': '0.2.2-rc.5',
+        '@deepseek-ai/dsh-session': '0.2.2-rc.5',
+      },
+    },
+    upstreams: {
+      '@deepseek-ai/dsh-brand': { version: '0.2.2-rc.5', dts: `export interface Brand { name: string; }\n` },
+      '@deepseek-ai/dsh-session': { version: '0.2.2-rc.5', dts: DEFAULT_SESSION_DTS },
+    },
+    files: {
+      'src/index.ts': `import type {} from '@deepseek-ai/dsh-session';
+import type { Brand } from '@deepseek-ai/dsh-brand';
+export const b: Brand = { name: 'x' };
+`,
+    },
+  });
+
+  const binDir = createFakeNpmBin(t, {
+    views: { '@deepseek-ai/dsh@0.3.0-rc.1': { status: 0, stdout: '"0.3.0-rc.1"\n' } },
+    packs: {
+      '@deepseek-ai/dsh-brand@0.3.0-rc.1': { status: 1, stderr: 'npm error code ECONNRESET\n' },
+      '@deepseek-ai/dsh-session@0.3.0-rc.1': { tarball: sessionTar, delayMs: 3000 },
+    },
+  });
+  const envTmp = join(work, 'iso-tmp');
+  mkdirSync(envTmp, { recursive: true });
+  const env = {
+    PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
+    TMPDIR: envTmp,
+    TMP: envTmp,
+    TEMP: envTmp,
+  };
+
+  const startedAt = Date.now();
+  const r = runSeamCli(['verify', '--root', dir, '--upstream', '0.3.0-rc.1'], { env });
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(r.code, 2, r.stderr + r.stdout);
+  assert.match(r.stderr, /ECONNRESET/);
+  assert.ok(elapsedMs < 2500, `首个失败后应立即中止在途任务，实际耗时 ${elapsedMs}ms`);
+  assert.deepEqual(readdirSync(envTmp), [], '在途任务中止后隔离 TMPDIR 必须零残留');
+});
