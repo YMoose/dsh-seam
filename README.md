@@ -21,7 +21,7 @@ i 包：my-plugin（数据：内存扫描；环境：本地 node_modules；TypeS
 
 ---
 
-> 输出标注释义：`!` 指按职责边界披露的非阻断信息（如 `Context` 未声明属性、L0 隐含依赖、manifest 声明面或 `0/0` 提示）；`✗` 指被报告的阻断问题（上例为未受空值保护的字段被上游改为可空）。
+> 输出标注释义：`!` 指按职责边界披露的非阻断信息（如 `Context` 未声明属性、隐含依赖、manifest 声明面或 `0/0` 提示）；`✗` 指被报告的阻断问题（上例为未受空值保护的字段被上游改为可空）。
 
 ## 目录
 
@@ -59,7 +59,7 @@ usage: dsh-seam <command> [options]
 
 | 使用方式 | 命令与参数 | 功能说明 |
 | --- | --- | --- |
-| **直接运行** | `scan [--root <dir>] [--write \| --check [--implicit] \| --json] [--recursive]` | 扫描源码依赖面与隐含依赖；默认打印 Markdown 报告，`--write` 写入 `coupling.json` 耦合面快照；`--check` 默认仅校验 `coupling.json` 耦合面快照是否与源码同步（隐含依赖仅打印提示、不阻断），追加 `--implicit`（测试套件模式使用）开启隐含依赖门禁——用户定义测试缺失或语法损坏判 `exit 2`，存在未覆盖的隐含依赖或已失效的测试条目判 `exit 1`；`--recursive` 统一解析 `package.json#workspaces` 与 `pnpm-workspace.yaml` 对 workspace 内全部插件子包逐个执行并按 `2 > 1 > 0` 汇总退出码 |
+| **直接运行** | `scan [--root <dir>] [--write \| --check [--implicit] \| --json] [--recursive]` | 扫描源码依赖面与隐含依赖；默认打印耦合面摘要报告，`--write` 写入 `coupling.json` 耦合面快照；`--check` 默认仅校验 `coupling.json` 耦合面快照是否与源码同步（隐含依赖仅打印提示、不阻断），追加 `--implicit`（测试套件模式使用）开启隐含依赖门禁——用户定义测试缺失或语法损坏判 `exit 2`，存在未覆盖的隐含依赖或已失效的测试条目判 `exit 1`；`--recursive` 统一解析 `package.json#workspaces` 与 `pnpm-workspace.yaml` 对 workspace 内全部插件子包逐个执行并按 `2 > 1 > 0` 汇总退出码 |
 | **直接运行** | `verify [--repo <dir>] [--recursive] [--types-root <dir> \| --upstream <ver\|tag>]` | 在插件包根目录依次执行装配层检查（`@deepseek-ai/dsh-*` 严格同版对齐、`engines.dsh` 准入与 `dsh.client.inject` 格式校验）与内存探针双 `ts.Program` 隔离编译验证（同时校验仓内手写独立 `.d.ts` 内部引用完整性）；若仓库内尚无 `coupling.json` 耦合面快照，则在内存中直接完成数据收集与验证；`--recursive` 逐个验证 workspace 插件子包；`--types-root` 把上游 `.d.ts` 锚定到显式目录（离线），`--upstream <版本号\|tag>` 从 npm 包仓库（npm registry）按同版本拉取 `@deepseek-ai/dsh-*`（目标版本缺失静态耦合面直接引用的子包时不回退、直接判 `exit 1`）并与本地已安装的 `@deepseek-ai/cordis` 等基础框架包拼装混合符号链接树（开启 `preserveSymlinks`），同时探测 `package.json#dsh.client.inject` 引用包在 npm 包仓库（npm registry）中的存在性 |
 | **仓库同步** | `sync [--into <consumerDir>] [--source <thisRepo>] [--update]` | 将通用验证脚本（`scripts/dsh-seam.mjs`、`scripts/lib/*.mjs`）与 DSH 耦合面测试库（`tests/seam/`）单向同步到插件仓库（同步前通过 `git status --porcelain` 检查目标同步路径是否存在未提交修改，存在未提交修改、目标非 Git 仓库或源仓 `payload/` 存在未提交改动时拒绝覆盖，并清理废弃同步文件而不触碰用户自有脚本）；`--update` 联网检测 `dsh-seam` 远端最新正式 SemVer tag，若比插件仓当前同步版本新则自动拉取该最新 tag 并更新同步文件 |
 
@@ -106,7 +106,7 @@ usage: dsh-seam <command> [options]
 # 1. 在内存中扫描源码并针对当前 node_modules 验证全部类型契约
 npx github:YMoose/dsh-seam#v0.1.0 verify --repo .
 
-# 2. 查看完整的 Markdown 耦合报告与隐含依赖列表
+# 2. 查看完整的耦合面摘要与隐含依赖列表
 npx github:YMoose/dsh-seam#v0.1.0 scan --root .
 ```
 
@@ -163,7 +163,7 @@ npx github:YMoose/dsh-seam#v0.1.0 sync
 
 #### 步骤 2：编写用户定义测试 `tests/seam.test.ts`（覆盖隐含依赖）
 
-当插件源码使用主动绕过静态类型检查的写法（L0：牵涉上游的 `as`/`<T>` 类型断言、`: any`、字面量联合拓宽为 `: string`/`: number`、无结构索引/any 属性读取与 `!` 非空断言）时，`tsc` 编译层无法在编译期证明其兼容性——这些耦合点统称**隐含依赖**。开发者只需在用户定义测试中完成两件事：
+当插件源码使用主动绕过静态类型检查的写法（L0：牵涉上游的 `as`/`<T>` 类型断言、`: any`、字面量联合拓宽为 `: string`/`: number`、无结构索引/any 属性读取与 `!` 非空断言），或通过仓内独立 `.d.ts` 为未在 `package.json` 声明且本地未安装的上游模块编写本地自定义 `declare module`（L2 无真实上游锚定，以单个 `declare module` 声明为单位）时，`tsc` 编译层无法在编译期证明其兼容性——这些耦合点统称**隐含依赖**。开发者只需在用户定义测试中完成两件事：
 
 1. **关联目标隐含依赖并编写运行时测试（`defineSeamTest`）**：通过隐含依赖的唯一标识（基于文件路径、所在函数与表达式特征确定，不绑死易偏移的行号）关联源码中的对应隐含依赖，并编写调用测试库原语的测试函数，供 `scan --check --implicit` 核对覆盖率并由测试框架执行运行时断言。
 2. **接入测试框架执行运行时验证（`runSeamTests`）**：在同一测试文件中调用 `runSeamTests({ plugin, tests, stubs })`，运行 `vitest` 或 `node --test` 时，测试库结合本仓 `coupling.json` 与当前运行环境，自动执行真实 `new Context()` 插件挂载验证与隐含依赖运行时测试，并校验每条测试均产生了真实的插件挂载或事件交互。
@@ -186,6 +186,7 @@ npm test
 
 1. **升级上游依赖并验证**：更新 `package.json` 中的 `@deepseek-ai/dsh-*` 依赖版本与 `engines.dsh` 并执行 `npm install --ignore-scripts`，随后运行 `node scripts/dsh-seam.mjs verify` 与全量 `npm test` 确认新版本装配层、静态类型契约与运行时测试全部通过。
 2. **升级 `dsh-seam` 工具链**：执行 `npx github:YMoose/dsh-seam#<tag> sync --update` 联网检测 `dsh-seam` 远端最新正式 tag 并自动拉取更新验证脚本与 DSH 耦合面测试库（或直接指定 `#<new-tag> sync`），按需运行 `node scripts/dsh-seam.mjs scan --write` 更新契约。
+   > **从 `0.1.0` 升级清理说明**：`sync` 会自动清理 `scripts/lib/` 与 `tests/seam/` 下的旧同步文件，但不触碰插件仓 `scripts/` 顶层及其他目录中的历史文件。若从 `0.1.0` 迁移至新版本，需手动删除旧版残留的 `scripts/` 顶层旧验证脚本、`.dsh-seam.json` 与 `tests/contracts/`，随后运行 `node scripts/dsh-seam.mjs scan --write` 将旧版 `coupling.json` 原地迁移至 `schemaVersion: 2`。
 
 #### DSH 耦合面测试库（`tests/seam/`）：耦合面原语 + 测试运行期插件挂载与真实执行校验
 
@@ -229,7 +230,7 @@ npm test
   4. `contextProperties`：`declared`（扫描期在 `Context` 上已声明的属性）与 `undeclared`（L3/L4 未声明属性及其 `inject` 签名状态）；
   5. `hooks`：`ctx.on()` / `ctx.once()` 事件名称、参数类型与是否已在 `Events` 声明；
   6. `fieldPaths`：按上游类型锚点 / 事件参数锚点组织的结构化属性访问步骤链（含前置收窄守卫、判别字面量、方法调用、数组元素迭代与 `nonNull` 约束）。
-- **隐含依赖扫描**：自动识别生产源码中牵涉上游类型、主动绕过静态类型检查的五类闭合写法（L0：`as`/`<T>` 类型断言、`: any`、字面量联合拓宽为 `: string`/`: number`、索引签名或 `any` 上的无结构读取、`!` 非空断言），生成不含行号的确定性唯一标识；默认 `scan --check` 仅逐条打印提示，`scan --check --implicit`（**测试套件模式**的 CI 配置）下与用户定义测试中的 `defineSeamTest` 做双向核对，拦截未覆盖的隐含依赖或已失效的测试条目。
+- **隐含依赖扫描**：自动识别六类闭合形态——生产源码中牵涉上游类型、主动绕过静态类型检查的五类写法（L0：`as`/`<T>` 类型断言、`: any`、字面量联合拓宽为 `: string`/`: number`、索引签名或 `any` 上的无结构读取、`!` 非空断言），以及仓内独立 `.d.ts` 中无真实上游包锚定的本地自定义模块声明（`ambient`：目标包未在 `package.json` 依赖段声明且本地未安装，以单个 `declare module` 声明为单位，不按调用点拆条），生成不含行号的确定性唯一标识；默认 `scan --check` 仅逐条打印提示，`scan --check --implicit`（**测试套件模式**的 CI 配置）下与用户定义测试中的 `defineSeamTest` 做双向核对，拦截未覆盖的隐含依赖或已失效的测试条目。
 
 ### 模块二：装配层检查、静态探针验证与 DSH 耦合面测试库（`verify` / `tests/seam/`）
 对应实现：`payload/scripts/lib/commands/verify.mjs`、`assembly.mjs`、`env.mjs`、`probe.mjs`、`dts-check.mjs`、`payload/tests/seam/index.mjs`
@@ -258,7 +259,7 @@ npm test
 [docs/problem-scope.md](docs/problem-scope.md) 将插件兼容性问题空间按生命周期切分为**装配层**、**`tsc` 编译层**与 **Cordis 运行层**（其中 `package.json` 的 `"main"` / `"types"` / `"exports"` 模块寻址入口由 `tsc` `NodeNext` 模块解析器 `TS2307` 直接接管，见 [problem-scope.md §2.1.1](docs/problem-scope.md#211-packagejson-在装配层与-tsc-编译层之间的职责划分)）。在 `tsc` 编译层，插件源码接触的上游类型按来源分为五层（`L0`–`L4`，见 [problem-scope.md §2.2.2](docs/problem-scope.md#222-编译期类型接触面的来源)）：
 - **L0（绕过静态类型检查）**：源码使用 `as` 类型断言、`: any`、判别字段拓宽为 `: string`、读取无结构的 `JsonValue` 等写法，切断了与上游 `.d.ts` 的静态类型连接；
 - **L1（源码显式 `import`）**：当前源码文件顶部显式写入 `import ... from '@deepseek-ai/...'`，`tsc` 直接加载对应上游包的 `.d.ts`；
-- **L2（本插件仓自身的类型扩展）**：插件在自身仓库内编写了 `declare module '@deepseek-ai/...'`，分为仓内手写的**独立 `.d.ts` 声明文件**（收集范围为插件包根目录 `*.d.ts`、`src/`、`types/`，不含构建产物目录）与 `.ts` 业务源码内部的**源码内联声明扩展**；
+- **L2（本插件仓自身的类型扩展与本地声明）**：插件在自身仓库内编写了 `declare module '@deepseek-ai/...'`，按载体位置分为仓内手写的**独立 `.d.ts` 声明文件**（收集范围为插件包根目录 `*.d.ts`、`src/`、`types/`，不含构建产物目录）与 `.ts` 业务源码内部的**源码内联声明扩展**；按目标上游包是否存在分为**锚定真实上游包的扩展**（目标包在 `package.json` 依赖段声明或本地已安装）与**无真实上游 `.d.ts` 锚定的本地自定义模块声明**（仅由仓内独立 `.d.ts` 本地提供，以单个 `declare module` 声明为单位归入隐含依赖，其内部对真实上游包的引用仍由 `dts-check` 校验）；
 - **L3（未显式导入的间接声明合并）**：类型扩展来自其他插件包或同仓其他文件（当前源码文件顶部并未显式 `import` 提供方），仅在整仓编译时借助全局声明合并间接可见；
 - **L4（跨插件动态注入服务）**：源码访问其他插件在运行时动态挂载到 `Context` 上的服务 `ctx.someService`（通常配合 `export const inject = ['someService']`）。
 
@@ -268,7 +269,7 @@ npm test
 | --- | --- | --- | --- |
 | **有明确类型来源的依赖（L1 + L2）—— `Context` 已声明属性** | L1 源码显式 `import ... from '@deepseek-ai/...'`；L2 仓内手写独立 `.d.ts` 声明文件与源码 `.ts` 内联 `declare module '@deepseek-ai/...'` | 探针编译 `ts.Program`（`skipLibCheck: true`）只加载 L1–L2 显式声明类型，等强重放前置收窄条件并对未受空值保护的直接读取生成 `Exclude<T, null \| undefined>` 非空检查（`nonNull: true`）；仓内独立 `.d.ts` 检查 `ts.Program`（关闭 `skipLibCheck` 并按文件路径过滤外部 `node_modules` 诊断）单独检验手写独立 `.d.ts` 的内部引用完整性 | 字段删改、签名不兼容、非空字段变可空、仓内手写独立 `.d.ts` 内部引用断裂 → **报错阻断 (`exit 1`)** |
 | **`Context` 未声明属性（L3 + L4）** | L3 未显式导入的间接声明合并（源码未显式 `import` 提供方模块的声明扩充）；L4 跨插件动态注入的 `ctx.<service>` 服务（仅在运行时动态挂载） | 不强行加载源码未显式导入的包，而是对照扫描期记录的 `Context` 属性归属（查询合并后的 `Context` 符号表，区分 `Context` 已声明属性与 `Context` 未声明属性）与 `injectedServices`，区分已声明 `inject` 与未声明 `inject` 者；若原本属于 L1–L2 显式声明、扫描期为 `Context` 已声明属性的字段在上游被删，则判为上游删字段 | `Context` 未声明属性 → 终端逐条列出并放行 (`exit 0`)；`Context` 已声明属性被上游删除 → **报错阻断 (`exit 1`)** |
-| **主动绕过静态类型检查的写法（L0）** | 牵涉上游类型的 `as`/`<T>` 类型断言、`: any`、字面量联合拓宽为 `: string`/`: number`、索引签名或 `any` 上的无结构属性读取、`!` 非空断言 | 归入隐含依赖，由 `tsc` 编译层点名暴露并移交 **Cordis 运行层** | 默认 `scan` / `scan --check`（**零配置模式 / 单文件契约模式**）仅在终端逐条列出并放行（`exit 0`）；**测试套件模式**下由 `scan --check --implicit` 按隐含依赖的唯一标识把源码扫描出的隐含依赖与用户定义测试逐条比对、确保**一一对应**；仓内 DSH 耦合面测试库在测试框架中另校验运行时测试**真实执行**：存在未覆盖的隐含依赖或已失效的测试条目、零交互的空函数测试或断言失败 → **报错阻断 (`exit 1`)**；一旦开启该门禁，用户定义测试缺失或语法损坏不可读 → **未能完成验证 (`exit 2`)** |
+| **主动绕过静态类型检查的写法（L0）与无上游锚定的本地自定义模块声明（L2）** | 牵涉上游类型的 `as`/`<T>` 类型断言、`: any`、字面量联合拓宽为 `: string`/`: number`、索引签名或 `any` 上的无结构属性读取、`!` 非空断言；以及仓内独立 `.d.ts` 中未在 `package.json` 声明且本地未安装的 `@deepseek-ai/*` 本地自定义 `declare module`（以单个声明为单位） | 归入隐含依赖，由 `tsc` 编译层点名暴露并移交 **Cordis 运行层**（本地自定义模块声明所在 `.d.ts` 内部对其他真实上游包的类型引用仍由独立 `.d.ts` 检查校验） | 默认 `scan` / `scan --check`（**零配置模式 / 单文件契约模式**）仅在终端逐条列出并放行（`exit 0`）；**测试套件模式**下由 `scan --check --implicit` 按隐含依赖的唯一标识把源码扫描出的隐含依赖与用户定义测试逐条比对、确保**一一对应**；仓内 DSH 耦合面测试库在测试框架中另校验运行时测试**真实执行**：存在未覆盖的隐含依赖或已失效的测试条目、零交互的空函数测试或断言失败 → **报错阻断 (`exit 1`)**；一旦开启该门禁，用户定义测试缺失或语法损坏不可读 → **未能完成验证 (`exit 2`)** |
 
 ### 5.2 适用范围与职责划分（工具链 vs 插件仓）
 
@@ -293,7 +294,7 @@ npm test
 | **上游签名漂移拿不到数据**（返回类型改可空/`void`、非空字段变可空） | ——（这不是盲区，是 `verify` 的核心覆盖面，列在此处作对照） | 探针编译期报错：字段删改、签名不兼容、非空变可空、仓内独立 `.d.ts` 内部引用断裂 → `exit 1` | 无需额外处理：升级依赖后跑 `verify` 即可 |
 | **上游向联合类型新增枚举值、插件未处理** | TS 只在联合类型**删除**字面量时报 TS2367；**新增**枚举值时插件的 `switch`/`===` 不含新值不会报错（TS 不要求穷尽） | 无（明确声明不覆盖） | 人工审查：升级后对照上游变更说明，检查自己代码对判别字段的分支处理是否需要补新值；插件仓可在自己的测试里加穷尽性检查（如 `assertNever` 风格的兜底分支） |
 | **资源文件实体缺失 / 数据可解析但语义为空 / `.d.ts` 类型未变而运行时行为、时序或对象引用（`WeakMap` Identity）改变** | 类型系统只描述静态数据形状，磁盘附属资源存在性、跨事件触发时序、前后事件传入对象是否为同一堆内存实例（浅拷贝导致 `WeakMap` 失配）及字段动态值语义无法用静态类型表达 | 静态类型探针不覆盖（移交 Cordis 运行层） | 插件仓自身的 Cordis 运行层白盒测试/冒烟验证；宿主通用装载与启动契约属外部通用运行时巡检工具范围 |
-| **绕过类型检查的写法（L0：`as` 断言、`: any`、字面量拓宽、无结构读取、`!` 非空断言）** | 这些写法在源码层面主动放弃了类型检查，无法在编译期证明其安全性 | `scan` 将其作为隐含依赖逐条点名，不静默 | **测试套件模式**在用户定义测试中覆盖隐含依赖，并用 DSH 耦合面测试库原语编写运行时断言（见 §5.1 第三行）；存在未覆盖的隐含依赖或已失效的测试条目，或测试零真实交互（空函数）→ `exit 1` 报错阻断 |
+| **绕过类型检查的写法（L0）与无上游锚定的本地自定义模块声明（L2）** | L0 写法在源码层面主动放弃了类型检查；无真实上游锚定的本地 `declare module` 仅检验本地手写桩自洽，无法感知宿主真实接口变更 | `scan` 将其作为隐含依赖逐条点名，不静默（本地 `.d.ts` 内部对真实上游包的类型引用仍由 `dts-check` 校验） | **测试套件模式**在用户定义测试中覆盖隐含依赖，并用 DSH 耦合面测试库原语编写运行时断言（见 §5.1 第三行）；存在未覆盖的隐含依赖或已失效的测试条目，或测试零真实交互（空函数）→ `exit 1` 报错阻断 |
 
 两条输出语义与环境边界的补充说明：
 

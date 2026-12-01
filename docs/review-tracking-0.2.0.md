@@ -33,33 +33,15 @@
 
 ---
 
-## 2. 0.2.0 剩余待收尾工程小项（6 项）
+## 2. 0.2.0 评审遗留项状态
 
-1. **`ci/` 文档与注释清理 + 安装失败策略说明对齐（原 `C3`）**：
-   - `ci/README.md:54` 与 `ci/plugins.json:2` 仍残留已删除的 `.dsh-seam.json`、`check --into`、`outdated` 描述，需更新为当前的测试套件模式验证流程（`probe-loop.mjs:186-194`）；
-   - `ci/README.md:73` 写“安装失败是观测记录，不是 CI 失败”，仅符合 `ci/probe-corpus.mjs:93-102`（降级为观测），与 `ci/probe-history.mjs:248-259`（安装失败直接 `failures.push` 判红）不一致——需在文档中明确区分两者的安装失败语义（并在 `probe-loop.mjs` 中评估抽取显式 `onInstallFailure: 'observe' | 'fail'` 参数）；
-   - `.github/workflows/platform-test.yml:5` 注释仍写着旧的“80 项契约机制测试”，需与当前测试套件同步。
-2. **`verify` 终端结论行 ↔ CI 巡检解析契约（原 `C4` 残余）**：
-   - `ci/probe-loop.mjs:48-60`（`VERDICT_LINE_RE`）与 `ci/probe-history.mjs:100` 已修复“两侧无结论行时恒真通过”的缺陷并强制校验退出码，但仍通过正则解析 `verify` 的终端人类文本；后续需保持 `verify` 结论行格式稳定或提供机器可读契约。
-3. **`sync` 目标路径的符号链接（`realpath`）越界检查（原 `§2.6-A`）**：
-   - `cli.mjs:256-287`（`syncPayloadFiles`）向 `<intoDir>/scripts/...` 与 `<intoDir>/tests/seam/...` 写入文件前，需补充 `realpath` 路径边界校验，防止目标子路径为指向插件仓外部的符号链接（越界返回 `exit 2`）。
-4. **`--types-root` / `--upstream` 临时目录在信号中断（`SIGINT` / `SIGTERM`）时的清理（原 `B8②` 残余）**：
-   - `payload/scripts/lib/env.mjs:305-357, 395-507` 与 `verify.mjs:161-229` 已通过 `try ... finally` 保证正常结束与异常抛错时的临时目录零残留，但尚未注册 `SIGINT` / `SIGTERM` 信号中断清理钩子。
-5. **`--types-root` 混合符号链接树中非 `dsh-*` 基础包的实际来源标注（原 `B9` 残余）**：
-   - `payload/scripts/lib/env.mjs:316-331` 已严格保证 `@deepseek-ai/dsh-*` 仅从 `--types-root` 加载（缺失直接报 `exit 2`，绝不静默回退本地旧版）；但 `:337` 对非 `dsh-*` 基础包（如 `@deepseek-ai/cordis`）即使实际从 `--types-root` 兜底取用，仍将 `source` 硬编码为 `'local'`，可改为按实际命中位置记录 `'local' | 'types-root'`。
-6. **配置与发版线元数据对齐（原 `P2` / `P0-3`）**：
-   - `package.json:20` 的 `@types/node`（当前 `"22.20.1"`）与 `package.json:11` 的 `"engines": { "node": ">=24.9.0" }` 对齐；
-   - 发版线（当前叫停中，待确认发布 `0.2.0` 时执行）：同步 `package.json:3`、`payload/scripts/lib/version.mjs:2` 的 `'0.1.0'` 以及 `README.md` 中的 8 处 `#v0.1.0` 示例标签。
-
----
-
-## 3. 代码已实现、待补齐的回归测试锚点（3 项）
-
-以下 3 项在当前 `v2` 代码中已正确实现，可在 `payload/tests/mechanism/` 中补充专门的回归断言锁定：
-
-1. **`$` 前缀形参名扫描测试（原 `P1-1 / B6`）**：
-   - `payload/scripts/lib/extract.mjs:601-609` 已改用 `TypeChecker` 符号表（`checker.getSymbolAtLocation`）与参数下标，天然支持 `$event` / `$agent` 等含 `$` 标识符；可在 `payload/tests/mechanism/scan.test.mjs` 中补充 1 个 `$event` 形参扫描断言。
-2. **两类典型判别字段类型拓宽写法测试（原 `取舍②`）**：
-   - `payload/scripts/lib/implicit.mjs:157-177` 已能将 `(event.type as string) === 'private/a'`（`kind: 'as'`）与 `const kind: any = event.type`（`kind: 'any'`）识别为隐含依赖；可在 `payload/tests/mechanism/scan.test.mjs` 中显式补充这两类写法的断言。
-3. **仅通过 `declare module`（`augmentations`）耦合的上游包在 `--upstream` 下的拉取测试（原 `B2②`）**：
-   - `payload/scripts/lib/probe.mjs:81-85` 与 `env.mjs:414-419` 已将 `augmentations` 模块纳入 `--upstream` 拉取队列；可在 `payload/tests/mechanism/verify.test.mjs` 中补充 1 个仅含 `declare module` 耦合包的 `--upstream` 测试用例。
+- **已完成**：
+  - `ci/` 文档与注释清理 + 安装失败策略说明对齐（原 `C3`：`ci/README.md`、`ci/plugins.json`、`.github/workflows/platform-test.yml` 切至 `npm run check`）；
+  - `sync` 目标路径的符号链接（`realpath`）越界检查（原 `§2.6-A`：`cli.mjs` + `recursive-sync.test.mjs`）；
+  - `--types-root` / `--upstream` 临时目录在 `SIGINT` / `SIGTERM` 信号中断时的自动清理（原 `B8②`：`env.mjs` + `assembly.test.mjs`）；
+  - `--types-root` 混合符号链接树中非 `dsh-*` 基础包的实际来源标注（原 `B9`：`env.mjs` + `assembly.test.mjs`）；
+  - `@types/node` 对齐至 `24.19.4`（匹配 `engines.node >= 24.9.0`）；
+  - 3 项回归测试锚点全部补齐（`$` 前缀事件形参名、判别字段 `as string` / `: any` 拓宽、仅通过内联 `declare module` 耦合的上游包在 `--upstream` 下的拉取与合并冲突检出，并顺手修复 `probe.mjs` 预加载缺失引发的 `TS2664`）。
+- **留待后续 / 发版时机处理**：
+  1. **`verify` 终端结论行 ↔ CI 巡检解析契约（原 `C4` 残余）**：`ci/probe-loop.mjs` 与 `ci/probe-history.mjs` 仍通过正则解析 `verify` 的终端人类文本；后续需保持 `verify` 结论行格式稳定或提供机器可读契约。
+  2. **发版线元数据对齐（待确认正式发布 `0.2.0` 时执行）**：同步 `package.json:3`、`payload/scripts/lib/version.mjs:2` 的 `'0.1.0'` 以及 `README.md` 中的 `#v0.1.0` 示例标签，并协调 `YMoose/dsh-log-enhance` 的 Level 2 升级。
