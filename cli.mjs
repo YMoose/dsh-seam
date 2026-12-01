@@ -3,9 +3,9 @@
 //   - scan / verify：转发至 payload/scripts/dsh-seam.mjs
 //   - sync [--into <dir>] [--source <dir>] [--update]：将验证脚本与 DSH 耦合面测试库单向同步至插件仓库
 
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runCli as runPayloadCli } from './payload/scripts/dsh-seam.mjs';
 import { flag, parseArgs, stringOption } from './payload/scripts/lib/args.mjs';
@@ -250,6 +250,56 @@ function pruneObsoleteInDir(intoDir, managedSubdir, expectedRelSet) {
 }
 
 /**
+ * 判断真实路径是否位于根目录之内（Windows 下忽略盘符大小写）。
+ * @param {string} targetReal
+ * @param {string} rootReal
+ */
+function isWithinRealRoot(targetReal, rootReal) {
+  const a = process.platform === 'win32' ? rootReal.toLowerCase() : rootReal;
+  const b = process.platform === 'win32' ? targetReal.toLowerCase() : targetReal;
+  const rel = relative(a, b);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+/**
+ * 逐级核对 `<intoDir>/<rel>` 的既有前缀与目标路径：遇到指向插件仓外部或悬空的符号链接立即返回 exit 2。
+ * @param {string} rootReal
+ * @param {string} intoDir
+ * @param {string} rel POSIX 相对路径
+ */
+function assertTargetPathWithinRoot(rootReal, intoDir, rel) {
+  const parts = rel.split('/');
+  let cur = intoDir;
+  for (let i = 0; i < parts.length; i++) {
+    cur = join(cur, parts[i]);
+    /** @type {import('node:fs').Stats} */
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if (/** @type {NodeJS.ErrnoException} */ (err)?.code === 'ENOENT') return;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      /** @type {string} */
+      let resolved;
+      try {
+        resolved = realpathSync(cur);
+      } catch {
+        throw new UnverifiedError(`目标同步路径包含悬空符号链接，拒绝写入：${parts.slice(0, i + 1).join('/')}`, {
+          hint: '请移除该符号链接后再运行 dsh-seam sync',
+        });
+      }
+      if (!isWithinRealRoot(resolved, rootReal)) {
+        throw new UnverifiedError(`目标同步路径符号链接越界指向仓库外部，拒绝写入：${parts.slice(0, i + 1).join('/')} -> ${resolved}`, {
+          hint: '请移除指向仓库外部的符号链接后再运行 dsh-seam sync',
+        });
+      }
+    }
+  }
+}
+
+/**
  * 将 `sourceDir/payload/` 的同步文件写入 `intoDir` 并清理废弃同步文件。
  * @param {string} sourceDir
  * @param {string} intoDir
@@ -257,6 +307,13 @@ function pruneObsoleteInDir(intoDir, managedSubdir, expectedRelSet) {
 function syncPayloadFiles(sourceDir, intoDir) {
   const files = collectPayloadFiles(sourceDir);
   const expected = new Set(files);
+  const rootReal = realpathSync(intoDir);
+
+  // 写入与清理前先完成全部目标路径的 realpath 边界校验，避免中途越界留下半写入状态
+  for (const rel of files) assertTargetPathWithinRoot(rootReal, intoDir, rel);
+  assertTargetPathWithinRoot(rootReal, intoDir, 'scripts/lib');
+  assertTargetPathWithinRoot(rootReal, intoDir, 'tests/seam');
+
   let written = 0;
   let unchanged = 0;
 

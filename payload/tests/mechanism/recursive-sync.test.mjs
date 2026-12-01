@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -211,6 +211,22 @@ test('sync 单向同步：仅同步 scripts/ 与 tests/seam/、不写 .dsh-seam.
   const sDirtySource = runSeamCli(['sync', '--into', consumer, '--source', source], { bin: ROOT_CLI });
   assert.equal(sDirtySource.code, 2);
   assert.match(sDirtySource.stderr, /源仓库 payload\/ 存在未提交修改/);
+
+  // 5. 目标同步子路径为指向仓外的符号链接 → realpath 边界校验拦截（exit 2）且绝不写向仓外目录
+  const cleanSource = createCleanSourceRepo(t, '0.2.0');
+  const outside = mkdtempSync(join(tmpdir(), 'dsh-seam-outside-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const escapeConsumer = createGitRepo(t, 'dsh-seam-escape-consumer-');
+  mkdirSync(join(escapeConsumer, 'scripts'), { recursive: true });
+  writeFileSync(join(escapeConsumer, 'package.json'), JSON.stringify({ name: 'escape-plugin', version: '1.0.0' }));
+  symlinkSync(outside, join(escapeConsumer, 'scripts', 'lib'), process.platform === 'win32' ? 'junction' : 'dir');
+  git(escapeConsumer, ['add', '.']);
+  git(escapeConsumer, ['commit', '-m', 'init with external symlink']);
+
+  const sEscape = runSeamCli(['sync', '--into', escapeConsumer, '--source', cleanSource], { bin: ROOT_CLI });
+  assert.equal(sEscape.code, 2, sEscape.stderr + sEscape.stdout);
+  assert.match(sEscape.stderr, /越界|符号链接/);
+  assert.deepEqual(readdirSync(outside), [], '拒绝越界同步后，仓外目录不得被写入任何文件');
 });
 
 test('sync --update 远端版本检测与自动更新：忽略预发布 tag、已是最新(0)、有新版自动拉取更新(0)、无正式 tag / 远端不可达(2)', (t) => {
