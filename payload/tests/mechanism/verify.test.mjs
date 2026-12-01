@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
+import { runVerifyOnTarget } from '../../scripts/lib/commands/verify.mjs';
 import {
   DEFAULT_SESSION_DTS,
   ROOT_CLI,
@@ -909,4 +910,60 @@ declare module '@deepseek-ai/cordis' {
   const fail = runSeamCli(['verify', '--root', dir, '--types-root', changedParam]);
   assert.equal(fail.code, 1, fail.stderr + fail.stdout);
   assert.match(fail.stderr, /TS2345/);
+});
+
+test('verify 快照模式辅助扫描失败不再裸吞：UnverifiedError 打印 notice 且不影响结论，非预期内部异常直接抛出', async (t) => {
+  const typesRoot = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': { version: '0.2.2-rc.5', dts: DEFAULT_SESSION_DTS },
+  });
+
+  // 1. 预期前置失败（UnverifiedError）：有合法 coupling.json（0 静态上游包），package.json 声明了 dsh-session 但本地未安装 node_modules
+  //    使用 --types-root 验证时快照裁决应保持 exit 0，同时必须打印本地辅助扫描失败的 notice（不得静默吞掉）
+  const dir = createPluginFixture(t, {
+    withCordis: false,
+    upstreams: {},
+    manifest: {
+      name: 'snapshot-enrichment-notice',
+      version: '1.0.0',
+      type: 'module',
+      devDependencies: { '@deepseek-ai/dsh-session': '0.2.2-rc.5' },
+      dsh: { client: { inject: ['./dist/client.js'] } },
+    },
+    files: {
+      'src/index.ts': `export const hello = 'world';\n`,
+      'coupling.json': JSON.stringify(
+        {
+          schemaVersion: 2,
+          package: 'snapshot-enrichment-notice',
+          upstream: { packages: [], testPackages: [] },
+          imports: [],
+          declarationFiles: [],
+          augmentations: [],
+          injectedServices: [],
+          contextProperties: { declared: [], undeclared: [] },
+          hooks: [],
+          fieldPaths: {},
+        },
+        null,
+        2,
+      ),
+    },
+  });
+
+  const r = runSeamCli(['verify', '--root', dir, '--types-root', typesRoot]);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  assert.match(r.stdout, /! 快照模式下的本地源码辅助扫描未完成.*未找到本地 @deepseek-ai\/\* 依赖目录/);
+
+  // 2. 非预期工具内部异常（非 UnverifiedError）：不得被裸 catch 吞掉，必须直接向上抛出（CLI 顶层据此报 exit 2）
+  const poisonManifest = {
+    name: 'snapshot-enrichment-internal-err',
+    version: '1.0.0',
+    get dependencies() {
+      throw new RangeError('simulated internal scan failure');
+    },
+  };
+  await assert.rejects(
+    () => runVerifyOnTarget({ root: dir, manifest: /** @type {any} */ (poisonManifest) }, { typesRoot }),
+    (err) => err instanceof RangeError && /simulated internal scan failure/.test(err.message),
+  );
 });

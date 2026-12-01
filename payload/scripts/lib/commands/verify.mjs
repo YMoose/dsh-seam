@@ -118,6 +118,8 @@ export async function runVerifyOnTarget(target, opts) {
   let enrichmentScan = null;
   /** @type {import('../probe.mjs').SiteIndex | undefined} */
   let siteIndex;
+  /** @type {string | null} */
+  let enrichmentNotice = null;
 
   if (disk !== null) {
     dataMode = 'snapshot';
@@ -126,8 +128,14 @@ export async function runVerifyOnTarget(target, opts) {
       try {
         enrichmentScan = scanPlugin(target);
         siteIndex = buildSiteIndex(enrichmentScan);
-      } catch {
-        // 快照模式下的本地内存扫描仅用于补齐行号与隐含依赖提示，失败不影响结论
+      } catch (err) {
+        if (err instanceof UnverifiedError) {
+          // 快照模式下的本地内存扫描仅用于补齐行号与隐含依赖提示；预期前置失败不阻断裁决，但必须显式提示
+          enrichmentNotice = `快照模式下的本地源码辅助扫描未完成（${err.message}），本次跳过精确行号补齐与隐含依赖提示`;
+        } else {
+          // 非预期工具内部异常严禁吞掉，冒泡给外层报 exit 2
+          throw err;
+        }
       }
     }
   } else {
@@ -168,6 +176,7 @@ export async function runVerifyOnTarget(target, opts) {
     log.info(
       `包：${snapshot.package}（数据：${dataMode === 'snapshot' ? COUPLING_FILE : '内存扫描'}；环境：${env.label}；TypeScript ${ts.version} / ${tsSource}）`,
     );
+    if (enrichmentNotice) log.notice(enrichmentNotice);
     for (const notice of env.notices) log.notice(notice);
 
     const assembly = await runAssemblyChecks({ root: target.root, manifest: target.manifest, env });
