@@ -39,7 +39,7 @@ i 包：my-plugin（数据：内存扫描；环境：本地 node_modules；TypeS
 `dsh-seam` **按插件的实际调用来生成并验证上游接口契约**（即消费方驱动契约测试）。工具链围绕四项机制设计，分别解决仅靠插件自身 `tsc --noEmit` 与常规依赖更新工具（Renovate / Dependabot）无法覆盖的问题：
 
 1. **从源码提取真实调用契约，并检查未受空值保护的字段是否被改为空值**（[problem-scope.md §2.2](docs/problem-scope.md#22-tsc-编译层静态模块寻址与类型契约编译期--tsc-compiler-api-管辖)、[design.md §2.2.2](docs/design.md#222-提取插件包数据)、[§2.3.2](docs/design.md#232-执行裁决)）
-   不维护手写的上游接口列表，而是调用 TypeScript 编译器对插件生产源码与仓内手写独立 `.d.ts` 构建隔离的 `ts.Program`，结合 AST 语法树遍历与 `TypeChecker` 类型分析（对比各属性读取位置在控制流收窄后的类型与声明类型），直接提取插件实际读取的字段路径、注册的事件 hook、前置类型收窄守卫与未受空值保护直接读取的非空约束（`nonNull: true`）；验证时生成 `Exclude<T, null | undefined>` 非空类型检查并等强重放前置守卫条件。所有非阻断边界项均在终端逐条具名列出，不设静默 `// ignore` 注释。
+   不维护手写的上游接口列表，而是调用 TypeScript 编译器对插件生产源码与仓内手写独立 `.d.ts` 构建隔离的 `ts.Program`，结合 AST 语法树遍历与 `TypeChecker` 类型分析（对比各属性读取位置在控制流收窄后的类型与声明类型），直接提取插件实际读取的字段路径、注册的事件 hook、前置类型收窄守卫与未受空值保护直接读取的非空约束（`nonNull: true`）；验证时生成 `Exclude<T, null | undefined>` 非空类型检查并等强重放前置守卫条件。所有非阻断边界项均在终端逐条具名列出，暂不提供静默 `// ignore` 注释。
 2. **以耦合面数据交接「收集数据」与「执行验证」，并以 `coupling.json` 耦合面快照落盘锚定基线**（[design.md §2.1](docs/design.md#21-耦合面数据)、[§2.3](docs/design.md#23-执行验证)）
    将从单个插件包提取的耦合面数据落盘为结构化的 `coupling.json` 耦合面快照，在插件包内锚定已知良好版本下的类型定义与 `Context` 声明基线（防止升级本地依赖后上游删字段退化为未声明属性漏报），使耦合变化在 PR diff 中直接可见；验证时在内存中合成为等价 TypeScript 探针并构造隔离 `ts.Program` 编译验证，并支持在插件包根目录内直接配合 `--upstream` / `--types-root` 针对任意目标上游版本预演兼容性，无需先修改 `package.json` 重装依赖。
 3. **区分五层类型来源与双 `ts.Program` 隔离编译，分类裁决不误报**（[problem-scope.md §2.2.2](docs/problem-scope.md#222-编译期类型接触面的来源)、[§2.2.3](docs/problem-scope.md#223-在插件仓直接跑原生-tsc无法覆盖的问题)、[design.md §2.3.2](docs/design.md#232-执行裁决)）
