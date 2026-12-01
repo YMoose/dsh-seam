@@ -1,5 +1,5 @@
 {
-  "note": "真实插件语料回归列表（ci/probe-corpus.mjs 逐仓 clone → 安装(--ignore-scripts) → 按级别探测）。level 与工具链接入级别同构：0=零接入第三方仓（六步闭环：补戳→幂等→门禁→基线一致→复原）；1=已提交 coupling.json（戳记断言+只读漂移门禁，verify 为观测）；2=受管同步仓（L1 全部 + .dsh-seam.json 在案 + check --into 离线门禁 + outdated staleness 提示）。声明级别与实际状态不符计为 failure。第三方仓自身的红脸（探针失败、安装失败）是观测记录，只有 dsh-seam 自身断言挂掉才会让 CI 判红。",
+  "note": "真实插件语料回归列表（ci/probe-corpus.mjs 逐仓 clone → 安装(--ignore-scripts) → 按级别探测）。level 与工具链接入级别同构：0=零接入第三方仓（六步闭环：补戳→幂等→门禁→基线一致→复原）；1=已提交 coupling.json（戳记断言+只读漂移门禁，verify 为观测）；2=测试套件同步仓（L1 全部 + scan --check --implicit 隐含依赖门禁 + scripts/dsh-seam.mjs 与 tests/seam/index.mjs 同步文件在案）。声明级别与实际状态不符计为 failure。语料探测中第三方仓的 verify exit 1 与安装失败记为观测记录；历史回放（probe-history.mjs）中安装失败计为战例腐烂判红。",
   "plugins": [
     {
       "repo": "https://github.com/poco-ai/agentero-dsh-plugin",

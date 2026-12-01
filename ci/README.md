@@ -51,7 +51,7 @@ clone（探测 job 的 `--depth 1` 拿不到历史提交）。
 | --- | --- | --- |
 | 0 | 零接入第三方仓 | 六步闭环：补戳元数据齐全 → 幂等 → 漂移门禁 → 戳记前后 verify 基线一致 → 复原零残留 |
 | 1 | 已提交 `coupling.json` | 契约在案 + 戳记齐全 + `scan --check` 只读门禁绿（不写不复原）；verify 结果为观测 |
-| 2 | 测试套件同步仓 | L1 全部 + `.dsh-seam.json` 在案 + `check --into` 离线完整性门禁绿 + `outdated` staleness 提示（note） |
+| 2 | 测试套件同步仓 | L1 全部 + `scan --check --implicit` 隐含依赖门禁绿 + `scripts/dsh-seam.mjs` 与 `tests/seam/index.mjs` 同步文件在案 |
 
 声明级别与实际状态不符（如声明 L≥1 却无提交契约）计为 failure——配置诚实性检查。
 
@@ -68,6 +68,7 @@ clone（探测 job 的 `--depth 1` 拿不到历史提交）。
 
 > **工具链依赖自愈**：runner 启动时若 dsh-seam 自身缺 `node_modules/typescript`，会自动 `npm ci`。这不是可选项——插件生态里已有 pin `typescript@^7`（Go 原生重写，无经典 Compiler API）与不含 typescript 的仓，payload 脚本一旦回退到插件仓的版本就会崩（首轮 CI 的真实教训）。
 
-## 失败语义（与本地脚本一致）
+## 失败语义（区分语料探测与历史回放）
 
-第三方仓的红脸（探针失败、安装失败）是**观测记录**，不是 CI 失败；只有 dsh-seam 自身断言（schemaVersion/generator/generatedAt 齐全、幂等字节不变、漂移门禁绿、戳记前后 verify 基线一致、工作区零残留复原）或语料列表失效才判红。
+- **语料探测（`probe-corpus.mjs`）**：第三方仓的探针违约（`verify` 返回 `exit 1`）与依赖安装失败记为**观测记录**，不直接令 CI 判红；只有 `dsh-seam` 自身断言（`schemaVersion`/`generator`/`generatedAt` 齐全、幂等字节不变、漂移/隐含依赖门禁绿、戳记前后 `verify` 基线一致、工作区零残留复原、`verify` 报 `exit 2` 前置失守）或语料列表失效（clone 失败）才判红。
+- **历史回放（`probe-history.mjs`）**：依赖安装失败、commit 丢失或目标版本装配失败视为历史战例腐烂，直接判红以便及时修剪。
