@@ -436,7 +436,7 @@ export function synthesizeProbe(snapshot, options) {
       label: `事件监听 ${h.event}(${paramLabel})`,
       sites,
     };
-    push(`function __h${hookSeq++}(): void { __ctx.on(${JSON.stringify(h.event)}, (${paramText}) => {}); }`, meta);
+    push(`function __h${hookSeq++}(): void { __ctx.on(${JSON.stringify(h.event)}, (${paramText}) => __v<any>()); }`, meta);
   }
 
   return { code: lines.join('\n') + '\n', lineMap, counts };

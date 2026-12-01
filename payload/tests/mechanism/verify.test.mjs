@@ -858,3 +858,55 @@ declare module '@deepseek-ai/dsh-slots' {
   assert.equal(conflict.code, 1, conflict.stderr + conflict.stdout);
   assert.match(conflict.stderr, /TS2717/);
 });
+
+test('verify 非 void 返回值事件 hook（waterfall/bail 中间件）：兼容不误报 TS2345，参数不兼容仍拦截', (t) => {
+  const dir = createPluginFixture(t, {
+    upstreams: {
+      '@deepseek-ai/dsh-tools': {
+        dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface ToolExec { name: string; }
+export type Decision = { kind: 'allow' } | { kind: 'deny' };
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    'tools/pre-execute'(exec: ToolExec, next: () => Promise<Decision>): Promise<Decision>;
+  }
+}
+`,
+      },
+    },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type { ToolExec } from '@deepseek-ai/dsh-tools';
+
+export function apply(ctx: Context) {
+  ctx.on('tools/pre-execute', async (exec: ToolExec, next) => {
+    console.log(exec.name);
+    return next();
+  });
+}
+`,
+    },
+  });
+
+  // 1. 本地兼容：不应因探针空函数体返回 void 误报 TS2345
+  const ok = runSeamCli(['verify', '--root', dir]);
+  assert.equal(ok.code, 0, ok.stderr + ok.stdout);
+
+  // 2. 目标版本改变事件第一个参数类型（ToolExec → string）→ 仍应准确检出 TS2345 (exit 1)
+  const changedParam = createTypesRoot(t, {
+    '@deepseek-ai/dsh-tools': {
+      dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface ToolExec { name: string; }
+export type Decision = { kind: 'allow' } | { kind: 'deny' };
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    'tools/pre-execute'(exec: string, next: () => Promise<Decision>): Promise<Decision>;
+  }
+}
+`,
+    },
+  });
+  const fail = runSeamCli(['verify', '--root', dir, '--types-root', changedParam]);
+  assert.equal(fail.code, 1, fail.stderr + fail.stdout);
+  assert.match(fail.stderr, /TS2345/);
+});
