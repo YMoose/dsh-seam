@@ -5,12 +5,16 @@
 //   - 2B --upstream 缺失子包不回退（静态引用→1、仅 package.json 声明→提示跳过、宿主版本不存在→2、传递收盘拉取 + 临时目录清理）
 
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { prepareEnvironment } from '../../scripts/lib/env.mjs';
 import {
   DEFAULT_SESSION_DTS,
+  REPO_ROOT,
   buildFakeTarball,
   createFakeNpmBin,
   createPluginFixture,
@@ -474,4 +478,78 @@ export function apply(ctx: Context) {
 
   // 临时目录全部清理（隔离 TMPDIR 下零残留）
   assert.deepEqual(readdirSync(envTmp), []);
+});
+
+test('prepareEnvironment：--types-root 非 dsh-* 基础包准确标注实际来源，且 SIGTERM 中断时自动清理临时目录', async (t) => {
+  // 1. B9：本地缺失 @deepseek-ai/cordis、由 --types-root 兜底时 source 必须为 'types-root'；本地存在时为 'local'
+  const typesRoot = createTypesRoot(t, {
+    '@deepseek-ai/cordis': { version: '4.1.0', dts: `export interface Context {}\n` },
+    '@deepseek-ai/dsh-session': { version: '0.2.2-rc.5', dts: DEFAULT_SESSION_DTS },
+  });
+  const noLocalCordis = createPluginFixture(t, {
+    withCordis: false,
+    upstreams: {},
+    manifest: { name: 'no-local-cordis', version: '1.0.0', dsh: {} },
+  });
+  const envFromTypes = await prepareEnvironment({
+    root: noLocalCordis,
+    manifest: { name: 'no-local-cordis', version: '1.0.0', dsh: {} },
+    packages: ['@deepseek-ai/cordis', '@deepseek-ai/dsh-session'],
+    typesRoot,
+  });
+  try {
+    const cordisEntry = envFromTypes.packages.find((p) => p.name === '@deepseek-ai/cordis');
+    assert.equal(cordisEntry?.source, 'types-root', '非 dsh-* 基础包由 --types-root 兜底时应标注 types-root');
+  } finally {
+    envFromTypes.dispose();
+  }
+
+  const withLocalCordis = createPluginFixture(t, { withCordis: true, upstreams: {} });
+  const envFromLocal = await prepareEnvironment({
+    root: withLocalCordis,
+    manifest: { name: 'with-local-cordis', version: '1.0.0', dsh: {} },
+    packages: ['@deepseek-ai/cordis', '@deepseek-ai/dsh-session'],
+    typesRoot,
+  });
+  try {
+    const cordisEntry = envFromLocal.packages.find((p) => p.name === '@deepseek-ai/cordis');
+    assert.equal(cordisEntry?.source, 'local', '非 dsh-* 基础包命中本地 node_modules 时应标注 local');
+  } finally {
+    envFromLocal.dispose();
+  }
+
+  // 2. B8②：子进程持有临时环境目录时收到 SIGTERM 必须自动清理临时目录（Windows 无 POSIX SIGTERM）
+  if (process.platform !== 'win32') {
+    const isoTmp = mkdtempSync(join(tmpdir(), 'dsh-seam-sig-'));
+    t.after(() => rmSync(isoTmp, { recursive: true, force: true }));
+    const envUrl = pathToFileURL(join(REPO_ROOT, 'payload', 'scripts', 'lib', 'env.mjs')).href;
+    const script = `
+      import { prepareEnvironment } from ${JSON.stringify(envUrl)};
+      const env = await prepareEnvironment({
+        root: ${JSON.stringify(withLocalCordis)},
+        manifest: { name: 'sig', version: '1.0.0', dsh: {} },
+        packages: ['@deepseek-ai/cordis', '@deepseek-ai/dsh-session'],
+        typesRoot: ${JSON.stringify(typesRoot)},
+      });
+      console.log('READY:' + env.envRoot);
+      setInterval(() => {}, 1000);
+    `;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+      env: { ...process.env, TMPDIR: isoTmp, TMP: isoTmp, TEMP: isoTmp },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    await new Promise((resolveReady, rejectReady) => {
+      let buf = '';
+      child.stdout.on('data', (chunk) => {
+        buf += chunk.toString();
+        if (buf.includes('READY:')) resolveReady(undefined);
+      });
+      child.on('exit', (code) => rejectReady(new Error(`child exited early: ${code}`)));
+    });
+    assert.ok(readdirSync(isoTmp).length > 0, '中断前临时目录应存在');
+    child.kill('SIGTERM');
+    const exitCode = await new Promise((res) => child.on('exit', (code) => res(code)));
+    assert.equal(exitCode, 143);
+    assert.deepEqual(readdirSync(isoTmp), [], '收到 SIGTERM 后应自动清理全部临时目录');
+  }
 });

@@ -17,6 +17,54 @@ export const PROBE_BASENAME = '__dsh_seam_probe__.mts';
 const HOST_PACKAGE = '@deepseek-ai/dsh';
 const SCOPE = '@deepseek-ai';
 
+/** @type {Set<string>} */
+const activeTempDirs = new Set();
+
+function cleanupActiveTempDirs() {
+  for (const dir of [...activeTempDirs]) {
+    activeTempDirs.delete(dir);
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // 信号中断清理尽力而为
+    }
+  }
+}
+
+const onSigInt = () => {
+  cleanupActiveTempDirs();
+  process.exit(130);
+};
+const onSigTerm = () => {
+  cleanupActiveTempDirs();
+  process.exit(143);
+};
+
+/**
+ * 创建受托管临时目录：正常通过 dispose() 幂等删除，进程收到 SIGINT/SIGTERM 时也自动清理且无监听器泄漏。
+ * @param {string} prefix
+ */
+function createManagedTempDir(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  if (activeTempDirs.size === 0) {
+    process.once('SIGINT', onSigInt);
+    process.once('SIGTERM', onSigTerm);
+  }
+  activeTempDirs.add(dir);
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    activeTempDirs.delete(dir);
+    if (activeTempDirs.size === 0) {
+      process.off('SIGINT', onSigInt);
+      process.off('SIGTERM', onSigTerm);
+    }
+    rmSync(dir, { recursive: true, force: true });
+  };
+  return { dir, dispose };
+}
+
 /**
  * @typedef {'local' | 'types-root' | 'upstream'} EnvMode
  * @typedef {{ name: string, version: string | null, source: 'local' | 'types-root' | 'upstream' }} EnvPackage
@@ -123,8 +171,9 @@ function entryExists(p) {
  * @param {string} fromNm
  * @param {string} toNm
  * @param {(name: string) => boolean} accept 包名过滤
+ * @param {Set<string>} [recorded] 记录本次实际创建软链的包名
  */
-function linkTopLevelEntries(fromNm, toNm, accept) {
+function linkTopLevelEntries(fromNm, toNm, accept, recorded) {
   for (const entry of readdirSync(fromNm)) {
     if (entry.startsWith('.')) continue;
     const abs = join(fromNm, entry);
@@ -137,12 +186,14 @@ function linkTopLevelEntries(fromNm, toNm, accept) {
         const dest = join(toNm, entry, sub);
         if (!accept(name) || !isDirectory(src) || entryExists(dest)) continue;
         linkDir(src, dest);
+        recorded?.add(name);
       }
       continue;
     }
     const dest = join(toNm, entry);
     if (!accept(entry) || entryExists(dest)) continue;
     linkDir(abs, dest);
+    recorded?.add(entry);
   }
 }
 
@@ -288,22 +339,18 @@ function prepareTypesRoot(opts) {
   const { root, packages } = opts;
   const typesNm = resolveTypesRoot(/** @type {string} */ (opts.typesRoot));
 
-  const tmp = mkdtempSync(join(tmpdir(), 'dsh-seam-env-'));
-  let disposed = false;
-  const dispose = () => {
-    if (disposed) return;
-    disposed = true;
-    rmSync(tmp, { recursive: true, force: true });
-  };
+  const { dir: tmp, dispose } = createManagedTempDir('dsh-seam-env-');
   try {
     const nm = join(tmp, 'node_modules');
     mkdirSync(join(nm, SCOPE), { recursive: true });
+    /** @type {Set<string>} */
+    const fromTypesRoot = new Set();
 
     // dsh-* 全部且仅从 types-root 取，防止回退到本地旧版 dsh-* 造成假阴性
-    linkTopLevelEntries(typesNm, nm, (name) => isDshPackage(name));
+    linkTopLevelEntries(typesNm, nm, (name) => isDshPackage(name), fromTypesRoot);
     // 非 dsh-* 包本地优先（近者优先），types-root 兜底，最后补 pnpm 同级依赖
     for (const localNm of localNodeModulesDirs(root)) linkTopLevelEntries(localNm, nm, (name) => !isDshPackage(name));
-    linkTopLevelEntries(typesNm, nm, (name) => !isDshPackage(name));
+    linkTopLevelEntries(typesNm, nm, (name) => !isDshPackage(name), fromTypesRoot);
     linkPnpmSiblingDeps(nm);
 
     /** @type {EnvPackage[]} */
@@ -320,7 +367,8 @@ function prepareTypesRoot(opts) {
           hint: '请先在本地安装该包，或在 --types-root 中提供该包',
         });
       }
-      list.push({ name, version: readPackageVersion(dir), source: isDshPackage(name) ? 'types-root' : 'local' });
+      const source = isDshPackage(name) || fromTypesRoot.has(name) ? 'types-root' : 'local';
+      list.push({ name, version: readPackageVersion(dir), source });
     }
 
     const hostDir = join(nm, ...HOST_PACKAGE.split('/'));
@@ -378,13 +426,7 @@ async function prepareUpstream(opts) {
   const { root, manifest, packages } = opts;
   const hostVersion = opts.resolvedHostVersion ?? (await resolveHostVersion(/** @type {string} */ (opts.upstream)));
 
-  const tmp = mkdtempSync(join(tmpdir(), 'dsh-seam-env-'));
-  let disposed = false;
-  const dispose = () => {
-    if (disposed) return;
-    disposed = true;
-    rmSync(tmp, { recursive: true, force: true });
-  };
+  const { dir: tmp, dispose } = createManagedTempDir('dsh-seam-env-');
   try {
     const nm = join(tmp, 'node_modules');
     mkdirSync(join(nm, SCOPE), { recursive: true });
