@@ -6,7 +6,7 @@
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
@@ -552,4 +552,102 @@ test('prepareEnvironment：--types-root 非 dsh-* 基础包准确标注实际来
     assert.equal(exitCode, 143);
     assert.deepEqual(readdirSync(isoTmp), [], '收到 SIGTERM 后应自动清理全部临时目录');
   }
+});
+
+test('verify --recursive --upstream 跨子包复用上游包缓存（零重复 npm pack）且零临时目录残留', (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'dsh-seam-rec-cache-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+
+  const tarStore = join(work, 'tars');
+  mkdirSync(tarStore, { recursive: true });
+  const sessionTar = join(tarStore, 'dsh-session-0.3.0-rc.1.tgz');
+  const brandTar = join(tarStore, 'dsh-brand-0.3.0-rc.1.tgz');
+  buildFakeTarball(
+    work,
+    '@deepseek-ai/dsh-session',
+    {
+      version: '0.3.0-rc.1',
+      manifest: { dependencies: { '@deepseek-ai/dsh-brand': '0.3.0-rc.1' } },
+      dts: `import type { Context } from '@deepseek-ai/cordis';
+import type { Brand } from '@deepseek-ai/dsh-brand';
+export interface Session { id: string; brand: Brand; }
+export interface SessionService { get(id: string): Session | undefined; }
+declare module '@deepseek-ai/cordis' { interface Context { sessions: SessionService; } }
+`,
+    },
+    sessionTar,
+  );
+  buildFakeTarball(work, '@deepseek-ai/dsh-brand', { version: '0.3.0-rc.1', dts: `export interface Brand { name: string; }\n` }, brandTar);
+
+  const mono = join(work, 'mono');
+  mkdirSync(join(mono, 'packages', 'p1', 'src'), { recursive: true });
+  mkdirSync(join(mono, 'packages', 'p2', 'src'), { recursive: true });
+  writeFileSync(join(mono, 'package.json'), JSON.stringify({ name: 'mono', private: true, workspaces: ['packages/*'] }));
+  // 根部放置共享 node_modules（hoist）
+  mkdirSync(join(mono, 'node_modules', '@deepseek-ai'), { recursive: true });
+  symlinkSync(
+    join(REPO_ROOT, 'node_modules', '@deepseek-ai', 'cordis'),
+    join(mono, 'node_modules', '@deepseek-ai', 'cordis'),
+    'junction',
+  );
+  writeFakeUpstream(mono, '@deepseek-ai/dsh-session', {
+    version: '0.2.2-rc.5',
+    dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { id: string; brand: { name: string }; }
+export interface SessionService { get(id: string): Session | undefined; }
+declare module '@deepseek-ai/cordis' { interface Context { sessions: SessionService; } }
+`,
+  });
+
+  for (const name of ['p1', 'p2']) {
+    const pDir = join(mono, 'packages', name);
+    writeFileSync(
+      join(pDir, 'package.json'),
+      JSON.stringify({
+        name,
+        version: '1.0.0',
+        type: 'module',
+        devDependencies: { '@deepseek-ai/cordis': '4.1.0', '@deepseek-ai/dsh-session': '0.2.2-rc.5' },
+      }),
+    );
+    writeFileSync(
+      join(pDir, 'src', 'index.ts'),
+      `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) {
+  const s = ctx.sessions.get('${name}');
+  if (s) console.log(s.brand.name);
+}
+`,
+    );
+  }
+
+  const logFile = join(work, 'npm.log');
+  const binDir = createFakeNpmBin(t, {
+    logFile,
+    views: { '@deepseek-ai/dsh@next': { status: 0, stdout: '"0.3.0-rc.1"\n' } },
+    packs: {
+      '@deepseek-ai/dsh-session@0.3.0-rc.1': sessionTar,
+      '@deepseek-ai/dsh-brand@0.3.0-rc.1': brandTar,
+    },
+  });
+  const envTmp = join(work, 'iso-tmp');
+  mkdirSync(envTmp, { recursive: true });
+  const env = {
+    PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
+    TMPDIR: envTmp,
+    TMP: envTmp,
+    TEMP: envTmp,
+  };
+
+  const r = runSeamCli(['verify', '--recursive', '--root', mono, '--upstream', 'next'], { env });
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+
+  const packLines = readFileSync(logFile, 'utf8')
+    .trim()
+    .split(/\r?\n/)
+    .filter((l) => l.startsWith('pack '));
+  assert.equal(packLines.filter((l) => l === 'pack @deepseek-ai/dsh-session@0.3.0-rc.1').length, 1, 'dsh-session 应跨子包只 pack 一次');
+  assert.equal(packLines.filter((l) => l === 'pack @deepseek-ai/dsh-brand@0.3.0-rc.1').length, 1, '传递依赖 dsh-brand 应跨子包只 pack 一次');
+  assert.deepEqual(readdirSync(envTmp), [], '所有临时环境目录与缓存目录必须清理干净');
 });

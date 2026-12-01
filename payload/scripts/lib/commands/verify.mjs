@@ -7,7 +7,7 @@ import { flag, stringOption } from '../args.mjs';
 import { runAssemblyChecks } from '../assembly.mjs';
 import { COUPLING_FILE, buildSnapshot, loadSnapshot } from '../coupling.mjs';
 import { runDtsCheck } from '../dts-check.mjs';
-import { prepareEnvironment, resolveHostVersion } from '../env.mjs';
+import { createUpstreamCache, prepareEnvironment, resolveHostVersion } from '../env.mjs';
 import { EXIT_OK, EXIT_VIOLATION, UnverifiedError } from '../errors.mjs';
 import { scanPlugin } from '../extract.mjs';
 import { findLocalUpstreamDir, locatePlugin, resolveRootDir } from '../locate.mjs';
@@ -101,7 +101,7 @@ function printNonBlockingNotices(snap, scan, manifest) {
 /**
  * 在单个已定位的插件包上执行 verify。
  * @param {import('../locate.mjs').PluginTarget} target
- * @param {{ upstream?: string, resolvedHostVersion?: string, typesRoot?: string }} opts
+ * @param {{ upstream?: string, resolvedHostVersion?: string, upstreamCache?: import('../env.mjs').UpstreamCache, typesRoot?: string }} opts
  * @returns {Promise<number>}
  */
 export async function runVerifyOnTarget(target, opts) {
@@ -160,6 +160,7 @@ export async function runVerifyOnTarget(target, opts) {
     packages,
     upstream: opts.upstream,
     resolvedHostVersion: opts.resolvedHostVersion,
+    upstreamCache: opts.upstreamCache,
     typesRoot: opts.typesRoot,
   });
 
@@ -246,9 +247,14 @@ export async function runVerify(parsed) {
   if (flag(parsed, 'recursive')) {
     const plugins = discoverWorkspacePlugins(dir);
     const resolvedHostVersion = upstream !== undefined ? await resolveHostVersion(upstream) : undefined;
-    return runRecursiveOnPlugins('verify', dir, plugins, (target) =>
-      runVerifyOnTarget(target, { upstream, resolvedHostVersion, typesRoot }),
-    );
+    const upstreamCache = resolvedHostVersion !== undefined ? createUpstreamCache(resolvedHostVersion) : undefined;
+    try {
+      return await runRecursiveOnPlugins('verify', dir, plugins, (target) =>
+        runVerifyOnTarget(target, { upstream, resolvedHostVersion, upstreamCache, typesRoot }),
+      );
+    } finally {
+      upstreamCache?.dispose();
+    }
   }
   const target = locatePlugin(dir);
   return runVerifyOnTarget(target, { upstream, typesRoot });

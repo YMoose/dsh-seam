@@ -16,6 +16,7 @@ export { findPackageDir };
 export const PROBE_BASENAME = '__dsh_seam_probe__.mts';
 const HOST_PACKAGE = '@deepseek-ai/dsh';
 const SCOPE = '@deepseek-ai';
+const UPSTREAM_CONCURRENCY = 6;
 
 /** @type {Set<string>} */
 const activeTempDirs = new Set();
@@ -265,6 +266,7 @@ async function extractPackage(tarball, workDir, dest) {
  * @property {string[]} packages 耦合面引用到的上游包（包名，不含子路径）
  * @property {string} [upstream] `--upstream <spec>`
  * @property {string} [resolvedHostVersion] 已预先解析好的宿主版本号（供 `--recursive --upstream` 复用）
+ * @property {UpstreamCache} [upstreamCache] 跨子包共享的上游包下载与解压缓存（供 `--recursive --upstream` 复用）
  * @property {string} [typesRoot] `--types-root <dir>`
  */
 
@@ -412,6 +414,90 @@ async function fetchHostManifestDeps(hostVersion) {
 }
 
 /**
+ * @typedef {{ dir: string, version: string | null, deps: Map<string, string> }} CachedUpstreamPkg
+ * @typedef {{
+ *   hostVersion: string,
+ *   getHostManifestDeps: () => Promise<Map<string, string>>,
+ *   fetchPackage: (pkgSpec: string) => Promise<CachedUpstreamPkg | null>,
+ *   dispose: () => void,
+ * }} UpstreamCache
+ */
+
+/**
+ * 创建 `--upstream` 共享缓存（按 `name@spec` 去重拉取与解压、限制并发度、隔离每次 pack 目录防文件名碰撞，并在退出/中断时自动清理）。
+ * @param {string} hostVersion
+ * @returns {UpstreamCache}
+ */
+export function createUpstreamCache(hostVersion) {
+  const { dir: cacheRoot, dispose } = createManagedTempDir('dsh-seam-cache-');
+  const tarDir = join(cacheRoot, 'tarballs');
+  const pkgsDir = join(cacheRoot, 'packages');
+  const extractDir = join(cacheRoot, 'extract');
+  mkdirSync(tarDir, { recursive: true });
+  mkdirSync(pkgsDir, { recursive: true });
+
+  /** @type {Promise<Map<string, string>> | null} */
+  let hostManifestDepsPromise = null;
+  /** @type {Map<string, Promise<CachedUpstreamPkg | null>>} */
+  const entries = new Map();
+  let seq = 0;
+
+  let active = 0;
+  /** @type {(() => void)[]} */
+  const waiters = [];
+  /**
+   * @template T
+   * @param {() => Promise<T>} task
+   * @returns {Promise<T>}
+   */
+  const runLimited = async (task) => {
+    if (active >= UPSTREAM_CONCURRENCY) {
+      await new Promise((res) => waiters.push(() => res(undefined)));
+    }
+    active++;
+    try {
+      return await task();
+    } finally {
+      active--;
+      const next = waiters.shift();
+      if (next) next();
+    }
+  };
+
+  /** @param {string} pkgSpec */
+  const fetchPackage = (pkgSpec) => {
+    const existing = entries.get(pkgSpec);
+    if (existing) return existing;
+    const p = runLimited(async () => {
+      const id = String(seq++);
+      const workTarDir = join(tarDir, id);
+      mkdirSync(workTarDir, { recursive: true });
+      const tarball = await npmPack(pkgSpec, workTarDir);
+      if (!tarball) return null;
+      const dest = join(pkgsDir, id);
+      await extractPackage(tarball, join(extractDir, id), dest);
+      const manifest = readPackageManifest(dest);
+      return {
+        dir: dest,
+        version: manifest && typeof manifest.version === 'string' ? manifest.version : null,
+        deps: manifest ? dshDependencies(manifest) : new Map(),
+      };
+    });
+    entries.set(pkgSpec, p);
+    return p;
+  };
+
+  const getHostManifestDeps = () => {
+    if (hostManifestDepsPromise === null) {
+      hostManifestDepsPromise = fetchHostManifestDeps(hostVersion);
+    }
+    return hostManifestDepsPromise;
+  };
+
+  return { hostVersion, getHostManifestDeps, fetchPackage, dispose };
+}
+
+/**
  * `--upstream <spec>` 模式（2B 严格同版规则）：
  * - 先解析宿主 `@deepseek-ai/dsh@<spec>` 为具体版本 `V`（不存在 → exit 2）；
  * - 目标版本下按同版 `V`（或宿主 manifest 显式声明版本）拉取所需 `@deepseek-ai/dsh-*` 及其传递闭包；
@@ -424,14 +510,18 @@ async function fetchHostManifestDeps(hostVersion) {
  */
 async function prepareUpstream(opts) {
   const { root, manifest, packages } = opts;
-  const hostVersion = opts.resolvedHostVersion ?? (await resolveHostVersion(/** @type {string} */ (opts.upstream)));
-
-  const { dir: tmp, dispose } = createManagedTempDir('dsh-seam-env-');
+  const hostVersion =
+    opts.upstreamCache?.hostVersion ?? opts.resolvedHostVersion ?? (await resolveHostVersion(/** @type {string} */ (opts.upstream)));
+  const ownedCache = opts.upstreamCache ? null : createUpstreamCache(hostVersion);
+  const cache = opts.upstreamCache ?? /** @type {UpstreamCache} */ (ownedCache);
+  const { dir: tmp, dispose: disposeTmp } = createManagedTempDir('dsh-seam-env-');
+  const dispose = () => {
+    disposeTmp();
+    ownedCache?.dispose();
+  };
   try {
     const nm = join(tmp, 'node_modules');
     mkdirSync(join(nm, SCOPE), { recursive: true });
-    const tarDir = join(tmp, 'tarballs');
-    mkdirSync(tarDir, { recursive: true });
     /** @type {string[]} */
     const notices = [];
     /** @type {string[]} */
@@ -440,58 +530,66 @@ async function prepareUpstream(opts) {
     const placed = new Map();
 
     const referencedSet = new Set(packages.filter(isDshPackage));
-    /** @type {Map<string, { origin: 'referenced' | 'manifest' | 'transitive', declaredSpec?: string }>} */
-    const queue = new Map();
-    for (const name of referencedSet) {
-      queue.set(name, { origin: 'referenced' });
+    /** @type {Set<string>} */
+    const visited = new Set();
+    /** @type {{ name: string, origin: 'referenced' | 'manifest' | 'transitive', declaredSpec?: string }[]} */
+    let frontier = [];
+    for (const name of [...referencedSet].sort()) {
+      visited.add(name);
+      frontier.push({ name, origin: 'referenced' });
     }
-    for (const name of upstreamDependencies(manifest).keys()) {
-      if (isDshPackage(name) && !queue.has(name)) {
-        queue.set(name, { origin: 'manifest' });
+    for (const name of [...upstreamDependencies(manifest).keys()].sort()) {
+      if (isDshPackage(name) && !visited.has(name)) {
+        visited.add(name);
+        frontier.push({ name, origin: 'manifest' });
       }
     }
 
-    /** @type {Map<string, string> | null} */
-    let hostManifestDeps = null;
-    const getHostManifestDeps = async () => {
-      if (hostManifestDeps === null) hostManifestDeps = await fetchHostManifestDeps(hostVersion);
-      return hostManifestDeps;
+    /** @param {{ name: string, origin: 'referenced' | 'manifest' | 'transitive', declaredSpec?: string }} item */
+    const resolveItem = async (item) => {
+      let pkg = await cache.fetchPackage(`${item.name}@${hostVersion}`);
+      if (!pkg && item.declaredSpec !== undefined && item.declaredSpec !== hostVersion) {
+        pkg = await cache.fetchPackage(`${item.name}@${item.declaredSpec}`);
+      }
+      if (!pkg && item.name !== HOST_PACKAGE) {
+        const hostDeps = await cache.getHostManifestDeps();
+        const hostSpec = hostDeps.get(item.name);
+        if (hostSpec !== undefined && hostSpec !== hostVersion && hostSpec !== item.declaredSpec) {
+          pkg = await cache.fetchPackage(`${item.name}@${hostSpec}`);
+        }
+      }
+      return pkg;
     };
 
-    let seq = 0;
-    for (const [name, meta] of queue) {
-      const dest = join(nm, ...name.split('/'));
-      let tarball = await npmPack(`${name}@${hostVersion}`, tarDir);
-      if (!tarball && meta.declaredSpec !== undefined && meta.declaredSpec !== hostVersion) {
-        tarball = await npmPack(`${name}@${meta.declaredSpec}`, tarDir);
-      }
-      if (!tarball && name !== HOST_PACKAGE) {
-        const hostDeps = await getHostManifestDeps();
-        const hostSpec = hostDeps.get(name);
-        if (hostSpec !== undefined && hostSpec !== hostVersion && hostSpec !== meta.declaredSpec) {
-          tarball = await npmPack(`${name}@${hostSpec}`, tarDir);
+    while (frontier.length > 0) {
+      const results = await Promise.all(frontier.map((item) => resolveItem(item)));
+      /** @type {typeof frontier} */
+      const nextFrontier = [];
+      for (let i = 0; i < frontier.length; i++) {
+        const item = frontier[i];
+        const pkg = results[i];
+        if (!pkg) {
+          if (item.origin === 'referenced') {
+            missingUpstreamPackages.push(item.name);
+            continue;
+          }
+          if (item.origin === 'manifest') {
+            notices.push(`目标版本 ${hostVersion} 中不存在 ${item.name}（仅声明于 package.json，未被静态耦合面引用，已跳过）`);
+            continue;
+          }
+          throw new UnverifiedError(`目标版本 ${hostVersion} 的传递依赖 ${item.name} 在 npm registry 中不存在（无法装配完整上游依赖树）`);
+        }
+        const dest = join(nm, ...item.name.split('/'));
+        linkDir(pkg.dir, dest);
+        placed.set(item.name, { name: item.name, version: pkg.version, source: 'upstream' });
+        for (const dep of [...pkg.deps.keys()].sort()) {
+          if (!visited.has(dep)) {
+            visited.add(dep);
+            nextFrontier.push({ name: dep, origin: 'transitive', declaredSpec: pkg.deps.get(dep) });
+          }
         }
       }
-      if (!tarball) {
-        if (meta.origin === 'referenced') {
-          missingUpstreamPackages.push(name);
-          continue;
-        }
-        if (meta.origin === 'manifest') {
-          notices.push(`目标版本 ${hostVersion} 中不存在 ${name}（仅声明于 package.json，未被静态耦合面引用，已跳过）`);
-          continue;
-        }
-        throw new UnverifiedError(`目标版本 ${hostVersion} 的传递依赖 ${name} 在 npm registry 中不存在（无法装配完整上游依赖树）`);
-      }
-
-      await extractPackage(tarball, join(tmp, 'extract', String(seq++)), dest);
-      placed.set(name, { name, version: readPackageVersion(dest), source: 'upstream' });
-      const m = readPackageManifest(dest);
-      if (m) {
-        for (const [dep, spec] of dshDependencies(m)) {
-          if (!queue.has(dep)) queue.set(dep, { origin: 'transitive', declaredSpec: spec });
-        }
-      }
+      frontier = nextFrontier;
     }
 
     // 非 dsh-* 基础包从本地 node_modules 软链过来（cordis、cosmokit、@types/* 等）

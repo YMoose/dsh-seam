@@ -166,6 +166,7 @@ export function buildFakeTarball(workDir, pkgName, spec, outTarball) {
  * @param {{
  *   views?: Record<string, { status: number, stdout?: string, stderr?: string }>,
  *   packs?: Record<string, string>,
+ *   logFile?: string,
  * }} config
  * @returns {string} 可置于 PATH 最前的 binDir
  */
@@ -180,12 +181,13 @@ export function createFakeNpmBin(t, config) {
   const implPath = join(work, 'npm-shim.mjs');
   writeFileSync(
     implPath,
-    `import { copyFileSync, readFileSync } from 'node:fs';
+    `import { appendFileSync, copyFileSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 const cfg = JSON.parse(readFileSync(${JSON.stringify(cfgPath)}, 'utf8'));
 const args = process.argv.slice(2);
 const cmd = args[0];
 const spec = args[1];
+if (cfg.logFile) appendFileSync(cfg.logFile, cmd + ' ' + spec + '\\n');
 if (cmd === 'view') {
   const hit = cfg.views?.[spec];
   if (hit) {
