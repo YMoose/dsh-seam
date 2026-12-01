@@ -6,7 +6,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { UnverifiedError } from './errors.mjs';
-import { findLocalUpstreamDir, findPackageDir } from './locate.mjs';
+import { findLocalUpstreamDir, findPackageDir, localNodeModulesDirs } from './locate.mjs';
 import { killActiveProcesses, npmPack, npmView, runProcess } from './npm.mjs';
 import { upstreamDependencies } from './package-json.mjs';
 import { compareVersions, parseVersion } from './semver.mjs';
@@ -125,23 +125,6 @@ function dshDependencies(manifest) {
     }
   }
   return out;
-}
-
-/**
- * 从插件根目录向上的所有 node_modules（近者优先）。
- * @param {string} root
- */
-function localNodeModulesDirs(root) {
-  /** @type {string[]} */
-  const out = [];
-  let cur = resolve(root);
-  while (true) {
-    const nm = join(cur, 'node_modules');
-    if (existsSync(nm) && isDirectory(nm)) out.push(nm);
-    const parent = dirname(cur);
-    if (parent === cur) return out;
-    cur = parent;
-  }
 }
 
 /** @param {string} target @param {string} linkPath */

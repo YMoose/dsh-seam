@@ -43,6 +43,28 @@ export function findLocalUpstreamDir(startDir) {
 }
 
 /**
+ * 从目录向上收集全部存在的 `node_modules`（近者优先，与 Node/TS 模块解析向上寻址规则一致）。
+ * @param {string} startDir
+ * @returns {string[]}
+ */
+export function localNodeModulesDirs(startDir) {
+  /** @type {string[]} */
+  const out = [];
+  let cur = resolve(startDir);
+  while (true) {
+    const nm = join(cur, 'node_modules');
+    try {
+      if (statSync(nm).isDirectory()) out.push(nm);
+    } catch {
+      // 不存在或无权限时忽略
+    }
+    const parent = dirname(cur);
+    if (parent === cur) return out;
+    cur = parent;
+  }
+}
+
+/**
  * 从目录向上查找 `node_modules/<name>`（需含 package.json）；找不到返回 null。
  * @param {string} startDir
  * @param {string} name

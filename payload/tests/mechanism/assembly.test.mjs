@@ -709,3 +709,81 @@ export const b: Brand = { name: 'x' };
   assert.ok(elapsedMs < 2500, `首个失败后应立即中止在途任务，实际耗时 ${elapsedMs}ms`);
   assert.deepEqual(readdirSync(envTmp), [], '在途任务中止后隔离 TMPDIR 必须零残留');
 });
+
+test('装配层 2A：monorepo 子包与根 node_modules 跨层混装（含子包仅含 cordis 时）均检出 lockstep 违约', (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'dsh-seam-mono-lockstep-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+
+  // 场景 1：子包安装 dsh-session@0.2.2-rc.5，monorepo 根部 hoist dsh-tools@0.2.2-rc.3（均满足 ^0.2.2-rc.3）
+  const mono1 = join(work, 'mono-split');
+  const p1 = join(mono1, 'packages', 'p1');
+  mkdirSync(join(p1, 'src'), { recursive: true });
+  writeFileSync(join(mono1, 'package.json'), JSON.stringify({ name: 'mono-split', private: true, workspaces: ['packages/*'] }));
+  writeFakeUpstream(mono1, '@deepseek-ai/dsh-tools', { version: '0.2.2-rc.3', dts: `export interface Tool { id: string; }\n` });
+  mkdirSync(join(p1, 'node_modules', '@deepseek-ai'), { recursive: true });
+  symlinkSync(join(REPO_ROOT, 'node_modules', '@deepseek-ai', 'cordis'), join(p1, 'node_modules', '@deepseek-ai', 'cordis'), 'junction');
+  writeFakeUpstream(p1, '@deepseek-ai/dsh-session', { version: '0.2.2-rc.5', dts: DEFAULT_SESSION_DTS });
+  writeFileSync(
+    join(p1, 'package.json'),
+    JSON.stringify({
+      name: 'p1',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: {
+        '@deepseek-ai/dsh-session': '^0.2.2-rc.3',
+        '@deepseek-ai/dsh-tools': '^0.2.2-rc.3',
+      },
+    }),
+  );
+  writeFileSync(
+    join(p1, 'src', 'index.ts'),
+    `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+import type { Tool } from '@deepseek-ai/dsh-tools';
+export function apply(ctx: Context, tool: Tool) {
+  void ctx.sessions.get(tool.id);
+}
+`,
+  );
+
+  const rSplit = runSeamCli(['verify', '--root', p1]);
+  assert.equal(rSplit.code, 1, rSplit.stderr + rSplit.stdout);
+  assert.match(rSplit.stderr, /装配层\/lockstep/);
+
+  // 场景 2：子包 node_modules/@deepseek-ai 中仅有 cordis，根部 node_modules 混装两个版本的 dsh-* → 不得因遇到 cordis 提前截断而放行
+  const mono2 = join(work, 'mono-cordis-only');
+  const p2 = join(mono2, 'packages', 'p2');
+  mkdirSync(join(p2, 'src'), { recursive: true });
+  writeFileSync(join(mono2, 'package.json'), JSON.stringify({ name: 'mono-cordis-only', private: true, workspaces: ['packages/*'] }));
+  writeFakeUpstream(mono2, '@deepseek-ai/dsh-session', { version: '0.2.2-rc.5', dts: DEFAULT_SESSION_DTS });
+  writeFakeUpstream(mono2, '@deepseek-ai/dsh-tools', { version: '0.2.2-rc.3', dts: `export interface Tool { id: string; }\n` });
+  mkdirSync(join(p2, 'node_modules', '@deepseek-ai'), { recursive: true });
+  symlinkSync(join(REPO_ROOT, 'node_modules', '@deepseek-ai', 'cordis'), join(p2, 'node_modules', '@deepseek-ai', 'cordis'), 'junction');
+  writeFileSync(
+    join(p2, 'package.json'),
+    JSON.stringify({
+      name: 'p2',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: {
+        '@deepseek-ai/dsh-session': '^0.2.2-rc.3',
+        '@deepseek-ai/dsh-tools': '^0.2.2-rc.3',
+      },
+    }),
+  );
+  writeFileSync(
+    join(p2, 'src', 'index.ts'),
+    `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) {
+  void ctx.sessions.get('1');
+}
+`,
+  );
+
+  const rCordisOnly = runSeamCli(['verify', '--root', p2]);
+  assert.equal(rCordisOnly.code, 1, rCordisOnly.stderr + rCordisOnly.stdout);
+  assert.match(rCordisOnly.stderr, /装配层\/lockstep/);
+});

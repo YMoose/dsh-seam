@@ -11,10 +11,10 @@
 //   4. package.json#dsh.client.inject 字段格式校验（离线 exit 1）与 npm registry 存在性探测（仅 --upstream；子路径按根包名查、本地路径提示跳过）。
 
 import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { findPackageDir, isDshPackage, readPackageManifest, readPackageVersion } from './env.mjs';
 import { UnverifiedError } from './errors.mjs';
-import { toPosix } from './locate.mjs';
+import { localNodeModulesDirs, toPosix } from './locate.mjs';
 import { npmView } from './npm.mjs';
 import { DEP_FIELDS, depField } from './package-json.mjs';
 import { isValidRange, parseVersion, satisfies } from './semver.mjs';
@@ -94,28 +94,6 @@ function scanNodeModulesForDsh(nmDir, baseRoot, out, visitedNms, depth = 0) {
     }
     const nestedNm = join(abs, 'node_modules');
     if (isDir(nestedNm)) scanNodeModulesForDsh(nestedNm, baseRoot, out, visitedNms, depth + 1);
-  }
-}
-
-/**
- * 收集本地模式下插件可见的 `node_modules` 列表：
- * 从插件根目录开始向上，直到遇到第一个包含 `@deepseek-ai` 的祖先 `node_modules` 为止。
- * @param {string} root
- * @returns {string[]}
- */
-function reachableLocalNodeModules(root) {
-  /** @type {string[]} */
-  const out = [];
-  let cur = resolve(root);
-  while (true) {
-    const nm = join(cur, 'node_modules');
-    if (isDir(nm)) {
-      out.push(nm);
-      if (isDir(join(nm, SCOPE))) return out;
-    }
-    const parent = dirname(cur);
-    if (parent === cur) return out;
-    cur = parent;
   }
 }
 
@@ -264,7 +242,7 @@ export function checkLockstep(root, manifest, env) {
   // 3) 综合核对本地可见依赖树（含嵌套副本）与 package.json 精确声明的 2A 严格同版对齐（混装 → exit 1）
   /** @type {{ name: string, version: string, normalized: string | null, where: string }[]} */
   const entries = [];
-  for (const nm of reachableLocalNodeModules(root)) {
+  for (const nm of localNodeModulesDirs(root)) {
     scanNodeModulesForDsh(nm, root, entries, visitedNms);
   }
   entries.push(...exactDecls);
