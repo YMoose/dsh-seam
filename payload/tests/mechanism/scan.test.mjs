@@ -304,6 +304,7 @@ export function apply(ctx: Context) {
   const c2 = runSeamCli(['scan', '--check', '--root', dir]);
   assert.equal(c2.code, 1);
   assert.match(c2.stderr, /不同步/);
+  assert.match(c2.stderr, /\[fieldPaths\]/);
 
   // 磁盘存在旧版 schemaVersion 1 → scan --check 拒绝(2)，scan --write 允许原地迁移升级到 v2(0)
   writeFileSync(join(dir, 'coupling.json'), JSON.stringify({ schemaVersion: 1, fieldPaths: {} }));
@@ -402,7 +403,9 @@ export function f(s: Session) {
   const rUncovered = runSeamCli(['scan', '--check', '--implicit', '--root', dir]);
   assert.equal(rUncovered.code, 1);
   assert.match(rUncovered.stderr, /未被 defineSeamTest 覆盖/);
+  assert.match(rUncovered.stderr, new RegExp(ids[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.match(rUncovered.stderr, /已失效/);
+  assert.match(rUncovered.stderr, /stale\/id/);
 
   // 全部覆盖且包含一条多余失效 ID → 1
   writeFileSync(

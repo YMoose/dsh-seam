@@ -15,6 +15,10 @@ export const log = {
   violation(msg, depth = 0) {
     process.stderr.write(indent(`✗ ${msg}`, depth) + '\n');
   },
+  /** 违约明细行（与 violation 同写 stderr）。 @param {string} msg @param {number} [depth] */
+  violationDetail(msg, depth = 1) {
+    process.stderr.write(indent(msg, depth) + '\n');
+  },
   /** 未能完成验证的原因。 @param {string} msg @param {string} [hint] */
   unverified(msg, hint) {
     process.stderr.write(`✗ 未能完成验证：${msg}\n`);

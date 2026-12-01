@@ -153,9 +153,9 @@ export function runScanOnTarget(target, opts) {
       code = EXIT_VIOLATION;
       log.violation(`${COUPLING_FILE} 与源码不同步：`);
       for (const d of diffs) {
-        log.detail(`[${d.section}]`, 1);
-        for (const a of d.added) log.detail(`+ ${a}`, 2);
-        for (const r of d.removed) log.detail(`- ${r}`, 2);
+        log.violationDetail(`[${d.section}]`, 1);
+        for (const a of d.added) log.violationDetail(`+ ${a}`, 2);
+        for (const r of d.removed) log.violationDetail(`- ${r}`, 2);
       }
     } else {
       log.ok(`${COUPLING_FILE} 与源码同步`);
@@ -182,12 +182,12 @@ export function runScanOnTarget(target, opts) {
     if (uncovered.length > 0) {
       code = EXIT_VIOLATION;
       log.violation(`存在 ${uncovered.length} 处未被 defineSeamTest 覆盖的隐含依赖：`);
-      for (const u of uncovered) log.detail(`${u.id}  (${u.file}:${u.line})`, 1);
+      for (const u of uncovered) log.violationDetail(`${u.id}  (${u.file}:${u.line})`, 1);
     }
     if (stale.length > 0) {
       code = EXIT_VIOLATION;
       log.violation(`存在 ${stale.length} 条已失效的 defineSeamTest 条目：`);
-      for (const [id, sites] of stale) log.detail(`${id}  (${sites.join(', ')})`, 1);
+      for (const [id, sites] of stale) log.violationDetail(`${id}  (${sites.join(', ')})`, 1);
     }
     if (uncovered.length === 0 && stale.length === 0) {
       log.ok(`隐含依赖覆盖校验通过（${scan.implicit.length} 处）`);
