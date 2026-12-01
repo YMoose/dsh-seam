@@ -13,5 +13,5 @@
     "resolveJsonModule": true
   },
   "include": ["cli.mjs", "payload/**/*.mjs", "payload/**/*.d.mts"],
-  "exclude": ["node_modules", "new-implement"]
+  "exclude": ["node_modules"]
 }
