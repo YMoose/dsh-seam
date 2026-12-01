@@ -11,6 +11,23 @@ import { Context, Inject } from '@deepseek-ai/cordis';
 const FIBER_STATE_ACTIVE = 2;
 const EXPECTED_SCHEMA_VERSION = 2;
 
+/** @type {{ test: TestRegisterFn, describe?: DescribeRegisterFn } | null} */
+let loadedVitest = null;
+if (process.env.VITEST) {
+  try {
+    const vitestSpec = 'vitest';
+    const vitest = await import(vitestSpec);
+    if (typeof vitest?.test === 'function') {
+      loadedVitest = {
+        test: vitest.test,
+        describe: typeof vitest.describe === 'function' ? vitest.describe : undefined,
+      };
+    }
+  } catch {
+    // 找不到 vitest 或无法动态导入时回退到 globals 或显式传参提示
+  }
+}
+
 /**
  * @typedef {{ method: string, args: unknown[] }} MockCall
  * @typedef {Record<PropertyKey, unknown> & { readonly calls: MockCall[] }} MockService
@@ -399,12 +416,11 @@ function readInjectedServices(rootDir) {
 }
 
 /**
- * 自动适配当前测试框架：显式传入 > Vitest（globals 或 require） > Node.js `node:test`。
+ * 自动适配当前测试框架：显式传入 > Vitest（globals 或 ESM import） > Node.js `node:test`。
  * @param {RunSeamTestsOptions} options
- * @param {string} rootDir
  * @returns {{ test: TestRegisterFn, describe?: DescribeRegisterFn }}
  */
-function resolveTestRunner(options, rootDir) {
+function resolveTestRunner(options) {
   if (typeof options.test === 'function') {
     return { test: options.test, describe: options.describe };
   }
@@ -413,14 +429,8 @@ function resolveTestRunner(options, rootDir) {
     if (typeof g.test === 'function') {
       return { test: g.test, describe: typeof g.describe === 'function' ? g.describe : undefined };
     }
-    try {
-      const req = createRequire(join(rootDir, 'package.json'));
-      const vitest = req('vitest');
-      if (typeof vitest?.test === 'function') {
-        return { test: vitest.test, describe: typeof vitest.describe === 'function' ? vitest.describe : undefined };
-      }
-    } catch {
-      // 回落到明确指引
+    if (loadedVitest) {
+      return loadedVitest;
     }
     throw new Error('在 Vitest 环境下未能自动加载 test/describe；请启用 globals 或向 runSeamTests 显式传入 { test, describe }');
   }
@@ -441,7 +451,7 @@ export function runSeamTests(options) {
   }
   const rootDir = resolve(options.root ?? process.cwd());
   const injectedServices = readInjectedServices(rootDir);
-  const runner = resolveTestRunner(options, rootDir);
+  const runner = resolveTestRunner(options);
   const cases = options.tests ?? [];
 
   const registerAll = () => {

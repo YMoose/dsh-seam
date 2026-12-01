@@ -6,7 +6,7 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -231,5 +231,83 @@ runSeamTests({
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   const r = spawnSync(process.execPath, ['--test', testFile], { env, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+});
+
+test('runSeamTests 在 Vitest 默认模式（globals: false + ESM-only vitest）下通过 ESM import 自动加载 test/describe', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-seam-vitest-esm-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  mkdirSync(join(dir, 'node_modules', '@deepseek-ai'), { recursive: true });
+  mkdirSync(join(dir, 'node_modules', 'vitest'), { recursive: true });
+  mkdirSync(join(dir, 'tests', 'seam'), { recursive: true });
+
+  symlinkSync(
+    join(REPO_ROOT, 'node_modules', '@deepseek-ai', 'cordis'),
+    join(dir, 'node_modules', '@deepseek-ai', 'cordis'),
+    'junction',
+  );
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'vitest-esm-fixture', type: 'module' }));
+  writeFileSync(join(dir, 'coupling.json'), JSON.stringify({ schemaVersion: 2, injectedServices: ['sessions'] }));
+  copyFileSync(join(REPO_ROOT, 'payload', 'tests', 'seam', 'index.mjs'), join(dir, 'tests', 'seam', 'index.mjs'));
+
+  // 模拟 Vitest 4/5：CJS require('vitest') 必抛错，仅 ESM import('vitest') 可用
+  writeFileSync(
+    join(dir, 'node_modules', 'vitest', 'package.json'),
+    JSON.stringify({
+      name: 'vitest',
+      version: '4.1.0',
+      exports: { '.': { import: './index.mjs', require: './index.cjs' } },
+    }),
+  );
+  writeFileSync(
+    join(dir, 'node_modules', 'vitest', 'index.cjs'),
+    `throw new Error('Vitest cannot be imported in a CommonJS module using require()');\n`,
+  );
+  writeFileSync(
+    join(dir, 'node_modules', 'vitest', 'index.mjs'),
+    `export const registered = [];
+export function describe(title, fn) { registered.push({ kind: 'describe', title }); fn(); }
+export function test(name, fn) { registered.push({ kind: 'test', name, fn }); }
+`,
+  );
+
+  const testFile = join(dir, 'tests', 'seam.test.mjs');
+  writeFileSync(
+    testFile,
+    `import assert from 'node:assert/strict';
+import { registered } from 'vitest';
+import { defineSeamTest, mountPlugin, runSeamTests } from './seam/index.mjs';
+
+const plugin = {
+  name: 'vitest-esm-plugin',
+  inject: ['sessions'],
+  apply(ctx) {
+    ctx.on('ping', () => ctx.sessions.pong());
+  },
+};
+
+runSeamTests({
+  plugin,
+  root: ${JSON.stringify(dir)},
+  stubs: { sessions: { pong: () => 'PONG' } },
+  tests: [
+    defineSeamTest('src/index.ts#apply:as:x', async () => {
+      const h = await mountPlugin(plugin);
+      assert.equal(h.bail('ping'), 'PONG');
+    }),
+  ],
+});
+
+const tests = registered.filter((x) => x.kind === 'test');
+assert.equal(tests.length, 2);
+for (const item of tests) await item.fn();
+`,
+  );
+
+  /** @type {NodeJS.ProcessEnv} */
+  const env = { ...process.env, VITEST: 'true' };
+  delete env.NODE_TEST_CONTEXT;
+  const r = spawnSync(process.execPath, [testFile], { cwd: dir, env, encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr + r.stdout);
 });
