@@ -325,7 +325,16 @@ export function synthesizeProbe(snapshot, options) {
     });
   }
 
-  // 2. 内联 augmentation（L2）
+  // 2. 内联 augmentation（L2）：TS NodeNext 下需先将目标模块载入 Program，否则 declare module 会因未加载目标模块报 TS2664
+  for (const aug of safe.augmentations) {
+    if (emittedImports.has(aug.module)) continue;
+    emittedImports.add(aug.module);
+    push(`import type {} from ${JSON.stringify(aug.module)};`, {
+      kind: 'augmentation',
+      label: `内联扩展 ${aug.module} interface ${aug.interface}`,
+      sites: [aug.file],
+    });
+  }
   for (const aug of safe.augmentations) {
     /** @type {ProbeEntry} */
     const blockEntry = {

@@ -2,12 +2,15 @@
 // 单文件契约模式、--types-root、0/0 合法插件（exit 0 + 显式提示）与前置 exit 2 边界。
 
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
 import test from 'node:test';
 import {
   DEFAULT_SESSION_DTS,
   ROOT_CLI,
+  buildFakeTarball,
+  createFakeNpmBin,
   createPluginFixture,
   createTypesRoot,
   runSeamCli,
@@ -789,4 +792,69 @@ export function apply(ctx: Context, s: Session) {
   const rAmbOnly = runSeamCli(['verify', '--root', ambientOnlyDir]);
   assert.equal(rAmbOnly.code, 0, rAmbOnly.stderr + rAmbOnly.stdout);
   assert.match(rAmbOnly.stdout, /ambient:declare module "@deepseek-ai\/dsh-tools"/);
+});
+
+test('回归锚点：仅通过内联 declare module 耦合的上游包在 verify --upstream 下仍被拉取并检出冲突', (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'dsh-seam-aug-up-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const tarStore = join(work, 'tars');
+  mkdirSync(tarStore, { recursive: true });
+
+  const slotsOkTar = join(tarStore, 'slots-ok.tgz');
+  const slotsConflictTar = join(tarStore, 'slots-conflict.tgz');
+  buildFakeTarball(
+    work,
+    '@deepseek-ai/dsh-slots',
+    { version: '0.3.0-rc.1', dts: `export interface SlotMap { builtIn: string; }\n` },
+    slotsOkTar,
+  );
+  buildFakeTarball(
+    work,
+    '@deepseek-ai/dsh-slots',
+    { version: '0.3.0-rc.2', dts: `export interface SlotMap { myKey: number; }\n` },
+    slotsConflictTar,
+  );
+
+  // 注意：src/index.ts 没有任何 import from '@deepseek-ai/dsh-slots'，仅通过内联 declare module 耦合
+  const dir = createPluginFixture(t, {
+    manifest: {
+      name: 'aug-only-plugin',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: { '@deepseek-ai/dsh-slots': '0.2.2-rc.5' },
+    },
+    upstreams: {
+      '@deepseek-ai/dsh-slots': { version: '0.2.2-rc.5', dts: `export interface SlotMap { builtIn: string; }\n` },
+    },
+    files: {
+      'src/index.ts': `export {};
+declare module '@deepseek-ai/dsh-slots' {
+  interface SlotMap {
+    myKey: string;
+  }
+}
+`,
+    },
+  });
+
+  const binDir = createFakeNpmBin(t, {
+    views: {
+      '@deepseek-ai/dsh@0.3.0-rc.1': { status: 0, stdout: '"0.3.0-rc.1"\n' },
+      '@deepseek-ai/dsh@0.3.0-rc.2': { status: 0, stdout: '"0.3.0-rc.2"\n' },
+    },
+    packs: {
+      '@deepseek-ai/dsh-slots@0.3.0-rc.1': slotsOkTar,
+      '@deepseek-ai/dsh-slots@0.3.0-rc.2': slotsConflictTar,
+    },
+  });
+  const env = { PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` };
+
+  const ok = runSeamCli(['verify', '--root', dir, '--upstream', '0.3.0-rc.1'], { env });
+  assert.equal(ok.code, 0, ok.stderr + ok.stdout);
+
+  // 目标版本将 SlotMap.myKey 改为 number → 必须拉取 dsh-slots 并检出声明合并冲突（TS2717 → exit 1）
+  const conflict = runSeamCli(['verify', '--root', dir, '--upstream', '0.3.0-rc.2'], { env });
+  assert.equal(conflict.code, 1, conflict.stderr + conflict.stdout);
+  assert.match(conflict.stderr, /TS2717/);
 });
