@@ -14,11 +14,12 @@ import { compareVersions, isValidRange, parseVersion, satisfies } from '../../sc
 import { TOOL_VERSION } from '../../scripts/lib/version.mjs';
 import { REPO_ROOT } from './helpers.mjs';
 
-test('TOOL_VERSION 与根目录 package.json 保持一致', (t) => {
+test('TOOL_VERSION 与根目录 package.json 保持一致，且 typescript 声明于运行期 dependencies', (t) => {
   const pkgFile = join(REPO_ROOT, 'package.json');
   if (!existsSync(pkgFile)) return t.skip('缺少仓库根目录 package.json');
   const pkg = JSON.parse(readFileSync(pkgFile, 'utf8'));
   assert.equal(TOOL_VERSION, pkg.version);
+  assert.equal(typeof pkg.dependencies?.typescript, 'string', 'npx 零配置调用依赖工具侧 typescript 回退，必须声明于 dependencies');
 });
 
 test('worstExitCode 遵循 2 > 1 > 0 优先级', () => {
