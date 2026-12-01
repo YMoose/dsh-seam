@@ -605,3 +605,54 @@ export function apply(ctx: Context, j: LocalJsonValue, r: LocalRecArr, b: LocalD
   const v = runSeamCli(['verify', '--root', dir]);
   assert.equal(v.code, 0, v.stderr);
 });
+
+test('回归锚点：$ 前缀事件形参名扫描与判别字段类型拓宽（as string / : any）识别为隐含依赖', (t) => {
+  const dir = createPluginFixture(t, {
+    upstreams: {
+      '@deepseek-ai/dsh-session': {
+        dts: `import type { Context } from '@deepseek-ai/cordis';
+export type SessionEvent = { type: 'created'; id: string } | { type: 'closed'; reason: string };
+declare module '@deepseek-ai/cordis' {
+  interface Events { 'session/event'($event: SessionEvent): void; }
+}
+`,
+      },
+    },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+
+export function apply(ctx: Context) {
+  ctx.on('session/event', ($event) => {
+    if ($event.type === 'created') {
+      console.log($event.id);
+    }
+    if (($event.type as string) === 'private/a') {
+      console.log('private');
+    }
+    const kind: any = $event.type;
+    console.log(kind);
+  });
+}
+`,
+    },
+  });
+
+  const scan = scanPlugin(locatePlugin(dir));
+  const snap = buildSnapshot(scan);
+
+  // 1. `$event` 形参名正常挂到 event:session/event:0 锚点
+  const ev0 = snap.fieldPaths['event:session/event:0'];
+  assert.ok(ev0, '$ 前缀事件形参应被正常锚定');
+  assert.ok(
+    ev0.paths.some(
+      (p) =>
+        JSON.stringify(p.steps) === '[{"narrow":{"discriminant":{"prop":"type","values":["created"]}}},"id"]' &&
+        p.nonNull === true,
+    ),
+  );
+
+  // 2. `($event.type as string)` 与 `const kind: any = $event.type` 均识别为隐含依赖
+  assert.ok(scan.implicit.some((x) => x.kind === 'as' && x.text.includes('$event.type as string')));
+  assert.ok(scan.implicit.some((x) => x.kind === 'any' && x.text.includes('kind: any')));
+});
