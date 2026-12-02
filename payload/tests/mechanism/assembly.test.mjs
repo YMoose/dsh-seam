@@ -787,3 +787,84 @@ export function apply(ctx: Context) {
   assert.equal(rCordisOnly.code, 1, rCordisOnly.stderr + rCordisOnly.stdout);
   assert.match(rCordisOnly.stderr, /装配层\/lockstep/);
 });
+
+test('I5：manifest-only 包被上游目标包声明为缺失传递依赖时必须升级按传递依赖判 exit 2（不降级为 notice）', (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'dsh-seam-manifest-trans-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+
+  const tarStore = join(work, 'tars');
+  mkdirSync(tarStore, { recursive: true });
+  // 覆盖两种字典序：dsh-alpha < dsh-session 与 dsh-zebra > dsh-session
+  const sessionTarAlpha = join(tarStore, 'dsh-session-alpha.tgz');
+  buildFakeTarball(
+    work,
+    '@deepseek-ai/dsh-session',
+    {
+      version: '0.3.0-rc.1',
+      manifest: { dependencies: { '@deepseek-ai/dsh-alpha': '0.3.0-rc.1' } },
+      dts: DEFAULT_SESSION_DTS,
+    },
+    sessionTarAlpha,
+  );
+  const sessionTarZebra = join(tarStore, 'dsh-session-zebra.tgz');
+  buildFakeTarball(
+    work,
+    '@deepseek-ai/dsh-session',
+    {
+      version: '0.3.0-rc.2',
+      manifest: { dependencies: { '@deepseek-ai/dsh-zebra': '0.3.0-rc.2' } },
+      dts: DEFAULT_SESSION_DTS,
+    },
+    sessionTarZebra,
+  );
+
+  const dir = createPluginFixture(t, {
+    manifest: {
+      name: 'manifest-to-transitive',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: {
+        '@deepseek-ai/dsh-session': '0.2.2-rc.5',
+        '@deepseek-ai/dsh-alpha': '0.2.2-rc.5',
+        '@deepseek-ai/dsh-zebra': '0.2.2-rc.5',
+      },
+    },
+    upstreams: {
+      '@deepseek-ai/dsh-session': { version: '0.2.2-rc.5', dts: DEFAULT_SESSION_DTS },
+      '@deepseek-ai/dsh-alpha': { version: '0.2.2-rc.5', dts: `export interface Alpha { a: string; }\n` },
+      '@deepseek-ai/dsh-zebra': { version: '0.2.2-rc.5', dts: `export interface Zebra { z: string; }\n` },
+    },
+    files: {
+      // 源码仅静态引用 dsh-session；dsh-alpha 与 dsh-zebra 初始为 manifest-only
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) {
+  const s = ctx.sessions.get('1');
+  if (s) console.log(s.id);
+}
+`,
+    },
+  });
+
+  const binDir = createFakeNpmBin(t, {
+    views: {
+      '@deepseek-ai/dsh@0.3.0-rc.1': { status: 0, stdout: '"0.3.0-rc.1"\n' },
+      '@deepseek-ai/dsh@0.3.0-rc.2': { status: 0, stdout: '"0.3.0-rc.2"\n' },
+    },
+    packs: {
+      '@deepseek-ai/dsh-session@0.3.0-rc.1': sessionTarAlpha,
+      '@deepseek-ai/dsh-session@0.3.0-rc.2': sessionTarZebra,
+      // dsh-alpha 与 dsh-zebra 在目标 registry 中均缺失（ETARGET）
+    },
+  });
+  const env = { PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` };
+
+  const rAlpha = runSeamCli(['verify', '--root', dir, '--upstream', '0.3.0-rc.1'], { env });
+  assert.equal(rAlpha.code, 2, rAlpha.stderr + rAlpha.stdout);
+  assert.match(rAlpha.stderr, /传递依赖 @deepseek-ai\/dsh-alpha 在 npm registry 中不存在/);
+
+  const rZebra = runSeamCli(['verify', '--root', dir, '--upstream', '0.3.0-rc.2'], { env });
+  assert.equal(rZebra.code, 2, rZebra.stderr + rZebra.stdout);
+  assert.match(rZebra.stderr, /传递依赖 @deepseek-ai\/dsh-zebra 在 npm registry 中不存在/);
+});

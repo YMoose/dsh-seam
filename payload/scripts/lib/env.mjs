@@ -560,17 +560,19 @@ async function prepareUpstream(opts) {
     const placed = new Map();
 
     const referencedSet = new Set(packages.filter(isDshPackage));
-    /** @type {Set<string>} */
-    const visited = new Set();
+    /** @type {Map<string, 'referenced' | 'manifest' | 'transitive'>} */
+    const origins = new Map();
+    /** @type {Map<string, string>} */
+    const manifestSkipped = new Map();
     /** @type {{ name: string, origin: 'referenced' | 'manifest' | 'transitive', declaredSpec?: string }[]} */
     let frontier = [];
     for (const name of [...referencedSet].sort()) {
-      visited.add(name);
+      origins.set(name, 'referenced');
       frontier.push({ name, origin: 'referenced' });
     }
     for (const name of [...upstreamDependencies(manifest).keys()].sort()) {
-      if (isDshPackage(name) && !visited.has(name)) {
-        visited.add(name);
+      if (isDshPackage(name) && !origins.has(name)) {
+        origins.set(name, 'manifest');
         frontier.push({ name, origin: 'manifest' });
       }
     }
@@ -592,35 +594,56 @@ async function prepareUpstream(opts) {
     };
 
     while (frontier.length > 0) {
-      const results = await Promise.all(frontier.map((item) => resolveItem(item)));
+      const pending = frontier.filter((item) => !placed.has(item.name));
+      if (pending.length === 0) break;
+      const results = await Promise.all(pending.map((item) => resolveItem(item)));
       /** @type {typeof frontier} */
       const nextFrontier = [];
-      for (let i = 0; i < frontier.length; i++) {
-        const item = frontier[i];
+      /** @type {Set<string>} */
+      const queuedNext = new Set();
+      for (let i = 0; i < pending.length; i++) {
+        const item = pending[i];
         const pkg = results[i];
         if (!pkg) {
-          if (item.origin === 'referenced') {
+          const currentOrigin = origins.get(item.name) ?? item.origin;
+          if (currentOrigin === 'referenced') {
             missingUpstreamPackages.push(item.name);
             continue;
           }
-          if (item.origin === 'manifest') {
-            notices.push(`目标版本 ${hostVersion} 中不存在 ${item.name}（仅声明于 package.json，未被静态耦合面引用，已跳过）`);
+          if (currentOrigin === 'manifest') {
+            manifestSkipped.set(
+              item.name,
+              `目标版本 ${hostVersion} 中不存在 ${item.name}（仅声明于 package.json，未被静态耦合面引用，已跳过）`,
+            );
             continue;
           }
+          if (queuedNext.has(item.name)) continue;
           throw new UnverifiedError(`目标版本 ${hostVersion} 的传递依赖 ${item.name} 在 npm registry 中不存在（无法装配完整上游依赖树）`);
         }
         const dest = join(nm, ...item.name.split('/'));
         linkDir(pkg.dir, dest);
         placed.set(item.name, { name: item.name, version: pkg.version, source: 'upstream' });
         for (const dep of [...pkg.deps.keys()].sort()) {
-          if (!visited.has(dep)) {
-            visited.add(dep);
+          if (placed.has(dep)) continue;
+          const prevOrigin = origins.get(dep);
+          if (prevOrigin === undefined) {
+            origins.set(dep, 'transitive');
+            queuedNext.add(dep);
             nextFrontier.push({ name: dep, origin: 'transitive', declaredSpec: pkg.deps.get(dep) });
+          } else if (prevOrigin === 'manifest') {
+            // 原仅以 manifest-only 入队的包被上游目标包声明为传递依赖：升级来源，按更严格的传递依赖规则重新核验
+            origins.set(dep, 'transitive');
+            manifestSkipped.delete(dep);
+            if (!queuedNext.has(dep)) {
+              queuedNext.add(dep);
+              nextFrontier.push({ name: dep, origin: 'transitive', declaredSpec: pkg.deps.get(dep) });
+            }
           }
         }
       }
       frontier = nextFrontier;
     }
+    for (const msg of manifestSkipped.values()) notices.push(msg);
 
     // 非 dsh-* 基础包从本地 node_modules 软链过来（cordis、cosmokit、@types/* 等）
     for (const localNm of localNodeModulesDirs(root)) linkTopLevelEntries(localNm, nm, (name) => !isDshPackage(name));
