@@ -123,7 +123,7 @@ export function apply(ctx: Context) {
   assert.ok(ev1.paths.some((p) => JSON.stringify(p.steps) === '[{"narrow":{"discriminant":{"prop":"type","values":["created"]}}}]'));
   assert.ok(ev1.paths.some((p) => JSON.stringify(p.steps) === '[{"narrow":{"discriminant":{"prop":"type","values":["created"]}}},"id"]' && p.nonNull === true));
 
-  // Context.sessions.get -> narrow -> title [nonNull] 与 for...of 匿名元素路径 entries[number].key
+  // Context.sessions.get -> narrow -> title [nonNull] 与 for...of 匿名元素路径 entries⟨iter⟩.key
   const ctxFp = snap.fieldPaths['type:@deepseek-ai/cordis:Context'];
   assert.ok(ctxFp);
   assert.ok(
@@ -136,7 +136,7 @@ export function apply(ctx: Context) {
       (p) =>
         p.nonNull === true &&
         p.steps.includes('entries') &&
-        p.steps.some((s) => typeof s === 'object' && 'index' in s && s.index === 'number') &&
+        p.steps.some((s) => typeof s === 'object' && 'iter' in s && s.iter === true) &&
         p.steps[p.steps.length - 1] === 'key',
     ),
     'for...of 遍历数组匿名元素属性应记入 fieldPaths',

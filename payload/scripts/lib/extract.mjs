@@ -14,7 +14,7 @@ import { detectImplicit } from './implicit.mjs';
 /**
  * @typedef {{ kind: 'type', module: string, name: string, args?: TypeRef[] } | { kind: 'event', event: string, param: number }} Anchor
  * @typedef {{ nonNull: 'null' | 'undefined' | 'both' } | { truthy: true } | { discriminant: { prop: string, values: (string | number | boolean)[] } } | { typeof: string[] }} Narrow
- * @typedef {string | { call: TypeRef[] } | { await: true } | { index: 'number' | 'string' } | { narrow: Narrow }} Step
+ * @typedef {string | { call: TypeRef[] } | { await: true } | { iter: true } | { index: 'number' | 'string' } | { narrow: Narrow }} Step
  * @typedef {{ anchor: Anchor, steps: Step[], final: boolean, from?: import('typescript').Node }} PathResult
  * @typedef {{ anchor: Anchor, steps: Step[], nonNull: boolean, file: string, line: number }} Contact
  * @typedef {{ id: string, kind: string, file: string, line: number, text: string }} ImplicitDep
@@ -606,7 +606,7 @@ function createAnalyzer(ts, real, nullable, host, options, root, productionFiles
     if (!q || q.final) return null;
     if (!isArrayOrTuple(checker.getTypeAtLocation(iterable))) return null;
     /** @type {Step[]} */
-    const extra = [...(needsNonNull ? [{ narrow: NN_BOTH }] : []), { index: 'number' }];
+    const extra = [...(needsNonNull ? [{ narrow: NN_BOTH }] : []), { iter: true }];
     return extend(q, extra, stmt.expression);
   }
 

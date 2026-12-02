@@ -967,3 +967,78 @@ test('verify 快照模式辅助扫描失败不再裸吞：UnverifiedError 打印
     (err) => err instanceof RangeError && /simulated internal scan failure/.test(err.message),
   );
 });
+
+test('I6：noUncheckedIndexedAccess 下 for...of 遍历不误报 TS18048，元素可空变化与普通数字下标读取仍准确拦截', (t) => {
+  const baseDts = `import type { Context } from '@deepseek-ai/cordis';
+export interface Entry { id: string; }
+export interface SessionService { list(): Entry[]; }
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: SessionService; }
+}
+`;
+  const tsconfig = JSON.stringify({
+    compilerOptions: {
+      target: 'ES2022',
+      module: 'NodeNext',
+      moduleResolution: 'NodeNext',
+      strict: true,
+      noUncheckedIndexedAccess: true,
+    },
+  });
+
+  // 1. 合法的 for...of 遍历（原生 tsc 在 noUncheckedIndexedAccess: true 下通过）→ verify 必须 exit 0
+  const forOfDir = createPluginFixture(t, {
+    upstreams: { '@deepseek-ai/dsh-session': { dts: baseDts } },
+    files: {
+      'tsconfig.json': tsconfig,
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) {
+  for (const item of ctx.sessions.list()) {
+    console.log(item.id);
+  }
+}
+`,
+    },
+  });
+  const ok = runSeamCli(['verify', '--root', forOfDir]);
+  assert.equal(ok.code, 0, ok.stderr + ok.stdout);
+
+  // 2. 目标上游把数组元素改为可空 (Entry | undefined)[] → for...of 仍必须检出 exit 1
+  const nullableElemTypes = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Entry { id: string; }
+export interface SessionService { list(): (Entry | undefined)[]; }
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: SessionService; }
+}
+`,
+    },
+  });
+  const failNullableElem = runSeamCli(['verify', '--root', forOfDir, '--types-root', nullableElemTypes]);
+  assert.equal(failNullableElem.code, 1, failNullableElem.stderr + failNullableElem.stdout);
+  assert.match(failNullableElem.stderr, /TS18048|TS2532/);
+
+  // 3. 对照：开启 noUncheckedIndexedAccess 下的普通数字下标读取 arr[0].id 仍被检出 TS18048 (exit 1)
+  const indexedDir = createPluginFixture(t, {
+    upstreams: { '@deepseek-ai/dsh-session': { dts: baseDts } },
+    files: {
+      'tsconfig.json': tsconfig,
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) {
+  const arr = ctx.sessions.list();
+  const idx = 0;
+  console.log(arr[idx]?.id);
+  // 未判空下标访问（原码本身在 noUncheckedIndexedAccess 下不安全）
+  const raw = arr[idx];
+  console.log(raw.id);
+}
+`,
+    },
+  });
+  const failIndexed = runSeamCli(['verify', '--root', indexedDir]);
+  assert.equal(failIndexed.code, 1, failIndexed.stderr + failIndexed.stdout);
+  assert.match(failIndexed.stderr, /TS18048/);
+});

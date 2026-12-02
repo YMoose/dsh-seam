@@ -61,6 +61,7 @@ export function canonicalStep(step) {
   if (typeof step === 'string') return step;
   if ('call' in step) return { call: step.call.map(canonicalTypeRef) };
   if ('await' in step) return { await: true };
+  if ('iter' in step) return { iter: true };
   if ('index' in step) return { index: step.index };
   const n = step.narrow;
   if ('nonNull' in n) return { narrow: { nonNull: n.nonNull } };
@@ -79,6 +80,7 @@ export function stepLabel(step) {
   if (typeof step === 'string') return IDENT_RE.test(step) ? `.${step}` : `[${JSON.stringify(step)}]`;
   if ('call' in step) return `(${step.call.map(typeRefLabel).join(', ')})`;
   if ('await' in step) return '⟨await⟩';
+  if ('iter' in step) return '⟨iter⟩';
   if ('index' in step) return `[${step.index}]`;
   const n = step.narrow;
   if ('nonNull' in n) return `⟨≠${n.nonNull === 'both' ? 'null|undefined' : n.nonNull}⟩`;
@@ -401,6 +403,10 @@ export function validateSnapshot(raw) {
     if ('await' in s) {
       if (s.await !== true) fail(where, 'await 只能为 true');
       return { await: true };
+    }
+    if ('iter' in s) {
+      if (s.iter !== true) fail(where, 'iter 只能为 true');
+      return { iter: true };
     }
     if ('index' in s) {
       if (s.index !== 'number' && s.index !== 'string') fail(where, 'index 只能为 number 或 string');

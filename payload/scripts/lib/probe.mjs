@@ -235,6 +235,14 @@ function emitPathBody(anchorVar, steps, nonNull) {
       continue;
     }
 
+    if ('iter' in step) {
+      const v = `v${seq++}`;
+      stmts.push(`const ${v} = __iter(${cur});`);
+      cur = v;
+      i += 1;
+      continue;
+    }
+
     if ('index' in step) {
       const v = `v${seq++}`;
       stmts.push(`const ${v} = ${cur}[__v<${step.index}>()];`);
@@ -370,6 +378,12 @@ export function synthesizeProbe(snapshot, options) {
 
   // 3. 辅助函数与锚点声明
   push('declare function __v<T>(): T;');
+  const needsIter = Object.values(safe.fieldPaths).some((entry) =>
+    entry.paths.some((p) => p.steps.some((s) => typeof s === 'object' && 'iter' in s)),
+  );
+  if (needsIter) {
+    push('declare function __iter<T>(x: Iterable<T>): T;');
+  }
   if (declaredHooks.length > 0) {
     push(`declare const __ctx: import(${JSON.stringify(CORDIS)}).Context;`, {
       kind: 'import',
