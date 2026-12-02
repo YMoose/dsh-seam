@@ -262,7 +262,7 @@ function isWithinRealRoot(targetReal, rootReal) {
 }
 
 /**
- * 逐级核对 `<intoDir>/<rel>` 的既有前缀与目标路径：遇到指向插件仓外部或悬空的符号链接立即返回 exit 2。
+ * 逐级核对 `<intoDir>/<rel>` 的既有前缀与目标路径：遇到任意符号链接（无论指向仓外、仓内非受管路径还是悬空）立即返回 exit 2。
  * @param {string} rootReal
  * @param {string} intoDir
  * @param {string} rel POSIX 相对路径
@@ -281,20 +281,25 @@ function assertTargetPathWithinRoot(rootReal, intoDir, rel) {
       throw err;
     }
     if (st.isSymbolicLink()) {
+      const prefix = parts.slice(0, i + 1).join('/');
       /** @type {string} */
       let resolved;
       try {
         resolved = realpathSync(cur);
       } catch {
-        throw new UnverifiedError(`目标同步路径包含悬空符号链接，拒绝写入：${parts.slice(0, i + 1).join('/')}`, {
+        throw new UnverifiedError(`目标同步路径包含悬空符号链接，拒绝写入与清理：${prefix}`, {
           hint: '请移除该符号链接后再运行 dsh-seam sync',
         });
       }
       if (!isWithinRealRoot(resolved, rootReal)) {
-        throw new UnverifiedError(`目标同步路径符号链接越界指向仓库外部，拒绝写入：${parts.slice(0, i + 1).join('/')} -> ${resolved}`, {
+        throw new UnverifiedError(`目标同步路径符号链接越界指向仓库外部，拒绝写入与清理：${prefix} -> ${resolved}`, {
           hint: '请移除指向仓库外部的符号链接后再运行 dsh-seam sync',
         });
       }
+      const relTarget = toPosix(relative(rootReal, resolved)) || '.';
+      throw new UnverifiedError(`目标同步路径包含符号链接（指向仓内路径 ${relTarget}），拒绝写入与清理：${prefix} -> ${resolved}`, {
+        hint: '受管同步路径不得使用符号链接，请移除该符号链接后再运行 dsh-seam sync',
+      });
     }
   }
 }

@@ -227,6 +227,28 @@ test('sync 单向同步：仅同步 scripts/ 与 tests/seam/、不写 .dsh-seam.
   assert.equal(sEscape.code, 2, sEscape.stderr + sEscape.stdout);
   assert.match(sEscape.stderr, /越界|符号链接/);
   assert.deepEqual(readdirSync(outside), [], '拒绝越界同步后，仓外目录不得被写入任何文件');
+
+  // 6. I1：受管路径为指向仓内其他用户目录的符号链接（如 scripts/lib -> ../src）→ 必须拒绝（exit 2），严禁覆盖/删除非受管用户文件
+  const inRepoConsumer = createGitRepo(t, 'dsh-seam-inrepo-symlink-');
+  mkdirSync(join(inRepoConsumer, 'src'), { recursive: true });
+  mkdirSync(join(inRepoConsumer, 'scripts'), { recursive: true });
+  writeFileSync(join(inRepoConsumer, 'package.json'), JSON.stringify({ name: 'inrepo-symlink-plugin', version: '1.0.0' }));
+  writeFileSync(join(inRepoConsumer, 'src', 'keep-user.ts'), 'export const keep = true;\n');
+  writeFileSync(join(inRepoConsumer, 'src', 'version.mjs'), 'export const USER_VERSION = "keep";\n');
+  symlinkSync(
+    process.platform === 'win32' ? join(inRepoConsumer, 'src') : '../src',
+    join(inRepoConsumer, 'scripts', 'lib'),
+    process.platform === 'win32' ? 'junction' : 'dir',
+  );
+  git(inRepoConsumer, ['add', '.']);
+  git(inRepoConsumer, ['commit', '-m', 'init with in-repo symlink']);
+
+  const sInRepo = runSeamCli(['sync', '--into', inRepoConsumer, '--source', cleanSource], { bin: ROOT_CLI });
+  assert.equal(sInRepo.code, 2, sInRepo.stderr + sInRepo.stdout);
+  assert.match(sInRepo.stderr, /符号链接/);
+  assert.match(sInRepo.stderr, /src/);
+  assert.equal(existsSync(join(inRepoConsumer, 'src', 'keep-user.ts')), true, '不得删除非受管用户文件 src/keep-user.ts');
+  assert.equal(readFileSync(join(inRepoConsumer, 'src', 'version.mjs'), 'utf8'), 'export const USER_VERSION = "keep";\n', '不得覆盖非受管用户文件 src/version.mjs');
 });
 
 test('sync --update 远端版本检测与自动更新：忽略预发布 tag、已是最新(0)、有新版自动拉取更新(0)、无正式 tag / 远端不可达(2)', (t) => {
