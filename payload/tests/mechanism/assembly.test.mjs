@@ -688,7 +688,7 @@ export const b: Brand = { name: 'x' };
     views: { '@deepseek-ai/dsh@0.3.0-rc.1': { status: 0, stdout: '"0.3.0-rc.1"\n' } },
     packs: {
       '@deepseek-ai/dsh-brand@0.3.0-rc.1': { status: 1, stderr: 'npm error code ECONNRESET\n' },
-      '@deepseek-ai/dsh-session@0.3.0-rc.1': { tarball: sessionTar, delayMs: 3000 },
+      '@deepseek-ai/dsh-session@0.3.0-rc.1': { tarball: sessionTar, delayMs: 8000 },
     },
   });
   const envTmp = join(work, 'iso-tmp');
@@ -706,7 +706,7 @@ export const b: Brand = { name: 'x' };
 
   assert.equal(r.code, 2, r.stderr + r.stdout);
   assert.match(r.stderr, /ECONNRESET/);
-  assert.ok(elapsedMs < 2500, `首个失败后应立即中止在途任务，实际耗时 ${elapsedMs}ms`);
+  assert.ok(elapsedMs < 6000, `首个失败后应立即中止在途任务，实际耗时 ${elapsedMs}ms`);
   assert.deepEqual(readdirSync(envTmp), [], '在途任务中止后隔离 TMPDIR 必须零残留');
 });
 

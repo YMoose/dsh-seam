@@ -2,7 +2,7 @@
 // 统一 `shell: true`（兼容 Windows `npm.cmd`），命令行由本模块自行拼接与转义。
 // 无法启动（ENOENT / exit 127 / Windows “不是内部或外部命令”）→ exit 2；E404 与其他故障严格区分。
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { basename, join } from 'node:path';
 import { UnverifiedError } from './errors.mjs';
 
@@ -21,24 +21,40 @@ const activeChildren = new Set();
 
 /**
  * 终止子进程及其派生的整个进程树（POSIX 进程组 / Windows taskkill /T）。
+ * Windows 下严禁在 `taskkill` 启动前先 `child.kill()`，否则父壳 `cmd.exe` 提前退出会导致 `/T` 找不到子进程树。
  * @param {import('node:child_process').ChildProcess} child
  * @param {'SIGTERM' | 'SIGKILL'} [sig]
+ * @param {boolean} [sync]
  */
-function killChildTree(child, sig = 'SIGTERM') {
+function killChildTree(child, sig = 'SIGTERM', sync = false) {
   if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
-  try {
-    if (process.platform === 'win32') {
-      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-      child.kill();
-    } else {
-      process.kill(-child.pid, sig);
-    }
-  } catch {
+  const fallbackKill = () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
     try {
       child.kill(sig);
     } catch {
       // 进程已退出
     }
+  };
+  try {
+    if (process.platform === 'win32') {
+      const args = ['/pid', String(child.pid), '/T', '/F'];
+      if (sync) {
+        const res = spawnSync('taskkill', args, { windowsHide: true, stdio: 'ignore' });
+        if (res.error || res.status !== 0) fallbackKill();
+        return;
+      }
+      const killer = spawn('taskkill', args, { windowsHide: true, stdio: 'ignore' });
+      killer.unref();
+      killer.on('error', fallbackKill);
+      killer.on('close', (code) => {
+        if (code !== 0) fallbackKill();
+      });
+    } else {
+      process.kill(-child.pid, sig);
+    }
+  } catch {
+    fallbackKill();
   }
 }
 
@@ -47,7 +63,7 @@ function killChildTree(child, sig = 'SIGTERM') {
  */
 export function killActiveProcesses() {
   for (const child of [...activeChildren]) {
-    killChildTree(child, 'SIGTERM');
+    killChildTree(child, 'SIGTERM', true);
   }
 }
 
