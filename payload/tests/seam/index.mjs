@@ -322,46 +322,57 @@ export async function mountPlugin(plugin, options = {}) {
   const config = options.config !== undefined ? options.config : scope?.config;
   const mergedStubs = mergeStubs(scope?.stubs, options.stubs);
 
-  if (setupFn) {
-    await setupFn(root);
-  }
-
-  const resolvedInject = Inject.resolve(/** @type {any} */ (plugin)?.inject);
-  const requiredNames = Object.keys(resolvedInject);
-  const serviceSet = new Set(options.services ?? scope?.injectedServices ?? requiredNames);
-  for (const name of Object.keys(mergedStubs)) serviceSet.add(name);
-  const omitSet = new Set(options.omit ?? []);
-
   /** @type {Record<string, MockService>} */
   const mocks = {};
-  for (const svc of serviceSet) {
-    if (omitSet.has(svc)) continue;
-    if (root.get(/** @type {any} */ (svc), false) !== undefined) continue;
-    const mock = createMockService(svc, mergedStubs[svc]);
-    root.provide(/** @type {any} */ (svc), mock);
-    mocks[svc] = mock;
-  }
+  /** @type {import('@deepseek-ai/cordis').Fiber} */
+  let fiber;
 
-  for (const name of requiredNames) {
-    if (root.get(/** @type {any} */ (name), false) === undefined) {
-      throw new Error(
-        `插件挂载前缺少必需的注入服务 "${name}"（声明于 plugin.inject）；请通过 setup 提供真实服务，或在 services / stubs 中补齐（勿放入 omit）`,
-      );
+  try {
+    if (setupFn) {
+      await setupFn(root);
     }
-  }
 
-  const fiber = root.plugin(/** @type {any} */ (plugin), config);
-  await fiber.await();
-  if (fiber.state !== FIBER_STATE_ACTIVE) {
-    await fiber.dispose();
-    throw new Error(`插件未能进入 ACTIVE 状态（当前 state=${fiber.state}）`);
+    const resolvedInject = Inject.resolve(/** @type {any} */ (plugin)?.inject);
+    const requiredNames = Object.keys(resolvedInject);
+    const serviceSet = new Set(options.services ?? scope?.injectedServices ?? requiredNames);
+    for (const name of Object.keys(mergedStubs)) serviceSet.add(name);
+    const omitSet = new Set(options.omit ?? []);
+
+    for (const svc of serviceSet) {
+      if (omitSet.has(svc)) continue;
+      if (root.get(/** @type {any} */ (svc), false) !== undefined) continue;
+      const mock = createMockService(svc, mergedStubs[svc]);
+      root.provide(/** @type {any} */ (svc), mock);
+      mocks[svc] = mock;
+    }
+
+    for (const name of requiredNames) {
+      if (root.get(/** @type {any} */ (name), false) === undefined) {
+        throw new Error(
+          `插件挂载前缺少必需的注入服务 "${name}"（声明于 plugin.inject）；请通过 setup 提供真实服务，或在 services / stubs 中补齐（勿放入 omit）`,
+        );
+      }
+    }
+
+    fiber = root.plugin(/** @type {any} */ (plugin), config);
+    await fiber.await();
+    if (fiber.state !== FIBER_STATE_ACTIVE) {
+      throw new Error(`插件未能进入 ACTIVE 状态（当前 state=${fiber.state}）`);
+    }
+  } catch (err) {
+    try {
+      await root.fiber.dispose();
+    } catch {
+      // 保留原始失败原因，清理尽力而为
+    }
+    throw err;
   }
 
   let disposed = false;
   const dispose = async () => {
     if (disposed) return;
     disposed = true;
-    await fiber.dispose();
+    await root.fiber.dispose();
   };
 
   if (scope) {

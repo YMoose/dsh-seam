@@ -311,3 +311,101 @@ for (const item of tests) await item.fn();
   const r = spawnSync(process.execPath, [testFile], { cwd: dir, env, encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr + r.stdout);
 });
+
+test('I8：mountPlugin 在 setup / inject 预检失败路径自动回收已挂载资源，正常路径 handle.dispose() 幂等回收全部资源', async () => {
+  // 1. setup(root) 挂载带 effect 的预装插件后抛错 → mountPlugin reject，已挂 fiber 与 effect 必须全部回收
+  let active = 0;
+  let disposed = 0;
+  /** @type {any} */
+  let setupFiber = null;
+  const setupPlugin = {
+    name: 'setup-fixture-plugin',
+    /** @param {any} ctx */
+    apply(ctx) {
+      ctx.effect(() => {
+        active += 1;
+        return () => {
+          active -= 1;
+          disposed += 1;
+        };
+      });
+    },
+  };
+  const targetPlugin = {
+    name: 'target-plugin',
+    inject: ['sessions'],
+    /** @param {any} _ctx */
+    apply(_ctx) {},
+  };
+
+  await assert.rejects(
+    () =>
+      mountPlugin(targetPlugin, {
+        async setup(root) {
+          setupFiber = root.plugin(setupPlugin);
+          await setupFiber.await();
+          throw new Error('setup boom');
+        },
+      }),
+    /setup boom/,
+  );
+  assert.notEqual(setupFiber.state, 2, 'setup 失败后已挂载的 fiber 不得保持 ACTIVE');
+  assert.deepEqual({ active, disposed }, { active: 0, disposed: 1 }, 'setup 失败后已注册的 effect 必须全部回收');
+
+  // 2. setup 成功挂载后，inject 预检失败 → 已挂 setup 插件同样必须回收
+  let preflightDisposed = 0;
+  await assert.rejects(
+    () =>
+      mountPlugin(targetPlugin, {
+        services: ['sessions'],
+        omit: ['sessions'],
+        async setup(root) {
+          const f = root.plugin({
+            name: 'preflight-setup',
+            /** @param {any} ctx */
+            apply(ctx) {
+              ctx.effect(() => () => {
+                preflightDisposed += 1;
+              });
+            },
+          });
+          await f.await();
+        },
+      }),
+    /缺少必需的注入服务 "sessions"/,
+  );
+  assert.equal(preflightDisposed, 1, 'inject 预检失败后 setup 已挂载的插件必须回收');
+
+  // 3. 正对照：正常挂载并调用 handle.dispose() 幂等回收 setup 与目标插件全部资源
+  let okSetupDisposed = 0;
+  let okTargetDisposed = 0;
+  const h = await mountPlugin(
+    {
+      name: 'ok-target',
+      /** @param {any} ctx */
+      apply(ctx) {
+        ctx.effect(() => () => {
+          okTargetDisposed += 1;
+        });
+      },
+    },
+    {
+      async setup(root) {
+        const f = root.plugin({
+          name: 'ok-setup',
+          /** @param {any} ctx */
+          apply(ctx) {
+            ctx.effect(() => () => {
+              okSetupDisposed += 1;
+            });
+          },
+        });
+        await f.await();
+      },
+    },
+  );
+  await h.dispose();
+  await h.dispose();
+  assert.equal(okTargetDisposed, 1);
+  assert.equal(okSetupDisposed, 1);
+});
