@@ -656,3 +656,37 @@ export function apply(ctx: Context) {
   assert.ok(scan.implicit.some((x) => x.kind === 'as' && x.text.includes('$event.type as string')));
   assert.ok(scan.implicit.some((x) => x.kind === 'any' && x.text.includes('kind: any')));
 });
+
+test('I4：生产源码或独立 .d.ts 存在语法错误时 scan 与 verify 必须显式失败（exit 2），不得空洞放行', (t) => {
+  const brokenTs = createPluginFixture(t, {
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+
+export function apply(ctx: Context) {
+  const s = ctx.sessions.get('1');
+  if (s) {
+    console.log(s.title);
+`,
+    },
+  });
+
+  const rScan = runSeamCli(['scan', '--root', brokenTs]);
+  assert.equal(rScan.code, 2, rScan.stderr + rScan.stdout);
+  assert.match(rScan.stderr, /语法错误.*src\/index\.ts/);
+
+  const rVerify = runSeamCli(['verify', '--root', brokenTs]);
+  assert.equal(rVerify.code, 2, rVerify.stderr + rVerify.stdout);
+  assert.match(rVerify.stderr, /语法错误.*src\/index\.ts/);
+
+  const brokenDts = createPluginFixture(t, {
+    files: {
+      'src/broken.d.ts': `declare module '@deepseek-ai/dsh-session' {\n  interface Session {\n    extra: string;\n`,
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';\nexport function apply(_ctx: Context) {}\n`,
+    },
+  });
+
+  const rDtsScan = runSeamCli(['scan', '--root', brokenDts]);
+  assert.equal(rDtsScan.code, 2, rDtsScan.stderr + rDtsScan.stdout);
+  assert.match(rDtsScan.stderr, /语法错误.*src\/broken\.d\.ts/);
+});

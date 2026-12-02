@@ -136,6 +136,17 @@ function createAnalyzer(ts, real, nullable, host, options, root, productionFiles
     if (!sf) throw new UnverifiedError(`生产源码未能载入 Program：${f}`);
     return sf;
   });
+  for (const sf of files) {
+    const syn = real.getSyntacticDiagnostics(sf).filter((d) => d.category === ts.DiagnosticCategory.Error);
+    if (syn.length > 0) {
+      const d = syn[0];
+      const line = d.start !== undefined ? sf.getLineAndCharacterOfPosition(d.start).line + 1 : 0;
+      const msg = ts.flattenDiagnosticMessageText(d.messageText, ' ');
+      throw new UnverifiedError(`生产源码语法错误：${relPath(root, sf.fileName)}:${line}（TS${d.code}: ${msg}）`, {
+        hint: '请先修复源码语法错误后再运行 scan / verify',
+      });
+    }
+  }
   const codeFiles = files.filter((sf) => !isDeclarationFile(sf.fileName));
 
   // ---------- 模块解析与导出名映射 ----------
