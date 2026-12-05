@@ -165,9 +165,9 @@ digraph ConclusionSpace {
    - 离线静态核对（默认 `verify` 随 `tsc` 编译层一并执行，不触发网络请求）：
       - `@deepseek-ai/dsh-*` 依赖组：离线模式下核对本地 `node_modules` 已安装版本及插件 `package.json` 精确声明中的全部 `@deepseek-ai/dsh` 与 `@deepseek-ai/dsh-*` 版本号是否同版对齐，无跨版本混装与多版本嵌套副本；
       - 目标宿主版本：校验 `engines.dsh` SemVer 范围语法合法性，并在离线模式下以本地宿主版本（未单独安装 `@deepseek-ai/dsh` 主包时取同版对齐后的 `@deepseek-ai/dsh-*` 版本）核对准入范围；跨版本预演（`--upstream` / `--types-root`）下目标版本超出当前 `engines.dsh` 区间时仅终端提示升级需同步调整 `engines.dsh`，不作阻断；
-      - `package.json#dsh.client.inject` 字段格式合法性校验。
+      - `package.json#dsh.client.inject` 字段格式合法性校验。因 DSH 前端加载器将 `package.json` 中 `dsh.client.inject` 视作提示性加载排序声明、运行时遇到缺项会跳过，目标版本或 registry 中未找到时仅在终端输出提示，不作阻断。
    - 联网存在性探测（`verify --upstream` 显式触发）：
-      - 宿主注入模块存在性探测：向 npm 包仓库（npm registry）查询 `package.json#dsh.client.inject` 引用包是否存在。带子路径的说明符按根包名查询，本地相对/绝对路径输出提示并跳过 registry 探测。
+      - 宿主注入模块存在性探测：向 npm 包仓库（npm registry）查询 `package.json#dsh.client.inject` 引用包是否存在——其中 `@deepseek-ai/dsh-*` 按目标宿主版本查询，其余外部包按根包名查询（带子路径的说明符均先提取根包名），本地相对/绝对路径输出提示并跳过 registry 探测。
 
 **`tsc` 编译层检查机制（单独编译与参照基线核对）**
    直接基于插件自身的编译单元执行 `ts.Program` 单独编译，并补齐原生 `tsc` 的盲区（对应 [problem-scope.md §2.2.3](problem-scope.md#223-在插件仓直接跑原生-tsc无法覆盖的问题)）：
@@ -187,8 +187,14 @@ digraph ConclusionSpace {
    - `ts.Program` 编译或验证引擎运行期间触发未预期的工具内部异常。
 
 **裁决结果（`exit 1` 与 `exit 0`）**
-   - **`不兼容 / 契约违约`（`exit 1`）**：任一已执行层检出不兼容，如 `verify --upstream` 目标版本缺失插件静态耦合面直接引用的 `@deepseek-ai/dsh-*` 子包或探测到 `package.json#dsh.client.inject` 引用包不存在、单独编译出现类型错误（不含 `Context` 未声明属性）、参照基线标记为未受空值保护的直接读取字段在目标版本变为可空、仓内独立 `.d.ts` 引用断裂、 `coupling.json` 耦合面快照发生漂移、存在未覆盖的隐含依赖或已失效的测试条目，或已覆盖的隐含依赖在运行时测试中未产生真实的插件挂载/事件交互或断言失败；
-   - **`兼容`（`exit 0`）**：全部已执行检查通过且具备非空正向证据，同时静态层按职责边界不作阻断的接触面在终端输出暴露（含 `Context` 未声明属性、已覆盖的隐含依赖，以及耦合面位于 `package.json` 或运行层、无 TypeScript 源码耦合面的插件提示）。
+   - `不兼容 / 契约违约`（`exit 1`）：任一已执行层检出不兼容即阻断：
+      - 装配层：`@deepseek-ai/dsh-*` 依赖组同版对齐失配、`engines.dsh` 语法非法或离线准入失配、`package.json#dsh.client.inject` 字段格式非法，或 `verify --upstream` 目标版本缺失插件静态耦合面直接引用的 `@deepseek-ai/dsh-*` 子包；
+      - `tsc` 编译层：单独编译出现类型错误（不含 `Context` 未声明属性）、参照基线标记为未受空值保护的直接读取字段在目标版本变为可空、仓内独立 `.d.ts` 引用断裂或声明合并冲突，或 `coupling.json` 耦合面快照发生漂移；
+      - Cordis 运行层：`scan --check --implicit` 检出未覆盖的隐含依赖或已失效的测试条目，或运行时测试中未产生真实的插件挂载/事件交互、回调抛错或断言失败。
+   - `兼容`（`exit 0`）：全部已执行检查通过且具备非空正向证据，同时在终端披露静态层按职责边界不作阻断的接触面与提示：
+      - 装配层提示：跨版本预演下目标版本超出当前 `engines.dsh` 区间，`dsh.client.inject` 引用包在目标版本中未找到或为本地路径跳过探测；
+      - `tsc` 编译层披露：`Context` 未声明属性、已识别的隐含依赖（零配置模式与默认 `scan --check` 下披露不阻断，测试套件模式下须全部被用户定义测试覆盖）；
+      - 无源码耦合面提示：通过插件包准入、耦合面位于 `package.json` 或运行层且无 TypeScript 源码耦合面的插件。
 
 ## 3. 渐进式接入
 

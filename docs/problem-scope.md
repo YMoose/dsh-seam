@@ -45,7 +45,7 @@
      - `devDependencies`（如 `@deepseek-ai/dsh-*` 上游包、`@deepseek-ai/dsh-*-testkit` / `dsh-client-test-runtime` 等官方测试包、`typescript`）：宿主运行时已自带上游业务包，插件本地安装仅用于编译期引用 `.d.ts` 类型声明及运行本地测试。
      - 宿主依赖组版本号是否同版对齐（lockstep），`tsc` 无法感知，须在装配层独立校验。
    - **宿主版本准入区间（`"engines": { "dsh": ">=0.2.2-rc.3 <0.3.0-0" }`）**：宿主加载插件 `.js` 前会先校验该版本区间；即便区间写错导致宿主拒载，`tsc` 仍会编译通过，必须按宿主准入规则在装配层独立校验。
-   - **宿主级扩展声明（`"dsh": { "bundle": { "patch": ... }, "client": { "inject": [...] } }`）**：供宿主打包器或前端注入器读取（纯 JS 插件甚至只有 `client.inject` 而无任何 TS 源码）。装配层负责校验所引用外部模块在 npm 包仓库（npm registry）中的存在性（实际装载与执行归 Cordis 运行层）。
+   - **宿主级扩展声明（`"dsh": { "bundle": { "patch": ... }, "client": { "inject": [...] } }`）**：供宿主打包器或前端注入器读取（纯 JS 插件甚至只有 `client.inject` 而无任何 TS 源码）。装配层负责校验 `package.json` 中 `dsh.client.inject` 的字段格式合法性，并在跨版本预演时提示所引用模块在目标版本中的存在性（`dsh.client.inject` 在 DSH 中属于提示性的前端加载排序声明，缺项时宿主加载器会跳过；实际装载与执行归 Cordis 运行层）。
 2. **`tsc` 编译期自动读取的字段 —— 归属 `tsc` 编译层，由 `tsc` 接管**
    - **模块寻址入口（`"main"` / `"types"` / `"exports"`）**：Node 运行时读取 `exports` / `main` 定位 `.js`，`tsc` 编译期解析 `import` 时内置的 `NodeNext` 模块解析器会自动读取上游包的 `types` / `exports` 定位对应的 `.d.ts`，上游一旦将入口路径写错或删失，`tsc` 编译期会直接报 `TS2307 Cannot find module`。因此装配层只界定第 1 类 `tsc` 完全不读取的字段，模块寻址入口直接归入 `tsc` 编译层管辖。
 
@@ -53,7 +53,7 @@
 
 1. `engines.dsh` 准入失配：声明的宿主版本区间与目标宿主不兼容，宿主启动阶段直接拒载；
 2. 依赖组版本不一致（Lockstep 破坏）：`@deepseek-ai/dsh-*` 子包因发布标签不同步而混装了不同版本；
-3. `package.json` 引用包缺失：`dsh.client.inject` 等宿主扩展声明所引用的包在 npm 包仓库（npm registry）中不存在、下架或改名。
+3. `package.json` 中 `dsh.client.inject` 声明非法或引用包下线：字段不是非空字符串数组（宿主前端加载器解析时直接报错），或所引用的 `@deepseek-ai/dsh-*` 等包在目标版本中已不存在、下架或改名在终端提示。
 
 ### 2.2 `tsc` 编译层：静态模块寻址与类型契约（编译期 —— `tsc` Compiler API 管辖）
 
@@ -109,7 +109,7 @@ import type {} from '@deepseek-ai/dsh-tools'
 插件源码在编译期接触到的上游类型，按来源分为：
 
 - **绕过静态类型检查的隐含依赖**：源码使用 `as` 类型断言（如 `(ctx as Context & { someService?: ... }).someService`）、`: any`、判别字段拓宽为 `: string`、读取无结构的 `JsonValue` 等写法，切断了与上游 `.d.ts` 的静态类型连接。
-- **源码显式 `import`**：当前源码文件顶部显式写入 `import ... from '@deepseek-ai/...'`，`tsc` 直接加载对应上游包的 `.d.ts`。
+- **源码显式 `import`**：当前编译单元源码中显式写入 `import ... from '@deepseek-ai/...'`，`tsc` 直接加载对应上游包的 `.d.ts`。
 - **本插件仓自身的 `declare module` 类型声明**：插件在自身仓库内编写的 `declare module '@deepseek-ai/...'`：
   - 按载体位置（影响原生 `tsc` 的 `skipLibCheck` 是否跳过检查）：
     - 独立 `.d.ts` 声明文件：插件在自身仓库内手写的独立类型声明文件（区别于 `node_modules` 中外部依赖自带的 `.d.ts` 及构建产物）。在开启 `skipLibCheck: true` 时会被原生 `tsc` 跳过检查。
@@ -117,7 +117,7 @@ import type {} from '@deepseek-ai/dsh-tools'
   - 按目标上游包是否存在（影响是否存在真实上游 `.d.ts` 可供声明合并与静态类型校验）：
     - 有真实上游 `.d.ts` 锚定的类型扩展：针对在 `node_modules` 实际存在或在 `package.json` 依赖段有声明的真实上游包编写 `declare module`，与真实上游 `.d.ts` 发生声明合并。
     - 无真实上游 `.d.ts` 锚定的本地自定义模块声明：为未在 `package.json` 依赖段声明且本地 `node_modules` 未安装的宿主运行期注入模块（如前端平台模块表提供的客户端模块）编写的模块类型声明；在 TypeScript 中虽属合法写法，但无真实上游 `.d.ts` 锚定，仅作为本地类型桩使用。
-- **未显式导入的间接声明合并**：类型扩展来自其他插件包或同仓其他文件（当前源码文件顶部并未显式 `import` 提供方），仅在整仓编译时借助全局声明合并间接可见。
+- **未显式导入的间接声明合并**：当前编译单元未显式 `import` 提供方，类型扩展来自其他子包、其他 `tsconfig` 或间接依赖，仅在整仓编译时借助全局声明合并间接可见。
 - **跨插件动态注入服务**：源码访问其他插件在运行时动态挂载到 `Context` 上的服务 `ctx.someService`（通常配合 `export const inject = ['someService']`），本仓既无对应包的显式 `import`，编译期通常也没有对应的 `.d.ts` 定义。
 
 `dsh-seam` 将编译期类型检查范围限定在**当前插件编译单元明确声明且锚定到真实上游 `.d.ts` 的类型（源码显式 `import` 及本插件仓自身的类型扩展），不隐式引入未显式 `import` 的依赖包**——避免其他子包或测试配置中的 `declare module` 污染全局 `Context` 作用域，掩盖生产代码漏声明依赖的问题。在这一前提下，不同来源对应清晰的职责边界：
