@@ -40,8 +40,8 @@ npm install                              # 安装开发依赖
 npm run check                            # typecheck + test（提交前必跑门禁）
 npm run typecheck                        # tsc --noEmit
 npm test                                 # 运行通用机制回归测试
-node cli.mjs scan [--write|--check]      # AST 扫描提取或校验 coupling.json 耦合面快照（--check 默认仅校验快照与源码同步，隐含依赖只提示；--check --implicit 开启隐含依赖门禁）
-node cli.mjs verify [--upstream <ver>]   # 编译验证契约探针（可选跨版本/指定 --types-root）
+node cli.mjs scan [--write|--check] [--tsconfig <path>]      # AST 扫描提取或校验 coupling.json 耦合面快照（--check 默认仅校验快照与源码同步，隐含依赖只提示；--check --implicit 开启隐含依赖门禁）
+node cli.mjs verify [--upstream <ver>] [--tsconfig <path>]   # 执行装配层检查、源码单独编译、非空基线核对与独立 .d.ts 检查（可选跨版本/指定 --types-root）
 node cli.mjs sync [--into <dir>] [--update] # 将已提交的验证脚本与 DSH 耦合面测试库单向同步至消费仓（--update 远端检测并更新至最新正式 tag）
 ```
 
@@ -58,7 +58,7 @@ node cli.mjs sync [--into <dir>] [--update] # 将已提交的验证脚本与 DSH
 - **通用机制与特定插件配置解耦**：通过 `sync` 接入到插件仓库的验证脚本与 DSH 耦合面测试库会被原样同步到不同插件仓，严禁在其中硬编码特定插件的专属规则、包名豁免或业务假设；单个插件特有的配置一律留在插件仓自身文件中并通过参数传入。
 - **模块与组件单一职责**：各脚本与模块保持清晰的单一职责边界，不跨层越界或重复承担其他模块的职责。
 - **清晰的错误边界与有意义的日志分级**：错误定义与退出码边界保持清晰。日志输出注重分级，面向用户的日志必须具备清晰、可操作的语义；对用户没有实际指导意义、用户无法据此做出相应调整的信息，不轻易暴露给用户。
-- **动作、现场与指引安全**：写命令只允许修改声明的目标文件与字段范围（不破坏无关字段、键序或未知高版本产物）；执行期创建的任何临时目录与探针文件必须在 `try ... finally` 中清理，保持工作区零残留；报错提示只允许指向工具自身命令或契约修复，严禁诱导用户修改宿主环境变量或全局配置。
+- **动作、现场与指引安全**：写命令只允许修改声明的目标文件与字段范围（不破坏无关字段、键序或未知高版本产物）；执行期创建的任何临时目录必须在 `try ... finally` 中清理，保持工作区零残留；报错提示只允许指向工具自身命令或契约修复，严禁诱导用户修改宿主环境变量或全局配置。
 
 ## Type safety and documentation
 
