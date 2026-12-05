@@ -1,5 +1,5 @@
 // 仓内独立 .d.ts 检查（解决盲区 3）：
-// 以“仅含 L1 导入的虚拟入口（首行固定加载 cordis）+ 插件手写独立 .d.ts”构造 ts.Program，
+// 以“仅含显式导入的虚拟入口（首行固定加载 cordis）+ 插件手写独立 .d.ts”构造 ts.Program，
 // 关闭 skipLibCheck，只保留插件仓内 .d.ts 文件的诊断（过滤外部 node_modules 诊断），有诊断即判 exit 1。
 
 import { existsSync } from 'node:fs';
@@ -32,7 +32,7 @@ function availableTypes(envRoot, configured) {
  * @param {TS} ts
  * @param {import('./env.mjs').Environment} env
  * @param {string} pluginRoot
- * @param {string[]} imports L1 显式导入模块列表（已过白名单校验）
+ * @param {string[]} imports 显式导入模块列表（已过白名单校验）
  * @param {string[]} declarationFiles 绝对路径列表
  * @param {import('typescript').CompilerOptions} pluginOptions
  * @returns {DtsCheckResult}
@@ -83,7 +83,7 @@ export function runDtsCheck(ts, env, pluginRoot, imports, declarationFiles, plug
   const host = createVirtualHost(ts, env, pluginRoot, options, virtualFile, virtualContent);
   const canon = (/** @type {string} */ f) => host.getCanonicalFileName(resolve(f));
   const virtualCanon = canon(virtualFile);
-  // 虚拟 L1 入口放在最前面，保证上游模块声明先于插件独立 .d.ts 加载
+  // 虚拟显式导入入口放在最前面，保证上游模块声明先于插件独立 .d.ts 加载
   const program = ts.createProgram({ rootNames: [virtualFile, ...declarationFiles], options, host });
   const diagnostics = ts.getPreEmitDiagnostics(program);
 

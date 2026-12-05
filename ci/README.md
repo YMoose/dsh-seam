@@ -70,5 +70,5 @@ clone（探测 job 的 `--depth 1` 拿不到历史提交）。
 
 ## 失败语义（区分语料探测与历史回放）
 
-- **语料探测（`probe-corpus.mjs`）**：第三方仓的探针违约（`verify` 返回 `exit 1`）与依赖安装失败记为**观测记录**，不直接令 CI 判红；只有 `dsh-seam` 自身断言（`schemaVersion`/`generator`/`generatedAt` 齐全、幂等字节不变、漂移/隐含依赖门禁绿、戳记前后 `verify` 基线一致、工作区零残留复原、`verify` 报 `exit 2` 前置失守）或语料列表失效（clone 失败）才判红。
+- **语料探测（`probe-corpus.mjs`）**：第三方仓的兼容性违约（`verify` 返回 `exit 1`）与依赖安装失败记为**观测记录**，不直接令 CI 判红；只有 `dsh-seam` 自身断言（`schemaVersion`/`generator`/`generatedAt` 齐全、幂等字节不变、漂移/隐含依赖门禁绿、戳记前后 `verify` 基线一致、工作区零残留复原、`verify` 报 `exit 2` 前置失守）或语料列表失效（clone 失败）才判红。
 - **历史回放（`probe-history.mjs`）**：依赖安装失败、commit 丢失或目标版本装配失败视为历史战例腐烂，直接判红以便及时修剪。

@@ -77,7 +77,7 @@ function printNonBlockingNotices(snap, scan, manifest) {
     }
   }
   if (snap.contextProperties.undeclared.length > 0) {
-    log.notice(`发现 ${snap.contextProperties.undeclared.length} 个 Context 未声明属性（L3/L4，不作类型阻断）：`);
+    log.notice(`发现 ${snap.contextProperties.undeclared.length} 个 Context 未声明属性（不作类型阻断）：`);
     for (const u of snap.contextProperties.undeclared) {
       const tag = u.injected ? 'inject 已声明' : '未在 inject 声明';
       log.detail(`${u.name}（${tag}） @ ${u.files.join(', ')}`, 1);

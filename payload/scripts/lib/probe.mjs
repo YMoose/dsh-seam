@@ -313,7 +313,7 @@ export function synthesizeProbe(snapshot, options) {
     if (entry) lineMap.set(lines.length, entry);
   };
 
-  // 1. 显式模块导入（L1）；首行固定先加载 cordis，防止上游 declare module 抢先加载导致 cordis 自扩展丢失
+  // 1. 显式模块导入；首行固定先加载 cordis，防止上游 declare module 抢先加载导致 cordis 自扩展丢失
   const emittedImports = new Set();
   if (options.includeCordisPrelude) {
     push(`import type {} from ${JSON.stringify(CORDIS)};`, {
@@ -333,7 +333,7 @@ export function synthesizeProbe(snapshot, options) {
     });
   }
 
-  // 2. 内联 augmentation（L2）：TS NodeNext 下需先将目标模块载入 Program，否则 declare module 会因未加载目标模块报 TS2664
+  // 2. 源码内联 augmentation：TS NodeNext 下需先将目标模块载入 Program，否则 declare module 会因未加载目标模块报 TS2664
   for (const aug of safe.augmentations) {
     if (emittedImports.has(aug.module)) continue;
     emittedImports.add(aug.module);

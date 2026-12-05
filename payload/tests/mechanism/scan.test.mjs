@@ -1,4 +1,4 @@
-// 耦合面提取与 scan CLI 机制测试：P/N 双世界、守卫、别名追踪、for...of、L2/L3 隔离、隐含依赖、v2 迁移与 --json。
+// 耦合面提取与 scan CLI 机制测试：守卫、别名追踪、for...of、声明扩展与间接合并隔离、隐含依赖、v2 迁移与 --json。
 
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -9,7 +9,7 @@ import { scanPlugin } from '../../scripts/lib/extract.mjs';
 import { locatePlugin } from '../../scripts/lib/locate.mjs';
 import { ROOT_CLI, createPluginFixture, runSeamCli } from './helpers.mjs';
 
-test('提取引擎：L1/L2/L3 隔离、Context 归属、hooks、inject、for...of 与事件锚点', (t) => {
+test('提取引擎：显式导入/仓内声明扩展与间接合并隔离、Context 归属、hooks、inject、for...of 与事件锚点', (t) => {
   const dir = createPluginFixture(t, {
     upstreams: {
       '@deepseek-ai/dsh-session': {
@@ -65,7 +65,7 @@ export function apply(ctx: Context) {
       console.log(entry.key);
     }
   }
-  // L3/L4：未声明于生产环境的 Context 属性（testOnlySvc 只在 tests/ 里导入，必须隔离！）
+  // 未声明于生产环境的 Context 属性（testOnlySvc 只在 tests/ 里导入，必须隔离！）
   // @ts-expect-error runtime-only service
   ctx.runtimeOnly.run();
   // @ts-expect-error test-only service must not leak into production program
@@ -93,12 +93,12 @@ export function apply(ctx: Context) {
   assert.deepEqual(snap.upstream.testPackages, ['@deepseek-ai/dsh-only-test']);
   assert.deepEqual(snap.injectedServices, ['runtimeOnly', 'sessions']);
 
-  // L2 内联 augmentation
+  // 源码内联 augmentation
   assert.equal(snap.augmentations.length, 1);
   assert.equal(snap.augmentations[0].interface, 'Context');
   assert.deepEqual(snap.augmentations[0].members, [{ kind: 'property', name: 'inlineExt', optional: true, type: { k: 'prim', n: 'number' } }]);
 
-  // Context 已声明 vs 未声明（L3 隔离验证）
+  // Context 已声明 vs 未声明（间接声明合并隔离验证）
   assert.deepEqual(snap.contextProperties.declared, ['sessions']);
   assert.deepEqual(snap.contextProperties.undeclared, [
     { name: 'runtimeOnly', injected: true, files: ['src/index.ts'] },
@@ -324,7 +324,7 @@ export function apply(ctx: Context) {
   assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 2);
 });
 
-test('隐含依赖（L0）检测、行号无关 ID 与 scan --check --implicit 门禁', (t) => {
+test('隐含依赖检测、行号无关 ID 与 scan --check --implicit 门禁', (t) => {
   const dir = createPluginFixture(t, {
     files: {
       'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';

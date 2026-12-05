@@ -1,4 +1,4 @@
-// verify 编译层机制测试：probe（非空/守卫/删字段/判别字面量/事件/for...of）、dts-check（L2 隔离/合并冲突）、
+// verify 编译层机制测试：probe（非空/守卫/删字段/判别字面量/事件/for...of）、dts-check（独立 .d.ts 隔离/合并冲突）、
 // 单文件契约模式、--types-root、0/0 合法插件（exit 0 + 显式提示）与前置 exit 2 边界。
 
 import assert from 'node:assert/strict';
@@ -352,7 +352,7 @@ declare module '@deepseek-ai/cordis' {
   assert.equal(runSeamCli(['verify', '--root', dir, '--types-root', extraEventArg]).code, 0);
 });
 
-test('verify 盲区 2/3 与 L2 合并冲突：L3 未声明属性提示(0)、独立 .d.ts 引用断裂(1)、独立/内联 L2 冲突(1)、忽略 node_modules 内部错误(0)', (t) => {
+test('verify 独立 .d.ts 与声明合并冲突：Context 未声明属性提示(0)、独立 .d.ts 引用断裂(1)、独立/内联声明冲突(1)、忽略 node_modules 内部错误(0)', (t) => {
   const dir = createPluginFixture(t, {
     upstreams: {
       '@deepseek-ai/dsh-session': {
@@ -387,14 +387,14 @@ export const inject = ['sessions', 'runtimeSvc'];
 export function apply(ctx: Context) {
   const s = ctx.sessions.get('1');
   if (s) console.log(s.id);
-  // @ts-expect-error L3/L4 undeclared Context property
+  // @ts-expect-error undeclared Context property
   ctx.runtimeSvc.ping();
 }
 `,
     },
   });
 
-  // 1. L3 未声明属性不阻断(0)且提示；外部 node_modules 存在无关错误时 dts-check 必须过滤掉(0)
+  // 1. Context 未声明属性不阻断(0)且提示；外部 node_modules 存在无关错误时 dts-check 必须过滤掉(0)
   const noisyUpstream = createTypesRoot(t, {
     '@deepseek-ai/dsh-session': {
       dts: `import type { Context } from '@deepseek-ai/cordis';
@@ -430,7 +430,7 @@ declare module '@deepseek-ai/cordis' {
   assert.match(failDtsRef.stderr, /types\/ext\.d\.ts/);
   assert.match(failDtsRef.stderr, /TS(2305|2724)/);
 
-  // 3. 独立 .d.ts 的 L2 声明合并冲突 → 1 (TS2717)
+  // 3. 独立 .d.ts 的声明合并冲突 → 1 (TS2717)
   const dtsConflict = createTypesRoot(t, {
     '@deepseek-ai/dsh-session': {
       dts: `import type { Context } from '@deepseek-ai/cordis';
@@ -680,7 +680,7 @@ test('verify 前置错误与退出码 2 边界：互斥参数、缺失 node_modu
   }
 });
 
-test('L2 本地自定义模块声明（Boundary A）：未声明未安装归入隐含依赖、不进上游包集合、内部真实引用仍由 dts-check 校验', (t) => {
+test('本地自定义模块声明（Boundary A）：未声明未安装归入隐含依赖、不进上游包集合、内部真实引用仍由 dts-check 校验', (t) => {
   const dir = createPluginFixture(t, {
     files: {
       'src/dsh-modules.d.ts': `declare module '@deepseek-ai/dsh-tools' {

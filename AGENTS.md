@@ -67,3 +67,4 @@ node cli.mjs sync [--into <dir>] [--update] # 将已提交的验证脚本与 DSH
 - **测试子进程环境隔离**：在测试中通过 `spawnSync` 调用 `node --test` 子进程时，必须从 `env` 中剔除 `NODE_TEST_CONTEXT`，防止父子测试框架通信协议串扰。
 - **文档与已落地事实同步**：未落地的远期规划只记入 [docs/todo.md](docs/todo.md)，严禁提前写进 [README.md](README.md)、[docs/design.md](docs/design.md) 或本文。
 - **文档只定边界、不写过多实现细节**：修改设计或规范文档时，须完整保留职责边界、准入条件与失败方向，同时避免把内部数据结构、语法细则或具体实现步骤写死在文档中。
+- **文档与沟通遵循写作用词标准**：所有文档修改与方案协商均须符合 [docs/writing-standard.md](docs/writing-standard.md)。

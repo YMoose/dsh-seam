@@ -78,7 +78,7 @@ function printManifestAdvisory(manifest) {
 function printNotices(snap, scan, manifest) {
   printManifestAdvisory(manifest);
   if (snap.contextProperties.undeclared.length > 0) {
-    log.notice(`发现 ${snap.contextProperties.undeclared.length} 个 Context 未声明属性（L3/L4，不作类型阻断）：`);
+    log.notice(`发现 ${snap.contextProperties.undeclared.length} 个 Context 未声明属性（不作类型阻断）：`);
     for (const u of snap.contextProperties.undeclared) {
       const tag = u.injected ? 'inject 已声明' : '未在 inject 声明';
       log.detail(`${u.name}（${tag}） @ ${u.files.join(', ')}`, 1);
@@ -200,8 +200,8 @@ export function runScanOnTarget(target, opts) {
   const snap = buildSnapshot(scan);
   const st = snapshotStats(snap);
   log.info(`包：${snap.package}（TypeScript ${scan.typescript.version} / ${scan.typescript.source}）`);
-  log.info(`显式导入（L1）：${snap.imports.length} 个${snap.imports.length ? `（${snap.imports.join(', ')}）` : ''}`);
-  log.info(`独立声明文件（L2）：${snap.declarationFiles.length} 个；内联扩展：${snap.augmentations.length} 处`);
+  log.info(`显式导入：${snap.imports.length} 个${snap.imports.length ? `（${snap.imports.join(', ')}）` : ''}`);
+  log.info(`独立声明文件：${snap.declarationFiles.length} 个；内联扩展：${snap.augmentations.length} 处`);
   log.info(`依赖服务（inject）：${snap.injectedServices.length} 个${snap.injectedServices.length ? `（${snap.injectedServices.join(', ')}）` : ''}`);
   log.info(`Context 属性：已声明 ${snap.contextProperties.declared.length} 个，未声明 ${snap.contextProperties.undeclared.length} 个`);
   log.info(`事件监听（hooks）：${snap.hooks.length} 处（已声明 ${snap.hooks.filter((h) => h.declared).length} 处）`);

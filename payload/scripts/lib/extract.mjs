@@ -1055,7 +1055,7 @@ function createAnalyzer(ts, real, nullable, host, options, root, productionFiles
       visit(sf);
     }
 
-    // Context 属性归属：已声明保留，未声明（L3/L4）移出 contact
+    // Context 属性归属：已声明保留，未声明属性移出 contact
     /** @type {Set<string>} */
     const declaredProps = new Set();
     /** @type {PropertySite[]} */
