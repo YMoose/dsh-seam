@@ -1,58 +1,41 @@
-// 收集插件包的生产源码、仓内手写独立 .d.ts 与测试文件，并解析插件 tsconfig。
+// 收集插件包的编译单元、仓内手写独立 .d.ts 与用户定义测试候选文件，并解析三级优先级的 tsconfig 配置。
 
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { UnverifiedError } from './errors.mjs';
 import { findPackageDir, toPosix } from './locate.mjs';
 import { upstreamDependencies } from './package-json.mjs';
-import { MODULE_RE } from './typeref.mjs';
 
 /** @typedef {typeof import('typescript')} TS */
 /** @typedef {{ module: string, pkg: string, file: string, line: number }} AmbientModuleDecl */
+/**
+ * @typedef {object} CompileUnit
+ * @property {string | null} tsconfigPath tsconfig 绝对路径（无 tsconfig.json 回退模式为 null）
+ * @property {string | null} tsconfigRel  相对插件包根目录的 POSIX 路径（回退模式为 null）
+ * @property {string} configDir           tsconfig 所在目录（回退模式为插件根目录）
+ * @property {import('typescript').CompilerOptions} options tsconfig 解析后的编译选项
+ * @property {string[]} files             单元内待编译源文件（含仓内手写独立 .d.ts），绝对路径、已排序
+ * @property {string[]} declarationFiles  单元内仓内手写独立 .d.ts（files 子集），绝对路径、已排序
+ *
+ * @typedef {object} CompilePlan
+ * @property {CompileUnit[]} units
+ * @property {string[] | null} explicitTsconfigs 显式指定的相对 POSIX 路径列表（已去重排序；未显式指定时为 null）
+ * @property {string[]} allFiles                 所有编译单元合并后的源文件列表（去重排序）
+ * @property {string[]} allDeclarationFiles      所有编译单元合并后的独立 .d.ts 列表（去重排序）
+ */
+
+export const MODULE_RE = /^@deepseek-ai\/[a-z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*$/;
 
 const TS_EXT = ['.ts', '.tsx', '.mts', '.cts'];
 const TEST_EXT = [...TS_EXT, '.js', '.jsx', '.mjs', '.cjs'];
 const DTS_RE = /\.d\.(ts|mts|cts)$/;
 
+/** @param {string} a @param {string} b */
+const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
 /** @param {string} file */
 export function isDeclarationFile(file) {
   return DTS_RE.test(file);
-}
-
-/** @param {string} name */
-function isTestLike(name) {
-  return /\.(test|spec)\.[^.]+$/.test(name) || /\.(test|spec)\.d\.[^.]+$/.test(name);
-}
-
-/**
- * @typedef {object} PluginSources
- * @property {string[]} production   生产源码（含独立 .d.ts），绝对路径、已排序
- * @property {string[]} declarationFiles 仓内手写独立 .d.ts（production 子集）
- * @property {string[]} testFiles    tests/**（不含 tests/seam）与 scripts/**（不含同步文件）
- * @property {import('typescript').CompilerOptions} options 插件 tsconfig 解析后的编译选项（未覆盖）
- * @property {string | null} tsconfigPath
- */
-
-/**
- * 解析插件根目录下的 tsconfig.json；损坏 → exit 2；不存在返回 null。
- * @param {TS} ts
- * @param {string} root
- * @returns {{ options: import('typescript').CompilerOptions, path: string } | null}
- */
-export function readTsconfig(ts, root) {
-  const path = join(root, 'tsconfig.json');
-  if (!existsSync(path)) return null;
-  const read = ts.readConfigFile(path, ts.sys.readFile);
-  if (read.error) {
-    throw new UnverifiedError(`tsconfig.json 无法解析：${ts.flattenDiagnosticMessageText(read.error.messageText, ' ')}`);
-  }
-  const parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, root, undefined, path);
-  // TS18003（No inputs were found）与插件实际 include 无关：我们自行收集源码
-  const errors = parsed.errors.filter((d) => d.code !== 18003);
-  if (errors.length > 0) {
-    throw new UnverifiedError(`tsconfig.json 配置错误：${ts.flattenDiagnosticMessageText(errors[0].messageText, ' ')}`);
-  }
-  return { options: parsed.options, path };
 }
 
 /**
@@ -61,6 +44,22 @@ export function readTsconfig(ts, root) {
  */
 export function isSyncedToolFile(rel) {
   return rel === 'scripts/dsh-seam.mjs' || rel.startsWith('scripts/lib/') || rel.startsWith('tests/seam/');
+}
+
+/** @param {string} child @param {string} parent */
+function isWithin(child, parent) {
+  const a = process.platform === 'win32' ? resolve(parent).toLowerCase() : resolve(parent);
+  const b = process.platform === 'win32' ? resolve(child).toLowerCase() : resolve(child);
+  const rel = relative(a, b);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+/** @param {string} file */
+function hasSiblingJs(file) {
+  const base = file.replace(DTS_RE, '');
+  const m = DTS_RE.exec(file);
+  const jsExt = m?.[1] === 'mts' ? '.mjs' : m?.[1] === 'cts' ? '.cjs' : '.js';
+  return existsSync(base + jsExt);
 }
 
 /**
@@ -81,60 +80,240 @@ function walk(dir, skipDir, out) {
   }
 }
 
-/** @param {string} file */
-function hasSiblingJs(file) {
-  const base = file.replace(DTS_RE, '');
-  const m = DTS_RE.exec(file);
-  const jsExt = m?.[1] === 'mts' ? '.mjs' : m?.[1] === 'cts' ? '.cjs' : '.js';
-  return existsSync(base + jsExt);
-}
-
-/** @param {string} child @param {string} parent */
-function isWithin(child, parent) {
-  const rel = relative(parent, child);
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+/**
+ * 校验并解析位于插件包根目录内的 tsconfig 文件路径；缺失、非文件或越出插件根目录 → exit 2。
+ * @param {string} root
+ * @param {string} rootReal
+ * @param {string} rawPath
+ * @param {string} sourceLabel
+ * @returns {{ abs: string, rel: string, real: string }}
+ */
+function resolveConfigFileInRoot(root, rootReal, rawPath, sourceLabel) {
+  if (typeof rawPath !== 'string' || rawPath.trim() === '') {
+    throw new UnverifiedError(`${sourceLabel} 路径不能为空`);
+  }
+  const abs = resolve(root, rawPath);
+  if (!isWithin(abs, root)) {
+    throw new UnverifiedError(`${sourceLabel} 路径越出插件包根目录：${rawPath}`, {
+      hint: '编译配置文件必须位于插件包根目录之内',
+    });
+  }
+  if (!existsSync(abs)) {
+    throw new UnverifiedError(`${sourceLabel} 不存在：${rawPath}`, {
+      hint: '请确认编译配置路径正确，或更新 coupling.json 中的 tsconfig 字段',
+    });
+  }
+  let st;
+  try {
+    st = statSync(abs);
+  } catch (err) {
+    throw new UnverifiedError(`${sourceLabel} 无法读取：${rawPath}（${/** @type {Error} */ (err).message}）`);
+  }
+  if (!st.isFile()) {
+    throw new UnverifiedError(`${sourceLabel} 不是文件：${rawPath}`);
+  }
+  const real = realpathSync(abs);
+  if (!isWithin(real, rootReal)) {
+    throw new UnverifiedError(`${sourceLabel} 符号链接越出插件包根目录：${rawPath}`, {
+      hint: '编译配置文件不得通过符号链接指向插件包外部',
+    });
+  }
+  return { abs, rel: toPosix(relative(root, abs)), real };
 }
 
 /**
+ * 解析单个 tsconfig 文件，剔除构建产物目录、带同名 .js 的编译产物 .d.ts 及 `dsh-seam sync` 同步文件。
  * @param {TS} ts
  * @param {string} root
- * @returns {PluginSources}
+ * @param {{ abs: string, rel: string }} cfg
+ * @returns {{ unit: CompileUnit, projectReferences: readonly import('typescript').ProjectReference[] }}
  */
-export function collectSources(ts, root) {
-  const tsconfig = readTsconfig(ts, root);
-  const options = tsconfig?.options ?? {};
-  const buildDirs = [options.outDir, options.declarationDir].filter((d) => typeof d === 'string').map((d) => resolve(root, /** @type {string} */ (d)));
-  /** @param {string} abs @param {string} name */
-  const skipProdDir = (abs, name) => name === '__tests__' || buildDirs.some((b) => isWithin(abs, b));
-
-  /** @type {string[]} */
-  const candidates = [];
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
-    if (entry.isFile() && DTS_RE.test(entry.name)) candidates.push(join(root, entry.name));
+function parseTsconfigUnit(ts, root, cfg) {
+  const read = ts.readConfigFile(cfg.abs, ts.sys.readFile);
+  if (read.error) {
+    throw new UnverifiedError(`${cfg.rel} 无法解析：${ts.flattenDiagnosticMessageText(read.error.messageText, ' ')}`);
   }
-  for (const sub of ['src', 'types']) {
-    const dir = join(root, sub);
-    if (existsSync(dir) && statSync(dir).isDirectory() && !buildDirs.some((b) => isWithin(dir, b))) walk(dir, skipProdDir, candidates);
+  const configDir = dirname(cfg.abs);
+  const parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, configDir, undefined, cfg.abs);
+  // TS18003（No inputs were found）允许存在：solution-style tsconfig.json（files: [] + references）或纯 manifest 插件合法
+  const errors = parsed.errors.filter((d) => d.code !== 18003);
+  if (errors.length > 0) {
+    throw new UnverifiedError(`${cfg.rel} 配置错误：${ts.flattenDiagnosticMessageText(errors[0].messageText, ' ')}`);
   }
-  const production = candidates
-    .filter((f) => TS_EXT.includes(extname(f)) && !isTestLike(basename(f)))
-    .filter((f) => !buildDirs.some((b) => isWithin(f, b)))
-    .filter((f) => !(DTS_RE.test(f) && hasSiblingJs(f)))
-    .sort();
-  const declarationFiles = production.filter((f) => DTS_RE.test(f));
 
+  const options = parsed.options;
+  const buildDirs = [options.outDir, options.declarationDir]
+    .filter((d) => typeof d === 'string' && d !== '')
+    .map((d) => resolve(configDir, /** @type {string} */ (d)));
+
+  /** @type {Set<string>} */
+  const fileSet = new Set();
+  for (const rawFile of parsed.fileNames) {
+    const absFile = resolve(rawFile);
+    if (!isWithin(absFile, root)) continue;
+    const rel = toPosix(relative(root, absFile));
+    if (rel.split('/').includes('node_modules')) continue;
+    if (buildDirs.some((b) => isWithin(absFile, b))) continue;
+    if (DTS_RE.test(absFile) && hasSiblingJs(absFile)) continue;
+    if (isSyncedToolFile(rel)) continue;
+    fileSet.add(absFile);
+  }
+  const files = [...fileSet].sort(cmp);
+  const declarationFiles = files.filter((f) => DTS_RE.test(f));
+
+  return {
+    unit: {
+      tsconfigPath: cfg.abs,
+      tsconfigRel: cfg.rel,
+      configDir,
+      options,
+      files,
+      declarationFiles,
+    },
+    projectReferences: parsed.projectReferences ?? [],
+  };
+}
+
+/**
+ * 按三级优先级收集插件包的编译单元：
+ *   1. 显式传入的 `explicitTsconfigs`（来自 CLI `--tsconfig` 或 `coupling.json#tsconfig`）；
+ *   2. 默认读取插件根目录 `tsconfig.json`（含其标准 `references`）；
+ *   3. 无 `tsconfig.json` 时回退默认编译选项，扫描根目录 `*.d.ts`、`src/`、`types/`。
+ *
+ * 每个编译单元仅剔除 `outDir` / `declarationDir` 构建产物、带同名 `.js` 的生成 `.d.ts` 与 `dsh-seam sync` 同步文件，不做测试/脚本路径猜测。
+ * @param {TS} ts
+ * @param {string} root
+ * @param {readonly string[] | null} [explicitTsconfigs]
+ * @returns {CompilePlan}
+ */
+export function collectCompileUnits(ts, root, explicitTsconfigs = null) {
+  const rootAbs = resolve(root);
+  const rootReal = realpathSync(rootAbs);
+
+  /** @type {{ abs: string, rel: string, real: string }[]} */
+  const entryConfigs = [];
+  /** @type {string[] | null} */
+  let normalizedExplicit = null;
+
+  if (explicitTsconfigs && explicitTsconfigs.length > 0) {
+    /** @type {Map<string, { abs: string, rel: string, real: string }>} */
+    const byRel = new Map();
+    for (const rawPath of explicitTsconfigs) {
+      const resolved = resolveConfigFileInRoot(rootAbs, rootReal, rawPath, '显式编译配置');
+      if (!byRel.has(resolved.rel)) byRel.set(resolved.rel, resolved);
+    }
+    normalizedExplicit = [...byRel.keys()].sort(cmp);
+    for (const rel of normalizedExplicit) {
+      entryConfigs.push(/** @type {{ abs: string, rel: string, real: string }} */ (byRel.get(rel)));
+    }
+  } else {
+    const defaultTsconfig = join(rootAbs, 'tsconfig.json');
+    if (existsSync(defaultTsconfig)) {
+      entryConfigs.push(resolveConfigFileInRoot(rootAbs, rootReal, 'tsconfig.json', 'tsconfig.json'));
+    }
+  }
+
+  /** @type {CompileUnit[]} */
+  const units = [];
+
+  if (entryConfigs.length > 0) {
+    /** @type {Set<string>} */
+    const visited = new Set();
+    /** @type {CompileUnit | null} */
+    let firstEmptyUnit = null;
+
+    /** @param {{ abs: string, rel: string, real: string }} cfg */
+    const visitConfig = (cfg) => {
+      const key = process.platform === 'win32' ? cfg.real.toLowerCase() : cfg.real;
+      if (visited.has(key)) return;
+      visited.add(key);
+
+      const { unit, projectReferences } = parseTsconfigUnit(ts, rootAbs, cfg);
+      const isSolutionOnly = unit.files.length === 0 && projectReferences.length > 0;
+      if (!isSolutionOnly) {
+        if (unit.files.length > 0) units.push(unit);
+        else if (firstEmptyUnit === null) firstEmptyUnit = unit;
+      }
+
+      for (const ref of projectReferences) {
+        const resolvedRefPath = ts.resolveProjectReferencePath(ref);
+        const refCfg = resolveConfigFileInRoot(rootAbs, rootReal, resolvedRefPath, `${cfg.rel} 的 references 配置`);
+        visitConfig(refCfg);
+      }
+    };
+
+    for (const cfg of entryConfigs) visitConfig(cfg);
+    if (units.length === 0 && firstEmptyUnit !== null) {
+      units.push(firstEmptyUnit);
+    }
+  } else {
+    // 回退模式：无 tsconfig.json 时收集根目录 *.d.ts、src/、types/
+    /** @type {string[]} */
+    const candidates = [];
+    for (const entry of readdirSync(rootAbs, { withFileTypes: true })) {
+      if (entry.isFile() && DTS_RE.test(entry.name)) candidates.push(join(rootAbs, entry.name));
+    }
+    for (const sub of ['src', 'types']) {
+      const dir = join(rootAbs, sub);
+      if (existsSync(dir) && statSync(dir).isDirectory()) walk(dir, () => false, candidates);
+    }
+    const files = candidates
+      .filter((f) => TS_EXT.includes(extname(f)))
+      .filter((f) => !(DTS_RE.test(f) && hasSiblingJs(f)))
+      .filter((f) => !isSyncedToolFile(toPosix(relative(rootAbs, f))))
+      .sort(cmp);
+    const declarationFiles = files.filter((f) => DTS_RE.test(f));
+    /** @type {import('typescript').CompilerOptions} */
+    const fallbackOptions = {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.NodeNext,
+      moduleResolution: ts.ModuleResolutionKind.NodeNext,
+      strict: true,
+    };
+    units.push({
+      tsconfigPath: null,
+      tsconfigRel: null,
+      configDir: rootAbs,
+      options: fallbackOptions,
+      files,
+      declarationFiles,
+    });
+  }
+
+  /** @type {Set<string>} */
+  const allFileSet = new Set();
+  /** @type {Set<string>} */
+  const allDeclSet = new Set();
+  for (const u of units) {
+    for (const f of u.files) allFileSet.add(f);
+    for (const d of u.declarationFiles) allDeclSet.add(d);
+  }
+
+  return {
+    units,
+    explicitTsconfigs: normalizedExplicit,
+    allFiles: [...allFileSet].sort(cmp),
+    allDeclarationFiles: [...allDeclSet].sort(cmp),
+  };
+}
+
+/**
+ * 收集 `scan --check --implicit` 所需的用户定义测试候选文件（tests/ 不含 tests/seam/，scripts/ 不含同步文件）。
+ * @param {string} root
+ * @returns {string[]}
+ */
+export function collectSeamTestCandidateFiles(root) {
+  const rootAbs = resolve(root);
   /** @type {string[]} */
-  const tests = [];
-  const seamDir = join(root, 'tests', 'seam');
-  const scriptsLibDir = join(root, 'scripts', 'lib');
-  walk(join(root, 'tests'), (abs) => isWithin(abs, seamDir), tests);
-  walk(join(root, 'scripts'), (abs) => isWithin(abs, scriptsLibDir), tests);
-  const testFiles = tests
+  const found = [];
+  const seamDir = join(rootAbs, 'tests', 'seam');
+  const scriptsLibDir = join(rootAbs, 'scripts', 'lib');
+  walk(join(rootAbs, 'tests'), (abs) => isWithin(abs, seamDir), found);
+  walk(join(rootAbs, 'scripts'), (abs) => isWithin(abs, scriptsLibDir), found);
+  return found
     .filter((f) => TEST_EXT.includes(extname(f)))
-    .filter((f) => !isSyncedToolFile(toPosix(relative(root, f))))
-    .sort();
-
-  return { production, declarationFiles, testFiles, options, tsconfigPath: tsconfig?.path ?? null };
+    .filter((f) => !isSyncedToolFile(toPosix(relative(rootAbs, f))))
+    .sort(cmp);
 }
 
 /**
@@ -198,13 +377,13 @@ export function collectLocalAmbientModules(ts, root, declarationFiles, manifest,
 }
 
 /**
- * 文件中导入的 `@deepseek-ai/*` 包名（去掉子路径；可选排除本地自定义模块说明符）。
+ * 提取文件中通过静态 import/export/import() 引用的 `@deepseek-ai/*` 包名（去掉子路径；可选排除本地自定义模块说明符）。
  * @param {TS} ts
  * @param {string[]} files
  * @param {ReadonlySet<string>} [excludedModules]
  * @returns {string[]}
  */
-export function collectTestPackages(ts, files, excludedModules) {
+export function collectImportedPackages(ts, files, excludedModules) {
   /** @type {Set<string>} */
   const out = new Set();
   for (const file of files) {
@@ -215,7 +394,7 @@ export function collectTestPackages(ts, files, excludedModules) {
       if (pkg) out.add(pkg);
     }
   }
-  return [...out].sort();
+  return [...out].sort(cmp);
 }
 
 /**

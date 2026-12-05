@@ -1,22 +1,22 @@
-// `verify` 命令实现：准备目标环境 → 装配层检查（lockstep / engines.dsh / dsh.client.inject）→ 探针编译归因 + 仓内独立 .d.ts 检查。
-// 有 coupling.json 时走单文件契约模式，否则走零配置内存扫描模式；支持 `--recursive`。
+// `verify` 命令实现：收集编译单元与参照基线 → 准备目标环境 → 装配层检查 → 单独编译与基线核对 + 仓内独立 .d.ts 检查。
+// 有 coupling.json 时纯读磁盘快照作为参照基线（不隐式重扫本地），否则走零配置内存扫描；支持 `--tsconfig` 与 `--recursive`。
 
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { flag, stringOption } from '../args.mjs';
+import { flag, stringArrayOption, stringOption } from '../args.mjs';
 import { runAssemblyChecks } from '../assembly.mjs';
-import { COUPLING_FILE, buildSnapshot, loadSnapshot } from '../coupling.mjs';
+import { COUPLING_FILE, buildSnapshot, loadSnapshot, requiredPackages } from '../coupling.mjs';
 import { runDtsCheck } from '../dts-check.mjs';
 import { createUpstreamCache, prepareEnvironment, resolveHostVersion } from '../env.mjs';
 import { EXIT_OK, EXIT_VIOLATION, UnverifiedError } from '../errors.mjs';
 import { scanPlugin } from '../extract.mjs';
-import { findLocalUpstreamDir, locatePlugin, resolveRootDir } from '../locate.mjs';
+import { locatePlugin, resolveRootDir } from '../locate.mjs';
 import { log } from '../log.mjs';
 import { manifestAdvisory } from '../package-json.mjs';
-import { buildSiteIndex, requiredPackages, runProbe } from '../probe.mjs';
 import { discoverWorkspacePlugins, runRecursiveOnPlugins } from '../recursive.mjs';
-import { collectLocalAmbientModules, collectTestPackages, readTsconfig } from '../sources.mjs';
+import { collectCompileUnits, collectImportedPackages, collectLocalAmbientModules } from '../sources.mjs';
 import { loadTypeScript } from '../ts-loader.mjs';
+import { verifyCompileUnits } from '../verify-source.mjs';
 
 /** @type {import('../args.mjs').CommandSpec} */
 export const VERIFY_SPEC = {
@@ -24,30 +24,16 @@ export const VERIFY_SPEC = {
     root: 'string',
     upstream: 'string',
     'types-root': 'string',
+    tsconfig: 'string[]',
     recursive: 'boolean',
   },
   aliases: { repo: 'root' },
-  exclusive: [['upstream', 'types-root']],
-  usage: 'dsh-seam verify [--upstream <ver> | --types-root <dir>] [--recursive] [--root <dir>]',
+  exclusive: [
+    ['upstream', 'types-root'],
+    ['tsconfig', 'recursive'],
+  ],
+  usage: 'dsh-seam verify [--upstream <ver> | --types-root <dir>] [--tsconfig <path>] [--recursive] [--root <dir>]',
 };
-
-/** @param {import('../probe.mjs').ProbeKind} kind */
-function kindTag(kind) {
-  switch (kind) {
-    case 'import':
-      return '模块入口';
-    case 'augmentation':
-      return '内联扩展';
-    case 'anchor':
-      return '类型锚点';
-    case 'contact':
-      return '耦合路径';
-    case 'hook':
-      return '事件监听';
-    case 'declaration':
-      return '独立 .d.ts';
-  }
-}
 
 /** @param {import('../assembly.mjs').AssemblyViolation['category']} category */
 function assemblyTag(category) {
@@ -61,13 +47,44 @@ function assemblyTag(category) {
   }
 }
 
+/** @param {import('../sources.mjs').CompileUnit[]} units */
+function formatUnitsLabel(units) {
+  const names = units.map((u) => u.tsconfigRel).filter((x) => x !== null);
+  return names.length > 0 ? names.join(', ') : '默认配置（无 tsconfig.json）';
+}
+
+/**
+ * 合并快照中记录的与单独编译中归因出的 Context 未声明属性，供终端统一披露。
+ * @param {import('../coupling.mjs').Snapshot} snap
+ * @param {import('../verify-source.mjs').DisclosedContextProp[]} runtimeDisclosed
+ */
+function mergedUndeclaredContextProps(snap, runtimeDisclosed) {
+  /** @type {Map<string, { injected: boolean, files: Set<string> }>} */
+  const map = new Map();
+  for (const u of snap.contextProperties.undeclared) {
+    map.set(u.name, { injected: u.injected, files: new Set(u.files) });
+  }
+  for (const d of runtimeDisclosed) {
+    const existing = map.get(d.name);
+    if (existing) {
+      for (const f of d.files) existing.files.add(f);
+    } else {
+      map.set(d.name, { injected: snap.injectedServices.includes(d.name), files: new Set(d.files) });
+    }
+  }
+  return [...map.entries()]
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .map(([name, v]) => ({ name, injected: v.injected, files: [...v.files].sort() }));
+}
+
 /**
  * 展示静态层按职责边界不作阻断的接触面提示。
  * @param {import('../coupling.mjs').Snapshot} snap
  * @param {import('../extract.mjs').ScanResult | null} scan
+ * @param {import('../verify-source.mjs').DisclosedContextProp[]} runtimeDisclosed
  * @param {import('../package-json.mjs').Manifest} manifest
  */
-function printNonBlockingNotices(snap, scan, manifest) {
+function printNonBlockingNotices(snap, scan, runtimeDisclosed, manifest) {
   const { clientInject, bundlePatch } = manifestAdvisory(manifest);
   if (clientInject.length > 0 || bundlePatch !== undefined) {
     log.notice('manifest 声明面（运行期耦合，静态类型契约不覆盖）：');
@@ -76,9 +93,10 @@ function printNonBlockingNotices(snap, scan, manifest) {
       log.detail(`dsh.bundle.patch: ${typeof bundlePatch === 'string' ? bundlePatch : JSON.stringify(bundlePatch)}`, 1);
     }
   }
-  if (snap.contextProperties.undeclared.length > 0) {
-    log.notice(`发现 ${snap.contextProperties.undeclared.length} 个 Context 未声明属性（不作类型阻断）：`);
-    for (const u of snap.contextProperties.undeclared) {
+  const undeclared = mergedUndeclaredContextProps(snap, runtimeDisclosed);
+  if (undeclared.length > 0) {
+    log.notice(`发现 ${undeclared.length} 个 Context 未声明属性（不作类型阻断）：`);
+    for (const u of undeclared) {
       const tag = u.injected ? 'inject 已声明' : '未在 inject 声明';
       log.detail(`${u.name}（${tag}） @ ${u.files.join(', ')}`, 1);
     }
@@ -101,67 +119,51 @@ function printNonBlockingNotices(snap, scan, manifest) {
 /**
  * 在单个已定位的插件包上执行 verify。
  * @param {import('../locate.mjs').PluginTarget} target
- * @param {{ upstream?: string, resolvedHostVersion?: string, upstreamCache?: import('../env.mjs').UpstreamCache, typesRoot?: string }} opts
+ * @param {{ upstream?: string, resolvedHostVersion?: string, upstreamCache?: import('../env.mjs').UpstreamCache, typesRoot?: string, tsconfigs?: string[] }} opts
  * @returns {Promise<number>}
  */
 export async function runVerifyOnTarget(target, opts) {
+  // 1. 先校验已有 coupling.json（在环境检查之前完成输入/Schema 校验）
   const disk = loadSnapshot(target.root);
   const { ts, source: tsSource } = loadTypeScript(target.root);
-  const tsconfig = readTsconfig(ts, target.root);
-  const pluginOptions = tsconfig?.options ?? {};
+  const explicitTsconfigs = opts.tsconfigs ?? disk?.tsconfig ?? null;
+  const plan = collectCompileUnits(ts, target.root, explicitTsconfigs);
 
   /** @type {'snapshot' | 'scan'} */
   let dataMode;
   /** @type {import('../coupling.mjs').Snapshot} */
   let snapshot;
   /** @type {import('../extract.mjs').ScanResult | null} */
-  let enrichmentScan = null;
-  /** @type {import('../probe.mjs').SiteIndex | undefined} */
-  let siteIndex;
-  /** @type {string | null} */
-  let enrichmentNotice = null;
+  let memoryScan = null;
 
   if (disk !== null) {
     dataMode = 'snapshot';
     snapshot = disk;
-    if (findLocalUpstreamDir(target.root) || requiredPackages(snapshot).length === 0) {
-      try {
-        enrichmentScan = scanPlugin(target);
-        siteIndex = buildSiteIndex(enrichmentScan);
-      } catch (err) {
-        if (err instanceof UnverifiedError) {
-          // 快照模式下的本地内存扫描仅用于补齐行号与隐含依赖提示；预期前置失败不阻断裁决，但必须显式提示
-          enrichmentNotice = `快照模式下的本地源码辅助扫描未完成（${err.message}），本次跳过精确行号补齐与隐含依赖提示`;
-        } else {
-          // 非预期工具内部异常严禁吞掉，冒泡给外层报 exit 2
-          throw err;
-        }
+    for (const rel of snapshot.declarationFiles) {
+      if (!existsSync(join(target.root, rel))) {
+        throw new UnverifiedError(`${COUPLING_FILE} 中记录的独立声明文件不存在：${rel}`, {
+          hint: '请运行 scan --write 更新 coupling.json',
+        });
       }
     }
   } else {
     dataMode = 'scan';
-    const scan = scanPlugin(target);
-    enrichmentScan = scan;
-    snapshot = buildSnapshot(scan);
-    siteIndex = buildSiteIndex(scan);
+    memoryScan = scanPlugin(target, { explicitTsconfigs });
+    snapshot = buildSnapshot(memoryScan);
   }
 
-  const declarationFiles = snapshot.declarationFiles.map((rel) => join(target.root, rel));
-  for (let i = 0; i < declarationFiles.length; i++) {
-    if (!existsSync(declarationFiles[i])) {
-      throw new UnverifiedError(`${COUPLING_FILE} 中记录的独立声明文件不存在：${snapshot.declarationFiles[i]}`, {
-        hint: '请运行 scan --write 更新 coupling.json',
-      });
-    }
-  }
+  // 合并编译单元发现的与快照记录的独立 .d.ts，用于识别本地自定义模块声明与所需上游包
+  const allDeclSet = new Set(plan.allDeclarationFiles);
+  for (const rel of snapshot.declarationFiles) allDeclSet.add(join(target.root, rel));
+  const allDeclFiles = [...allDeclSet].sort();
 
   const ambient =
-    declarationFiles.length > 0
-      ? collectLocalAmbientModules(ts, target.root, declarationFiles, target.manifest, snapshot.upstream.packages)
-      : null;
-  const extraDeclPackages =
-    declarationFiles.length > 0 ? collectTestPackages(ts, declarationFiles, ambient?.modules) : [];
+    allDeclFiles.length > 0
+      ? collectLocalAmbientModules(ts, target.root, allDeclFiles, target.manifest, snapshot.upstream.packages)
+      : { decls: [], modules: new Set() };
+  const extraDeclPackages = allDeclFiles.length > 0 ? collectImportedPackages(ts, allDeclFiles, ambient.modules) : [];
   const packages = requiredPackages(snapshot, extraDeclPackages);
+
   const env = await prepareEnvironment({
     root: target.root,
     manifest: target.manifest,
@@ -174,34 +176,64 @@ export async function runVerifyOnTarget(target, opts) {
 
   try {
     log.info(
-      `包：${snapshot.package}（数据：${dataMode === 'snapshot' ? COUPLING_FILE : '内存扫描'}；环境：${env.label}；TypeScript ${ts.version} / ${tsSource}）`,
+      `包：${snapshot.package}（数据：${dataMode === 'snapshot' ? COUPLING_FILE : '内存扫描'}；配置：${formatUnitsLabel(plan.units)}；环境：${env.label}；TypeScript ${ts.version} / ${tsSource}）`,
     );
-    if (enrichmentNotice) log.notice(enrichmentNotice);
     for (const notice of env.notices) log.notice(notice);
 
     const assembly = await runAssemblyChecks({ root: target.root, manifest: target.manifest, env });
     for (const notice of assembly.notices) log.notice(notice);
 
-    /** @type {import('../probe.mjs').ProbeResult} */
-    let probeResult = { counts: { imports: 0, augmentations: 0, contacts: 0, hooks: 0, total: 0 }, violations: [], probeCode: '' };
-    /** @type {import('../dts-check.mjs').DtsCheckResult} */
-    let dtsResult = { checked: 0, violations: [] };
-    /** @type {import('../probe.mjs').ProbeViolation[]} */
-    let probeViolations = [];
+    /** @type {import('../verify-source.mjs').SourceVerifyResult} */
+    let sourceResult = {
+      unitCount: 0,
+      compiledFiles: 0,
+      nonNullBaselineCount: 0,
+      compileViolations: [],
+      nonNullViolations: [],
+      undeclaredContextProps: [],
+      unitImports: new Map(),
+    };
+    /** @type {import('../dts-check.mjs').DtsViolation[]} */
+    const dtsViolations = [];
+    /** @type {Set<string>} */
+    const dtsCheckedFiles = new Set();
+    /** @type {Set<string>} */
+    const dtsSeen = new Set();
 
     if (env.missingUpstreamPackages.length === 0) {
-      probeResult = runProbe(ts, env, target.root, snapshot, pluginOptions, declarationFiles, siteIndex);
-      dtsResult = runDtsCheck(ts, env, target.root, snapshot.imports, declarationFiles, pluginOptions);
+      sourceResult = verifyCompileUnits({
+        ts,
+        tsSource,
+        env,
+        root: target.root,
+        units: plan.units,
+        snapshot,
+        ambientModules: ambient.modules,
+        reusablePrograms: memoryScan?.unitPrograms,
+      });
 
-      // 过滤探针与 dts-check 在同一独立 .d.ts 位置上的重复诊断
-      const dtsKeys = new Set(dtsResult.violations.map((v) => `${v.file}:${v.line}\0${v.code}\0${v.message}`));
-      probeViolations = probeResult.violations.filter(
-        (v) => !(v.kind === 'declaration' && v.sites.length === 1 && dtsKeys.has(`${v.sites[0]}\0${v.code}\0${v.message}`)),
-      );
+      for (const unit of plan.units) {
+        if (unit.declarationFiles.length === 0) continue;
+        const unitKey = unit.tsconfigPath ?? '<default>';
+        const unitImp = sourceResult.unitImports.get(unitKey) ?? snapshot.imports;
+        const r = runDtsCheck(ts, env, target.root, unit.configDir, unitImp, unit.declarationFiles, unit.options, tsSource);
+        for (const f of unit.declarationFiles) dtsCheckedFiles.add(f);
+        for (const v of r.violations) {
+          const key = `${v.file}:${v.line}\0${v.code}\0${v.message}`;
+          if (!dtsSeen.has(key)) {
+            dtsSeen.add(key);
+            dtsViolations.push(v);
+          }
+        }
+      }
     }
 
     const totalViolations =
-      assembly.violations.length + env.missingUpstreamPackages.length + probeViolations.length + dtsResult.violations.length;
+      assembly.violations.length +
+      env.missingUpstreamPackages.length +
+      sourceResult.compileViolations.length +
+      sourceResult.nonNullViolations.length +
+      dtsViolations.length;
 
     if (totalViolations > 0) {
       for (const v of assembly.violations) {
@@ -210,12 +242,15 @@ export async function runVerifyOnTarget(target, opts) {
       for (const pkg of env.missingUpstreamPackages) {
         log.violation(`[装配层/上游缺包] 目标上游版本 ${env.hostVersion ?? opts.upstream} 中不存在静态耦合面引用的子包：${pkg}`);
       }
-      for (const v of probeViolations) {
-        const at = v.sites.length > 0 ? ` @ ${v.sites.join(', ')}` : '';
-        log.violation(`[${kindTag(v.kind)}] ${v.label}${at}\n  TS${v.code}: ${v.message}`);
+      for (const v of sourceResult.compileViolations) {
+        const at = v.line > 0 ? ` @ ${v.file}:${v.line}` : ` @ ${v.file}`;
+        log.violation(`[单独编译] TS${v.code}: ${v.message}${at}`);
       }
-      for (const v of dtsResult.violations) {
-        log.violation(`[独立 .d.ts] ${v.file}:${v.line}\n  TS${v.code}: ${v.message}`);
+      for (const v of sourceResult.nonNullViolations) {
+        log.violation(`[非空约束] ${v.label} 在目标版本变为可空（${v.targetType}） @ ${v.file}:${v.line}`);
+      }
+      for (const v of dtsViolations) {
+        log.violation(`[独立 .d.ts] TS${v.code}: ${v.message} @ ${v.file}:${v.line}`);
       }
       return EXIT_VIOLATION;
     }
@@ -228,16 +263,16 @@ export async function runVerifyOnTarget(target, opts) {
       log.ok(`装配层检查通过（${assemblyParts.join('、')}）`);
     }
 
-    const c = probeResult.counts;
-    if (c.total > 0) {
-      log.ok(`类型探针通过（${c.total}/${c.total}：导入 ${c.imports}、内联扩展 ${c.augmentations}、路径 ${c.contacts}、事件 ${c.hooks}）`);
+    if (sourceResult.compiledFiles > 0) {
+      const nnPart = sourceResult.nonNullBaselineCount > 0 ? `，非空基线 ${sourceResult.nonNullBaselineCount} 条` : '';
+      log.ok(`单独编译通过（${sourceResult.unitCount} 个编译单元，${sourceResult.compiledFiles} 个源文件${nnPart}）`);
     } else {
-      log.notice('静态类型探针为 0/0（耦合面位于 package.json、独立 .d.ts 或运行层，静态类型契约不覆盖运行期行为）');
+      log.notice('无 TypeScript 源码耦合面（耦合面位于 package.json、独立 .d.ts 或运行层，静态类型契约不覆盖运行期行为）');
     }
-    if (dtsResult.checked > 0) {
-      log.ok(`独立 .d.ts 检查通过（${dtsResult.checked} 个文件）`);
+    if (dtsCheckedFiles.size > 0) {
+      log.ok(`独立 .d.ts 检查通过（${dtsCheckedFiles.size} 个文件）`);
     }
-    printNonBlockingNotices(snapshot, enrichmentScan, target.manifest);
+    printNonBlockingNotices(snapshot, memoryScan, sourceResult.undeclaredContextProps, target.manifest);
     return EXIT_OK;
   } finally {
     await env.dispose();
@@ -252,6 +287,7 @@ export async function runVerify(parsed) {
   const dir = resolveRootDir(stringOption(parsed, 'root'));
   const upstream = stringOption(parsed, 'upstream');
   const typesRoot = stringOption(parsed, 'types-root');
+  const tsconfigs = stringArrayOption(parsed, 'tsconfig');
 
   if (flag(parsed, 'recursive')) {
     const plugins = discoverWorkspacePlugins(dir);
@@ -266,5 +302,5 @@ export async function runVerify(parsed) {
     }
   }
   const target = locatePlugin(dir);
-  return runVerifyOnTarget(target, { upstream, typesRoot });
+  return runVerifyOnTarget(target, { upstream, typesRoot, tsconfigs });
 }

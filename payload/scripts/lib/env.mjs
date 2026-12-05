@@ -1,6 +1,7 @@
 // 准备环境：本地 node_modules / --types-root / --upstream。
 // 跨版本模式把目标 dsh-* 与本地（或 types-root 中）的 cordis 等基础包拼进同一棵临时 node_modules，
-// 并开启 preserveSymlinks，保证各包的 `declare module '@deepseek-ai/cordis'` 挂到同一个 Context 上。
+// 仅对临时树中的 @deepseek-ai/* 保留符号链接，保证各业务包的 `declare module '@deepseek-ai/cordis'` 挂到同一个 Context 上，
+// 同时保持插件本地第三方依赖（含 pnpm 软链）与内部路径别名（如 `@/*`）按原配置解析。
 
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,9 +14,9 @@ import { compareVersions, parseVersion } from './semver.mjs';
 
 export { findPackageDir };
 
-export const PROBE_BASENAME = '__dsh_seam_probe__.mts';
 const HOST_PACKAGE = '@deepseek-ai/dsh';
 const SCOPE = '@deepseek-ai';
+const ENV_ANCHOR_BASENAME = '__dsh_seam_env_anchor__.mts';
 const UPSTREAM_CONCURRENCY = 6;
 
 /** @type {Set<string>} */
@@ -73,8 +74,7 @@ function createManagedTempDir(prefix) {
  * @typedef {{ name: string, version: string | null, source: 'local' | 'types-root' | 'upstream' }} EnvPackage
  * @typedef {object} Environment
  * @property {EnvMode} mode
- * @property {string} envRoot 探针虚拟文件所在目录（其 node_modules 即目标依赖树）
- * @property {string} probeFile 探针虚拟文件绝对路径
+ * @property {string} envRoot 目标依赖树所在目录（其 node_modules 即目标依赖树）
  * @property {boolean} preserveSymlinks
  * @property {string | null} hostVersion 目标宿主 `@deepseek-ai/dsh` 版本（取不到为 null）
  * @property {string} label 终端展示用的环境描述
@@ -185,7 +185,7 @@ function linkTopLevelEntries(fromNm, toNm, accept, recorded) {
 
 /**
  * pnpm 等软链布局下，已链接的非 dsh 包（如 cordis）的同级依赖可能在 realpath 所在的 node_modules 中；
- * 作为兜底补充软链其中的非 dsh 包，保证 preserveSymlinks 开启后依赖仍可解析。
+ * 补充软链其中的非 dsh 包，保证跨版本树内依赖仍可解析。
  * @param {string} nm
  */
 function linkPnpmSiblingDeps(nm) {
@@ -295,7 +295,6 @@ function prepareLocal(opts) {
   return {
     mode: 'local',
     envRoot: root,
-    probeFile: join(root, PROBE_BASENAME),
     preserveSymlinks: false,
     hostVersion: hostDir ? readPackageVersion(hostDir) : null,
     label: '本地 node_modules',
@@ -322,7 +321,7 @@ function resolveTypesRoot(dir) {
 }
 
 /**
- * `--types-root <dir>` 模式：dsh-* 严格取自 types-root，其余包本地优先、types-root 兜底。
+ * `--types-root <dir>` 模式：dsh-* 严格取自 types-root，其余包本地优先、types-root 补充。
  * @param {PrepareOptions} opts
  * @returns {Environment}
  */
@@ -339,7 +338,7 @@ function prepareTypesRoot(opts) {
 
     // dsh-* 全部且仅从 types-root 取，防止回退到本地旧版 dsh-* 造成假阴性
     linkTopLevelEntries(typesNm, nm, (name) => isDshPackage(name), fromTypesRoot);
-    // 非 dsh-* 包本地优先（近者优先），types-root 兜底，最后补 pnpm 同级依赖
+    // 非 dsh-* 包本地优先（近者优先），types-root 补充，最后补 pnpm 同级依赖
     for (const localNm of localNodeModulesDirs(root)) linkTopLevelEntries(localNm, nm, (name) => !isDshPackage(name));
     linkTopLevelEntries(typesNm, nm, (name) => !isDshPackage(name), fromTypesRoot);
     linkPnpmSiblingDeps(nm);
@@ -367,7 +366,6 @@ function prepareTypesRoot(opts) {
     return {
       mode: 'types-root',
       envRoot: tmp,
-      probeFile: join(tmp, PROBE_BASENAME),
       preserveSymlinks: true,
       hostVersion,
       label: `--types-root ${typesNm}`,
@@ -396,7 +394,6 @@ async function fetchHostManifestDeps(hostVersion, options = {}) {
   });
   if (!r.found || !r.data || typeof r.data !== 'object' || Array.isArray(r.data)) return out;
   const obj = /** @type {Record<string, unknown>} */ (r.data);
-  // 若仅有一个依赖段存在，npm view 可能直接返回该段；否则返回 { dependencies, peerDependencies, optionalDependencies }
   const hasSectionKey = ['dependencies', 'peerDependencies', 'optionalDependencies'].some((k) => Object.hasOwn(obj, k));
   if (hasSectionKey) return dshDependencies(obj);
   for (const [name, spec] of Object.entries(obj)) {
@@ -438,7 +435,6 @@ export function createUpstreamCache(hostVersion) {
   /** @param {Promise<unknown>} p */
   const track = (p) => {
     inFlight.add(p);
-    // 吞掉已被外层 Promise.all 提前抛弃的在途任务 rejection，避免触发 unhandledRejection
     p.then(
       () => {},
       () => {},
@@ -631,7 +627,6 @@ async function prepareUpstream(opts) {
             queuedNext.add(dep);
             nextFrontier.push({ name: dep, origin: 'transitive', declaredSpec: pkg.deps.get(dep) });
           } else if (prevOrigin === 'manifest') {
-            // 原仅以 manifest-only 入队的包被上游目标包声明为传递依赖：升级来源，按更严格的传递依赖规则重新核验
             origins.set(dep, 'transitive');
             manifestSkipped.delete(dep);
             if (!queuedNext.has(dep)) {
@@ -671,7 +666,6 @@ async function prepareUpstream(opts) {
     return {
       mode: 'upstream',
       envRoot: tmp,
-      probeFile: join(tmp, PROBE_BASENAME),
       preserveSymlinks: true,
       hostVersion,
       label: `--upstream ${opts.upstream}（${HOST_PACKAGE}@${hostVersion}）`,
@@ -692,33 +686,134 @@ async function prepareUpstream(opts) {
  * @param {string} pluginRoot
  */
 export function isPluginSourcePath(fileName, pluginRoot) {
-  const rel = relative(resolve(pluginRoot), resolve(fileName));
+  const a = process.platform === 'win32' ? resolve(pluginRoot).toLowerCase() : resolve(pluginRoot);
+  const b = process.platform === 'win32' ? resolve(fileName).toLowerCase() : resolve(fileName);
+  const rel = relative(a, b);
   if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return false;
   return !rel.replace(/\\/g, '/').split('/').includes('node_modules');
 }
 
 /**
- * 构造承载虚拟探针/入口文件的 CompilerHost：
- * - 虚拟文件只存在于内存，不写盘；
- * - 跨版本模式下，插件自身文件中的裸模块说明符重定向为从虚拟文件所在位置解析（相对路径照常解析）。
+ * 判断路径是否位于目录之内（Windows 忽略大小写）。
+ * @param {string} target
+ * @param {string} dir
+ */
+function isWithinDir(target, dir) {
+  const a = process.platform === 'win32' ? resolve(dir).toLowerCase() : resolve(dir);
+  const b = process.platform === 'win32' ? resolve(target).toLowerCase() : resolve(target);
+  const rel = relative(a, b);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+/**
+ * 过滤编译选项的 `paths`，移除指向 `@deepseek-ai/*` 的映射，保留插件内部别名（如 `@/*`）。
+ * @param {import('typescript').MapLike<string[]> | undefined} paths
+ * @returns {import('typescript').MapLike<string[]> | undefined}
+ */
+function stripUpstreamPaths(paths) {
+  if (!paths) return undefined;
+  /** @type {import('typescript').MapLike<string[]>} */
+  const filtered = {};
+  let count = 0;
+  for (const [key, val] of Object.entries(paths)) {
+    if (key === `${SCOPE}/*` || key.startsWith(`${SCOPE}/`)) continue;
+    filtered[key] = val;
+    count++;
+  }
+  return count > 0 ? filtered : undefined;
+}
+
+/**
+ * 构造用于源码单独编译的 CompilerHost：
+ * - 本地模式：保留插件原配置目录与正常模块解析；
+ * - 跨版本模式（`--upstream` / `--types-root`）：
+ *   - 仅将 `@deepseek-ai/*` 模块说明符重定向到临时 `env.envRoot/node_modules/@deepseek-ai/` 解析（同时忽略插件 `tsconfig#paths` 中的 `@deepseek-ai/*` 映射）；
+ *   - 仅对临时树下的 `node_modules/@deepseek-ai/` 保留符号链接，使各上游包 `declare module '@deepseek-ai/cordis'` 挂到同一个 `Context`；
+ *   - 其余第三方依赖（含 pnpm `.pnpm` 虚拟存储）与插件内部路径别名（如 `@/*`）照常按插件本地配置解析。
  * @param {typeof import('typescript')} ts
  * @param {Environment} env
- * @param {string} pluginRoot
+ * @param {string} configDir
+ * @param {import('typescript').CompilerOptions} options
+ * @returns {import('typescript').CompilerHost}
+ */
+export function createSourceVerifyHost(ts, env, configDir, options) {
+  const base = ts.createCompilerHost(options, true);
+  if (env.mode === 'local') {
+    return Object.assign(Object.create(base), {
+      getCurrentDirectory: () => configDir,
+    });
+  }
+
+  const envAnchor = join(env.envRoot, ENV_ANCHOR_BASENAME);
+  const envScopeDir = join(env.envRoot, 'node_modules', SCOPE);
+
+  /** @type {import('typescript').CompilerOptions} */
+  const envOptions = { ...options, preserveSymlinks: true };
+  delete envOptions.paths;
+  delete envOptions.baseUrl;
+  delete envOptions.rootDirs;
+
+  /** @type {import('typescript').CompilerOptions} */
+  const localOptions = { ...options };
+  const strippedPaths = stripUpstreamPaths(options.paths);
+  if (strippedPaths) localOptions.paths = strippedPaths;
+  else delete localOptions.paths;
+
+  const envCache = ts.createModuleResolutionCache(env.envRoot, (f) => base.getCanonicalFileName(f), envOptions);
+  const localCache = ts.createModuleResolutionCache(configDir, (f) => base.getCanonicalFileName(f), localOptions);
+
+  /** @type {import('typescript').CompilerHost} */
+  const host = Object.assign(Object.create(base), {
+    getCurrentDirectory: () => configDir,
+    realpath(/** @type {string} */ fileName) {
+      // 仅对跨版本临时树中的 @deepseek-ai/* 保留符号链接，避免破坏本地 pnpm 第三方包的真实路径解析
+      if (isWithinDir(fileName, envScopeDir)) return fileName;
+      return base.realpath ? base.realpath(fileName) : fileName;
+    },
+    resolveModuleNameLiterals(
+      /** @type {readonly import('typescript').StringLiteralLike[]} */ literals,
+      /** @type {string} */ containingFile,
+      /** @type {import('typescript').ResolvedProjectReference | undefined} */ redirectedReference,
+      /** @type {import('typescript').CompilerOptions} */ opts,
+      /** @type {import('typescript').SourceFile} */ containingSourceFile,
+    ) {
+      const inEnvTree = isWithinDir(containingFile, env.envRoot);
+      return literals.map((lit) => {
+        const spec = lit.text;
+        const mode = lit.parent ? ts.getModeForUsageLocation(containingSourceFile, lit, opts) : ts.ModuleKind.ESNext;
+        if (spec.startsWith(`${SCOPE}/`)) {
+          return ts.resolveModuleName(spec, envAnchor, envOptions, host, envCache, undefined, mode);
+        }
+        if (inEnvTree) {
+          return ts.resolveModuleName(spec, containingFile, envOptions, host, envCache, redirectedReference, mode);
+        }
+        return ts.resolveModuleName(spec, containingFile, localOptions, host, localCache, redirectedReference, mode);
+      });
+    },
+  });
+  return host;
+}
+
+/**
+ * 构造承载内存虚拟入口文件的 CompilerHost（供仓内独立 `.d.ts` 检查使用）：
+ * - 虚拟入口文件只存在于内存，不写盘；
+ * - 跨版本模式下遵循与 `createSourceVerifyHost` 一致的 `@deepseek-ai/*` 定向重定向规则。
+ * @param {typeof import('typescript')} ts
+ * @param {Environment} env
+ * @param {string} configDir
  * @param {import('typescript').CompilerOptions} options
  * @param {string} virtualFile
  * @param {string} virtualContent
  * @returns {import('typescript').CompilerHost}
  */
-export function createVirtualHost(ts, env, pluginRoot, options, virtualFile, virtualContent) {
-  const base = ts.createCompilerHost(options, true);
+export function createVirtualHost(ts, env, configDir, options, virtualFile, virtualContent) {
+  const base = createSourceVerifyHost(ts, env, configDir, options);
   const canon = (/** @type {string} */ f) => base.getCanonicalFileName(resolve(f));
   const virtualCanon = canon(virtualFile);
   const isVirtual = (/** @type {string} */ f) => canon(f) === virtualCanon;
-  const cache = ts.createModuleResolutionCache(env.envRoot, (f) => base.getCanonicalFileName(f), options);
 
   /** @type {import('typescript').CompilerHost} */
   const host = Object.assign(Object.create(base), {
-    getCurrentDirectory: () => env.envRoot,
     fileExists(/** @type {string} */ fileName) {
       return isVirtual(fileName) ? true : base.fileExists(fileName);
     },
@@ -734,23 +829,6 @@ export function createVirtualHost(ts, env, pluginRoot, options, virtualFile, vir
       if (isVirtual(fileName)) return ts.createSourceFile(fileName, virtualContent, langOrOptions);
       return base.getSourceFile(fileName, langOrOptions, onError, shouldCreate);
     },
-    resolveModuleNameLiterals(
-      /** @type {readonly import('typescript').StringLiteralLike[]} */ literals,
-      /** @type {string} */ containingFile,
-      /** @type {import('typescript').ResolvedProjectReference | undefined} */ redirectedReference,
-      /** @type {import('typescript').CompilerOptions} */ opts,
-      /** @type {import('typescript').SourceFile} */ containingSourceFile,
-    ) {
-      const fromPlugin = env.mode !== 'local' && isPluginSourcePath(containingFile, pluginRoot);
-      return literals.map((lit) => {
-        const spec = lit.text;
-        const isBare = !spec.startsWith('.') && !spec.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(spec);
-        const from = fromPlugin && isBare ? virtualFile : containingFile;
-        const mode = ts.getModeForUsageLocation(containingSourceFile, lit, opts);
-        return ts.resolveModuleName(spec, from, opts, host, cache, redirectedReference, mode);
-      });
-    },
   });
   return host;
 }
-

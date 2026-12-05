@@ -68,7 +68,7 @@ export function apply(ctx: Context) {
   // 1. 兼容（零配置内存扫描模式，支持 --repo 别名）→ 0
   const ok = runSeamCli(['verify', '--repo', dir]);
   assert.equal(ok.code, 0, ok.stderr + ok.stdout);
-  assert.match(ok.stdout, /类型探针通过/);
+  assert.match(ok.stdout, /单独编译通过/);
 
   // 2. 所有受守卫字段变为可空，未受守卫字段保持非空（nullOnly 变为 string | null）→ 0
   const compatNullable = createTypesRoot(t, {
@@ -125,7 +125,8 @@ declare module '@deepseek-ai/cordis' {
   });
   const failNullable = runSeamCli(['verify', '--root', dir, '--types-root', nullableTitle]);
   assert.equal(failNullable.code, 1, failNullable.stderr + failNullable.stdout);
-  assert.match(failNullable.stderr, /TS2322/);
+  assert.match(failNullable.stderr, /非空约束/);
+  assert.match(failNullable.stderr, /变为可空/);
   assert.match(failNullable.stderr, /src\/index\.ts:8/);
 
   // 4. 只守卫了 !== null 的字段变为 string | undefined → 1
@@ -155,7 +156,8 @@ declare module '@deepseek-ai/cordis' {
   });
   const failNullOnly = runSeamCli(['verify', '--root', dir, '--types-root', undefNullOnly]);
   assert.equal(failNullOnly.code, 1, failNullOnly.stderr + failNullOnly.stdout);
-  assert.match(failNullOnly.stderr, /TS2322/);
+  assert.match(failNullOnly.stderr, /非空约束/);
+  assert.match(failNullOnly.stderr, /nullOnly/);
 
   // 5. 删字段（删除 aliasUnguarded）→ 1，报 TS2339
   const removedField = createTypesRoot(t, {
@@ -253,7 +255,7 @@ declare module '@deepseek-ai/cordis' {
   });
   const r1 = runSeamCli(['verify', '--root', dir, '--types-root', join(dropSwitchLit, 'node_modules')]);
   assert.equal(r1.code, 1, r1.stderr + r1.stdout);
-  assert.match(r1.stderr, /TS2367/);
+  assert.match(r1.stderr, /TS(2367|2678)/);
 
   // 2. 多值判别（created || closed）中删掉 closed → 1 (TS2367)
   const dropOneOfTwo = createTypesRoot(t, {
@@ -545,16 +547,16 @@ export function use(x: SubThing) { console.log(x.code); }
   assert.equal(failMissing.code, 2, failMissing.stderr + failMissing.stdout);
   assert.match(failMissing.stderr, /缺少耦合面引用的上游包/);
 
-  // 纯独立 .d.ts 插件 → exit 0 + 0/0 提示 + 独立 .d.ts 通过
+  // 纯独立 .d.ts 插件 → exit 0 + 无 TypeScript 源码耦合面提示 + 独立 .d.ts 通过
   const dtsOnly = createPluginFixture(t, {
     files: { 'types/local.d.ts': `export interface LocalOnly { ok: boolean; }\n` },
   });
   const rDtsOnly = runSeamCli(['verify', '--root', dtsOnly]);
   assert.equal(rDtsOnly.code, 0, rDtsOnly.stderr + rDtsOnly.stdout);
-  assert.match(rDtsOnly.stdout, /0\/0/);
+  assert.match(rDtsOnly.stdout, /无 TypeScript 源码耦合面/);
   assert.match(rDtsOnly.stdout, /独立 \.d\.ts 检查通过/);
 
-  // 纯 manifest / 纯 JS 合法 DSH 插件（0/0 静态探针）→ exit 0 + 显式 0/0 边界提示
+  // 纯 manifest / 纯 JS 合法 DSH 插件 → exit 0 + 显式边界提示
   const manifestOnly = createPluginFixture(t, {
     manifest: {
       name: 'manifest-only-plugin',
@@ -566,7 +568,7 @@ export function use(x: SubThing) { console.log(x.code); }
   });
   const rManifestOnly = runSeamCli(['verify', '--root', manifestOnly]);
   assert.equal(rManifestOnly.code, 0, rManifestOnly.stderr + rManifestOnly.stdout);
-  assert.match(rManifestOnly.stdout, /0\/0/);
+  assert.match(rManifestOnly.stdout, /无 TypeScript 源码耦合面/);
   assert.match(rManifestOnly.stdout, /装配层检查通过/);
   assert.match(rManifestOnly.stdout, /manifest 声明面/);
 });
@@ -608,7 +610,7 @@ test('verify 前置错误与退出码 2 边界：互斥参数、缺失 node_modu
     JSON.stringify({
       schemaVersion: 2,
       package: 'test-plugin',
-      upstream: { packages: ['@deepseek-ai/cordis'], testPackages: [] },
+      upstream: { packages: ['@deepseek-ai/cordis'] },
       imports: ['@deepseek-ai/cordis'],
       declarationFiles: ['types/gone.d.ts'],
       augmentations: [],
@@ -654,7 +656,7 @@ test('verify 前置错误与退出码 2 边界：互斥参数、缺失 node_modu
       'coupling.json': JSON.stringify({
         schemaVersion: 2,
         package: 'test-plugin',
-        upstream: { packages: ['@deepseek-ai/cordis'], testPackages: [] },
+        upstream: { packages: ['@deepseek-ai/cordis'] },
         imports: ['@deepseek-ai/cordis'],
         declarationFiles: [],
         augmentations: [],
@@ -761,7 +763,7 @@ export function apply(ctx: Context, s: Session) {
   // 5. 已有真实上游包（package.json 声明且已安装）+ 本地 .d.ts 扩展：不归入 ambient 隐含依赖，保持真实静态耦合
   const anchoredDir = createPluginFixture(t, {
     files: {
-      'src/local-ext.d.ts': `declare module '@deepseek-ai/dsh-session' { export interface LocalExtra { flag: boolean; } }\n`,
+      'src/local-ext.d.ts': `export {};\ndeclare module '@deepseek-ai/dsh-session' { export interface LocalExtra { flag: boolean; } }\n`,
       'src/index.ts': `import type { Session } from '@deepseek-ai/dsh-session';\nexport function f(s: Session) { return s.id; }\n`,
     },
   });
@@ -801,8 +803,30 @@ test('回归锚点：仅通过内联 declare module 耦合的上游包在 verify
   const tarStore = join(work, 'tars');
   mkdirSync(tarStore, { recursive: true });
 
+  const uiTar = join(tarStore, 'ui.tgz');
   const slotsOkTar = join(tarStore, 'slots-ok.tgz');
   const slotsConflictTar = join(tarStore, 'slots-conflict.tgz');
+  buildFakeTarball(
+    work,
+    '@deepseek-ai/dsh-ui',
+    {
+      version: '0.3.0-rc.1',
+      manifest: { dependencies: { '@deepseek-ai/dsh-slots': '0.3.0-rc.1' } },
+      dts: `import type { SlotMap } from '@deepseek-ai/dsh-slots';\nexport interface UiHost { slots: SlotMap; }\n`,
+    },
+    uiTar,
+  );
+  const uiConflictTar = join(tarStore, 'ui-conflict.tgz');
+  buildFakeTarball(
+    work,
+    '@deepseek-ai/dsh-ui',
+    {
+      version: '0.3.0-rc.2',
+      manifest: { dependencies: { '@deepseek-ai/dsh-slots': '0.3.0-rc.2' } },
+      dts: `import type { SlotMap } from '@deepseek-ai/dsh-slots';\nexport interface UiHost { slots: SlotMap; }\n`,
+    },
+    uiConflictTar,
+  );
   buildFakeTarball(
     work,
     '@deepseek-ai/dsh-slots',
@@ -816,25 +840,33 @@ test('回归锚点：仅通过内联 declare module 耦合的上游包在 verify
     slotsConflictTar,
   );
 
-  // 注意：src/index.ts 没有任何 import from '@deepseek-ai/dsh-slots'，仅通过内联 declare module 耦合
+  // 注意：src/index.ts 未直接 import '@deepseek-ai/dsh-slots'，仅通过 dsh-ui 传递加载并用内联 declare module 扩展 SlotMap
   const dir = createPluginFixture(t, {
     manifest: {
       name: 'aug-only-plugin',
       version: '1.0.0',
       type: 'module',
       peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
-      devDependencies: { '@deepseek-ai/dsh-slots': '0.2.2-rc.5' },
+      devDependencies: {
+        '@deepseek-ai/dsh-ui': '0.2.2-rc.5',
+        '@deepseek-ai/dsh-slots': '0.2.2-rc.5',
+      },
     },
     upstreams: {
+      '@deepseek-ai/dsh-ui': {
+        version: '0.2.2-rc.5',
+        dts: `import type { SlotMap } from '@deepseek-ai/dsh-slots';\nexport interface UiHost { slots: SlotMap; }\n`,
+      },
       '@deepseek-ai/dsh-slots': { version: '0.2.2-rc.5', dts: `export interface SlotMap { builtIn: string; }\n` },
     },
     files: {
-      'src/index.ts': `export {};
+      'src/index.ts': `import type { UiHost } from '@deepseek-ai/dsh-ui';
 declare module '@deepseek-ai/dsh-slots' {
   interface SlotMap {
     myKey: string;
   }
 }
+export function read(u: UiHost) { return u.slots.myKey; }
 `,
     },
   });
@@ -845,6 +877,8 @@ declare module '@deepseek-ai/dsh-slots' {
       '@deepseek-ai/dsh@0.3.0-rc.2': { status: 0, stdout: '"0.3.0-rc.2"\n' },
     },
     packs: {
+      '@deepseek-ai/dsh-ui@0.3.0-rc.1': uiTar,
+      '@deepseek-ai/dsh-ui@0.3.0-rc.2': uiConflictTar,
       '@deepseek-ai/dsh-slots@0.3.0-rc.1': slotsOkTar,
       '@deepseek-ai/dsh-slots@0.3.0-rc.2': slotsConflictTar,
     },
@@ -912,18 +946,17 @@ declare module '@deepseek-ai/cordis' {
   assert.match(fail.stderr, /TS2345/);
 });
 
-test('verify 快照模式辅助扫描失败不再裸吞：UnverifiedError 打印 notice 且不影响结论，非预期内部异常直接抛出', async (t) => {
+test('verify 快照模式不再隐式重扫本地，且非预期工具内部异常直接向上抛出', async (t) => {
   const typesRoot = createTypesRoot(t, {
     '@deepseek-ai/dsh-session': { version: '0.2.2-rc.5', dts: DEFAULT_SESSION_DTS },
   });
 
-  // 1. 预期前置失败（UnverifiedError）：有合法 coupling.json（0 静态上游包），package.json 声明了 dsh-session 但本地未安装 node_modules
-  //    使用 --types-root 验证时快照裁决应保持 exit 0，同时必须打印本地辅助扫描失败的 notice（不得静默吞掉）
+  // 1. 有合法 coupling.json 且本地未安装 node_modules 时，使用 --types-root 验证直接基于快照通过且不触发本地辅助扫描
   const dir = createPluginFixture(t, {
     withCordis: false,
     upstreams: {},
     manifest: {
-      name: 'snapshot-enrichment-notice',
+      name: 'snapshot-pure-read',
       version: '1.0.0',
       type: 'module',
       devDependencies: { '@deepseek-ai/dsh-session': '0.2.2-rc.5' },
@@ -934,8 +967,8 @@ test('verify 快照模式辅助扫描失败不再裸吞：UnverifiedError 打印
       'coupling.json': JSON.stringify(
         {
           schemaVersion: 2,
-          package: 'snapshot-enrichment-notice',
-          upstream: { packages: [], testPackages: [] },
+          package: 'snapshot-pure-read',
+          upstream: { packages: [] },
           imports: [],
           declarationFiles: [],
           augmentations: [],
@@ -952,19 +985,19 @@ test('verify 快照模式辅助扫描失败不再裸吞：UnverifiedError 打印
 
   const r = runSeamCli(['verify', '--root', dir, '--types-root', typesRoot]);
   assert.equal(r.code, 0, r.stderr + r.stdout);
-  assert.match(r.stdout, /! 快照模式下的本地源码辅助扫描未完成.*未找到本地 @deepseek-ai\/\* 依赖目录/);
+  assert.doesNotMatch(r.stdout, /辅助扫描/);
 
   // 2. 非预期工具内部异常（非 UnverifiedError）：不得被裸 catch 吞掉，必须直接向上抛出（CLI 顶层据此报 exit 2）
   const poisonManifest = {
-    name: 'snapshot-enrichment-internal-err',
+    name: 'snapshot-internal-err',
     version: '1.0.0',
-    get dependencies() {
-      throw new RangeError('simulated internal scan failure');
+    get dsh() {
+      throw new RangeError('simulated internal verify failure');
     },
   };
   await assert.rejects(
     () => runVerifyOnTarget({ root: dir, manifest: /** @type {any} */ (poisonManifest) }, { typesRoot }),
-    (err) => err instanceof RangeError && /simulated internal scan failure/.test(err.message),
+    (err) => err instanceof RangeError && /simulated internal verify failure/.test(err.message),
   );
 });
 

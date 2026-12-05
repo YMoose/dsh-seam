@@ -90,13 +90,13 @@ export function apply(ctx: Context) {
   assert.equal(snap.schemaVersion, SCHEMA_VERSION);
   assert.deepEqual(snap.imports, ['@deepseek-ai/cordis', '@deepseek-ai/dsh-session']);
   assert.deepEqual(snap.declarationFiles, ['types/ext.d.ts']);
-  assert.deepEqual(snap.upstream.testPackages, ['@deepseek-ai/dsh-only-test']);
+  assert.deepEqual(snap.upstream.packages, ['@deepseek-ai/cordis', '@deepseek-ai/dsh-session']);
   assert.deepEqual(snap.injectedServices, ['runtimeOnly', 'sessions']);
 
   // 源码内联 augmentation
   assert.equal(snap.augmentations.length, 1);
   assert.equal(snap.augmentations[0].interface, 'Context');
-  assert.deepEqual(snap.augmentations[0].members, [{ kind: 'property', name: 'inlineExt', optional: true, type: { k: 'prim', n: 'number' } }]);
+  assert.deepEqual(snap.augmentations[0].members, [{ kind: 'property', name: 'inlineExt', optional: true }]);
 
   // Context 已声明 vs 未声明（间接声明合并隔离验证）
   assert.deepEqual(snap.contextProperties.declared, ['sessions']);
@@ -109,7 +109,6 @@ export function apply(ctx: Context) {
   assert.equal(snap.hooks.length, 2);
   const declaredHook = snap.hooks.find((h) => h.event === 'session/event');
   assert.ok(declaredHook && declaredHook.declared);
-  assert.deepEqual(declaredHook.params, [{ k: 'ref', m: '@deepseek-ai/dsh-session', n: 'Session' }, null]);
   const undeclaredHook = snap.hooks.find((h) => h.event === 'custom/event');
   assert.ok(undeclaredHook && !undeclaredHook.declared);
 
@@ -528,13 +527,15 @@ test('边界锚定：typescript@7.0.x 存根回退工具侧内核、outDir 构�
           module: 'NodeNext',
           moduleResolution: 'NodeNext',
           strict: true,
+          allowJs: true,
           outDir: 'src/built',
         },
+        include: ['src/**/*', 'scripts/**/*'],
       }),
       // 构建产物目录中的 .d.ts / .ts 必须被排除
       'src/built/emitted.d.ts': `export declare const leaked: string;\n`,
       'src/built/emitted.ts': `import type { Session } from '@deepseek-ai/dsh-session';\nexport const x = (s: Session) => s.title;\n`,
-      // 同步工具脚本目录（scripts/dsh-seam.mjs 与 scripts/lib/**）必须被排除出 testFiles
+      // 同步工具脚本目录（scripts/dsh-seam.mjs 与 scripts/lib/**）必须被排除出编译单元
       'scripts/dsh-seam.mjs': `import '@deepseek-ai/dsh-not-a-test';\n`,
       'scripts/lib/helper.mjs': `import '@deepseek-ai/dsh-not-a-test-2';\n`,
       'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
@@ -551,7 +552,7 @@ export function apply(ctx: Context) {
   assert.equal(scan.typescript.source, 'tool');
   assert.deepEqual(scan.declarationFiles, []);
   const snap = buildSnapshot(scan);
-  assert.deepEqual(snap.upstream.testPackages, []);
+  assert.deepEqual(snap.upstream.packages, ['@deepseek-ai/cordis', '@deepseek-ai/dsh-session']);
   // outDir 中的 s.title 不应被扫入
   const ctxPaths = snap.fieldPaths['type:@deepseek-ai/cordis:Context']?.paths ?? [];
   assert.ok(!ctxPaths.some((p) => p.steps.includes('title')));
@@ -561,7 +562,7 @@ export function apply(ctx: Context) {
   assert.equal(runSeamCli(['scan', '--root', dir]).code, 2);
 });
 
-test('TypeRef 转换防循环递归与超深嵌套：本地自引用 JsonValue、递归数组、递归泛型与 15 层嵌套数组均安全收敛', (t) => {
+test('自引用与深层嵌套本地类型：本地自引用 JsonValue、递归数组、递归泛型与 15 层嵌套数组扫描与单独编译均安全收敛', (t) => {
   const dir = createPluginFixture(t, {
     upstreams: {
       '@deepseek-ai/dsh-session': {
@@ -600,7 +601,7 @@ export function apply(ctx: Context, j: LocalJsonValue, r: LocalRecArr, b: LocalD
   const snap = buildSnapshot(scan);
   const ctxPaths = snap.fieldPaths['type:@deepseek-ai/cordis:Context']?.paths ?? [];
   assert.ok(ctxPaths.length >= 2);
-  // 通过 CLI write + verify 确认合成的 TypeRef 全部满足 checkTypeRef 深度限制且可编译通过
+  // 通过 CLI write + verify 确认自引用与深层嵌套类型均能稳定扫描并单独编译通过
   assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 0);
   const v = runSeamCli(['verify', '--root', dir]);
   assert.equal(v.code, 0, v.stderr);

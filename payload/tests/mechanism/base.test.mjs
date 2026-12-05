@@ -58,16 +58,20 @@ test('args 参数校验：未知选项、别名冲突、互斥、依赖与缺值
       check: /** @type {const} */ ('boolean'),
       implicit: /** @type {const} */ ('boolean'),
       root: /** @type {const} */ ('string'),
+      tsconfig: /** @type {const} */ ('string[]'),
     },
     aliases: { repo: 'root' },
     exclusive: [['write', 'check']],
     requires: { implicit: ['check'] },
   };
-  assert.deepEqual(parseArgs('scan', ['--check', '--implicit', '--repo', 'foo'], spec).options, {
+  assert.deepEqual(parseArgs('scan', ['--check', '--implicit', '--repo', 'foo', '--tsconfig', 'a.json', '--tsconfig=b.json'], spec).options, {
     check: true,
     implicit: true,
     root: 'foo',
+    tsconfig: ['a.json', 'b.json'],
   });
+  assert.throws(() => parseArgs('scan', ['--tsconfig'], spec), UsageError);
+  assert.throws(() => parseArgs('scan', ['--tsconfig='], spec), UsageError);
   assert.throws(() => parseArgs('scan', ['--root', 'a', '--repo', 'b'], spec), UsageError);
   assert.throws(() => parseArgs('scan', ['--unknown'], spec), UsageError);
   assert.throws(() => parseArgs('scan', ['--write', '--check'], spec), UsageError);
@@ -171,4 +175,8 @@ test('coupling v2 白名单与 schemaVersion 校验（旧版拒绝校验但允�
   );
   // 路径越界 → exit 2
   assert.throws(() => validateSnapshot({ schemaVersion: 2, declarationFiles: ['../evil.d.ts'], fieldPaths: {} }), UnverifiedError);
+  assert.throws(() => validateSnapshot({ schemaVersion: 2, tsconfig: ['../evil.json'], fieldPaths: {} }), UnverifiedError);
+  assert.throws(() => validateSnapshot({ schemaVersion: 2, tsconfig: [], fieldPaths: {} }), UnverifiedError);
+  const withTsconfig = validateSnapshot({ schemaVersion: 2, package: 'demo', tsconfig: ['tsconfig.build.json'], fieldPaths: {} });
+  assert.deepEqual(withTsconfig.tsconfig, ['tsconfig.build.json']);
 });

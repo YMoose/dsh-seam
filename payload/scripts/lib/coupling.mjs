@@ -1,38 +1,51 @@
-// coupling.json（schemaVersion 2）：快照构建、规范化序列化、白名单校验与漂移比对。
+// coupling.json（schemaVersion 2）：快照构建、规范化序列化、结构校验、漂移比对与目标上游包汇总。
 // 隐含依赖不写入快照，每次都从源码重新扫描。
 
 import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { UnverifiedError } from './errors.mjs';
-import { IDENT_RE, MODULE_RE, NAME_RE, canonicalTypeRef, checkTypeRef, isSafeLiteral, isSafeName, typeRefKey, typeRefLabel } from './typeref.mjs';
+import { MODULE_RE, packageOfModule } from './sources.mjs';
 import { TOOL_VERSION } from './version.mjs';
 
-/** @typedef {import('./typeref.mjs').TypeRef} TypeRef */
-/** @typedef {import('./extract.mjs').Anchor} Anchor */
-/** @typedef {import('./extract.mjs').Step} Step */
-/** @typedef {import('./extract.mjs').ScanResult} ScanResult */
 /**
+ * @typedef {{ kind: 'type', module: string, name: string } | { kind: 'event', event: string, param: number }} Anchor
+ * @typedef {{ discriminant: { prop: string, values: (string | number | boolean)[] } } | { typeof: string[] }} Narrow
+ * @typedef {string | { call: true } | { await: true } | { iter: true } | { index: 'number' | 'string' } | { narrow: Narrow }} Step
+ * @typedef {{ kind: 'property' | 'method', name: string, optional?: true }} AugmentationMember
  * @typedef {{ steps: Step[], nonNull: boolean, files: string[] }} SnapshotPath
  * @typedef {{ anchor: Anchor, paths: SnapshotPath[] }} SnapshotAnchor
+ * @typedef {import('./extract.mjs').ScanResult} ScanResult
  * @typedef {object} Snapshot
  * @property {number} schemaVersion
  * @property {{ dshSeam: string, typescript: string }} [generator]
  * @property {string} [generatedAt]
  * @property {string} package
- * @property {{ packages: string[], testPackages: string[] }} upstream
+ * @property {string[]} [tsconfig]
+ * @property {{ packages: string[] }} upstream
  * @property {string[]} imports
  * @property {string[]} declarationFiles
- * @property {{ module: string, interface: string, members: import('./extract.mjs').AugmentationMember[], file: string }[]} augmentations
+ * @property {{ module: string, interface: string, members: AugmentationMember[], file: string }[]} augmentations
  * @property {string[]} injectedServices
  * @property {{ declared: string[], undeclared: { name: string, injected: boolean, files: string[] }[] }} contextProperties
- * @property {{ event: string, params: (TypeRef | null)[], declared: boolean, files: string[] }[]} hooks
+ * @property {{ event: string, declared: boolean, files: string[] }[]} hooks
  * @property {Record<string, SnapshotAnchor>} fieldPaths
  */
 
 export const SCHEMA_VERSION = 2;
 export const COUPLING_FILE = 'coupling.json';
+export const IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+export const NAME_RE = /^[^\u0000-\u001f\r\n]{1,200}$/;
 const PACKAGE_RE = /^@deepseek-ai\/[a-z0-9][a-z0-9._-]*$/;
 const TYPEOF_NAMES = ['string', 'number', 'boolean', 'bigint', 'symbol', 'undefined'];
+const CORDIS = '@deepseek-ai/cordis';
+
+/** @param {string} s */
+export const isSafeName = (s) => typeof s === 'string' && NAME_RE.test(s);
+/** @param {unknown} v */
+export const isSafeLiteral = (v) =>
+  (typeof v === 'string' && v.length <= 200 && !/[\u0000-\u001f]/.test(v)) ||
+  (typeof v === 'number' && Number.isFinite(v)) ||
+  typeof v === 'boolean';
 
 /** @param {string} a @param {string} b */
 const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
@@ -44,28 +57,23 @@ const sortedUnique = (list) => [...new Set(list)].sort(cmp);
 /** @param {Anchor} anchor */
 export function anchorKey(anchor) {
   if (anchor.kind === 'event') return `event:${anchor.event}:${anchor.param}`;
-  const args = anchor.args && anchor.args.length > 0 ? `<${anchor.args.map(typeRefKey).join(',')}>` : '';
-  return `type:${anchor.module}:${anchor.name}${args}`;
+  return `type:${anchor.module}:${anchor.name}`;
 }
 
 /** @param {Anchor} anchor @returns {Anchor} */
 function canonicalAnchor(anchor) {
   if (anchor.kind === 'event') return { kind: 'event', event: anchor.event, param: anchor.param };
-  return anchor.args && anchor.args.length > 0
-    ? { kind: 'type', module: anchor.module, name: anchor.name, args: anchor.args.map(canonicalTypeRef) }
-    : { kind: 'type', module: anchor.module, name: anchor.name };
+  return { kind: 'type', module: anchor.module, name: anchor.name };
 }
 
 /** @param {Step} step @returns {Step} */
 export function canonicalStep(step) {
   if (typeof step === 'string') return step;
-  if ('call' in step) return { call: step.call.map(canonicalTypeRef) };
+  if ('call' in step) return { call: true };
   if ('await' in step) return { await: true };
   if ('iter' in step) return { iter: true };
   if ('index' in step) return { index: step.index };
   const n = step.narrow;
-  if ('nonNull' in n) return { narrow: { nonNull: n.nonNull } };
-  if ('truthy' in n) return { narrow: { truthy: true } };
   if ('discriminant' in n) return { narrow: { discriminant: { prop: n.discriminant.prop, values: [...n.discriminant.values] } } };
   return { narrow: { typeof: [...n.typeof] } };
 }
@@ -75,16 +83,23 @@ export function stepsKey(steps) {
   return JSON.stringify(steps.map(canonicalStep));
 }
 
+/**
+ * 组合锚点与步骤的唯一匹配键（用于 scan 提取与 verify 非空基线精确对齐）。
+ * @param {Anchor} anchor
+ * @param {Step[]} steps
+ */
+export function fieldPathKey(anchor, steps) {
+  return `${anchorKey(anchor)}\0${stepsKey(steps)}`;
+}
+
 /** @param {Step} step */
 export function stepLabel(step) {
   if (typeof step === 'string') return IDENT_RE.test(step) ? `.${step}` : `[${JSON.stringify(step)}]`;
-  if ('call' in step) return `(${step.call.map(typeRefLabel).join(', ')})`;
+  if ('call' in step) return '()';
   if ('await' in step) return '⟨await⟩';
   if ('iter' in step) return '⟨iter⟩';
   if ('index' in step) return `[${step.index}]`;
   const n = step.narrow;
-  if ('nonNull' in n) return `⟨≠${n.nonNull === 'both' ? 'null|undefined' : n.nonNull}⟩`;
-  if ('truthy' in n) return '⟨truthy⟩';
   if ('discriminant' in n) return `⟨${n.discriminant.prop}∈${n.discriminant.values.map((v) => JSON.stringify(v)).join('|')}⟩`;
   return `⟨typeof ${n.typeof.join('|')}⟩`;
 }
@@ -92,8 +107,7 @@ export function stepLabel(step) {
 /** @param {Anchor} anchor */
 export function anchorLabel(anchor) {
   if (anchor.kind === 'event') return `事件 ${anchor.event} 参数#${anchor.param}`;
-  const args = anchor.args && anchor.args.length > 0 ? `<${anchor.args.map(typeRefLabel).join(', ')}>` : '';
-  return `${anchor.module}:${anchor.name}${args}`;
+  return `${anchor.module}:${anchor.name}`;
 }
 
 /** @param {Anchor} anchor @param {Step[]} steps */
@@ -140,14 +154,13 @@ export function buildSnapshot(scan, options = {}) {
     };
   }
 
-  /** @type {Map<string, { event: string, params: (TypeRef | null)[], declared: boolean, files: Set<string> }>} */
+  /** @type {Map<string, { event: string, declared: boolean, files: Set<string> }>} */
   const hooks = new Map();
   for (const h of scan.hooks) {
-    const params = h.params.map((p) => (p ? canonicalTypeRef(p) : null));
-    const key = `${h.event}\0${JSON.stringify(params)}`;
+    const key = `${h.event}\0${h.declared ? 1 : 0}`;
     const e = hooks.get(key);
     if (e) e.files.add(h.file);
-    else hooks.set(key, { event: h.event, params, declared: h.declared, files: new Set([h.file]) });
+    else hooks.set(key, { event: h.event, declared: h.declared, files: new Set([h.file]) });
   }
 
   /** @type {Map<string, Set<string>>} */
@@ -158,21 +171,36 @@ export function buildSnapshot(scan, options = {}) {
     undeclared.set(u.name, set);
   }
 
-  return {
+  /** @type {Map<string, { module: string, interface: string, file: string, members: Map<string, AugmentationMember> }>} */
+  const augMap = new Map();
+  for (const a of scan.augmentations) {
+    const key = `${a.module}\0${a.interface}\0${a.file}`;
+    let entry = augMap.get(key);
+    if (!entry) {
+      entry = { module: a.module, interface: a.interface, file: a.file, members: new Map() };
+      augMap.set(key, entry);
+    }
+    for (const m of a.members) {
+      const mk = `${m.name}\0${m.kind}\0${m.optional ? 1 : 0}`;
+      entry.members.set(mk, m.optional ? { kind: m.kind, name: m.name, optional: true } : { kind: m.kind, name: m.name });
+    }
+  }
+
+  /** @type {Snapshot} */
+  const snapshot = {
     schemaVersion: SCHEMA_VERSION,
     generator: { dshSeam: TOOL_VERSION, typescript: scan.typescript.version },
     generatedAt: options.generatedAt ?? new Date().toISOString(),
     package: scan.packageName,
-    upstream: { packages: sortedUnique(scan.upstream.packages), testPackages: sortedUnique(scan.upstream.testPackages) },
+    ...(scan.tsconfigs && scan.tsconfigs.length > 0 ? { tsconfig: sortedUnique(scan.tsconfigs) } : {}),
+    upstream: { packages: sortedUnique(scan.upstream.packages) },
     imports: sortedUnique(scan.imports),
     declarationFiles: sortedUnique(scan.declarationFiles),
-    augmentations: scan.augmentations
+    augmentations: [...augMap.values()]
       .map((a) => ({
         module: a.module,
         interface: a.interface,
-        members: a.members
-          .map((m) => (m.optional ? { kind: m.kind, name: m.name, optional: /** @type {true} */ (true), type: canonicalTypeRef(m.type) } : { kind: m.kind, name: m.name, type: canonicalTypeRef(m.type) }))
-          .sort((x, y) => cmp(`${x.name}\0${x.kind}`, `${y.name}\0${y.kind}`)),
+        members: [...a.members.values()].sort((x, y) => cmp(`${x.name}\0${x.kind}\0${x.optional ? 1 : 0}`, `${y.name}\0${y.kind}\0${y.optional ? 1 : 0}`)),
         file: a.file,
       }))
       .sort((x, y) => cmp(`${x.module}\0${x.interface}\0${x.file}`, `${y.module}\0${y.interface}\0${y.file}`)),
@@ -187,9 +215,10 @@ export function buildSnapshot(scan, options = {}) {
     },
     hooks: [...hooks.entries()]
       .sort((a, b) => cmp(a[0], b[0]))
-      .map(([, h]) => ({ event: h.event, params: h.params, declared: h.declared, files: sortedUnique([...h.files]) })),
+      .map(([, h]) => ({ event: h.event, declared: h.declared, files: sortedUnique([...h.files]) })),
     fieldPaths,
   };
+  return snapshot;
 }
 
 /** @param {Snapshot} snapshot */
@@ -231,7 +260,8 @@ function normalizeLoaded(s) {
   return {
     schemaVersion: s.schemaVersion,
     package: s.package,
-    upstream: { packages: sortedUnique(s.upstream.packages), testPackages: sortedUnique(s.upstream.testPackages) },
+    ...(s.tsconfig && s.tsconfig.length > 0 ? { tsconfig: sortedUnique(s.tsconfig) } : {}),
+    upstream: { packages: sortedUnique(s.upstream.packages) },
     imports: sortedUnique(s.imports),
     declarationFiles: sortedUnique(s.declarationFiles),
     augmentations: s.augmentations
@@ -239,8 +269,8 @@ function normalizeLoaded(s) {
         module: a.module,
         interface: a.interface,
         members: a.members
-          .map((m) => (m.optional ? { kind: m.kind, name: m.name, optional: /** @type {true} */ (true), type: canonicalTypeRef(m.type) } : { kind: m.kind, name: m.name, type: canonicalTypeRef(m.type) }))
-          .sort((x, y) => cmp(`${x.name}\0${x.kind}`, `${y.name}\0${y.kind}`)),
+          .map((m) => (m.optional ? { kind: m.kind, name: m.name, optional: /** @type {true} */ (true) } : { kind: m.kind, name: m.name }))
+          .sort((x, y) => cmp(`${x.name}\0${x.kind}\0${x.optional ? 1 : 0}`, `${y.name}\0${y.kind}\0${y.optional ? 1 : 0}`)),
         file: a.file,
       }))
       .sort((x, y) => cmp(`${x.module}\0${x.interface}\0${x.file}`, `${y.module}\0${y.interface}\0${y.file}`)),
@@ -252,10 +282,44 @@ function normalizeLoaded(s) {
         .map((u) => ({ name: u.name, injected: u.injected, files: sortedUnique(u.files) })),
     },
     hooks: s.hooks
-      .map((h) => ({ event: h.event, params: h.params.map((p) => (p ? canonicalTypeRef(p) : null)), declared: h.declared, files: sortedUnique(h.files) }))
-      .sort((a, b) => cmp(`${a.event}\0${JSON.stringify(a.params)}`, `${b.event}\0${JSON.stringify(b.params)}`)),
+      .map((h) => ({ event: h.event, declared: h.declared, files: sortedUnique(h.files) }))
+      .sort((a, b) => cmp(`${a.event}\0${a.declared ? 1 : 0}`, `${b.event}\0${b.declared ? 1 : 0}`)),
     fieldPaths,
   };
+}
+
+/**
+ * 从快照（及可选补充包清单）汇总参与验证所需的全部 `@deepseek-ai/*` 上游包名。
+ * @param {Snapshot} snapshot
+ * @param {readonly string[]} [extraPackages]
+ * @returns {string[]}
+ */
+export function requiredPackages(snapshot, extraPackages = []) {
+  /** @type {Set<string>} */
+  const pkgs = new Set(snapshot.upstream.packages);
+  for (const m of snapshot.imports) {
+    const p = packageOfModule(m);
+    if (p) pkgs.add(p);
+  }
+  for (const a of snapshot.augmentations) {
+    const p = packageOfModule(a.module);
+    if (p) pkgs.add(p);
+  }
+  for (const entry of Object.values(snapshot.fieldPaths)) {
+    if (entry.anchor.kind === 'type') {
+      const p = packageOfModule(entry.anchor.module);
+      if (p) pkgs.add(p);
+    } else {
+      pkgs.add(CORDIS);
+    }
+  }
+  if (snapshot.hooks.length > 0 || snapshot.contextProperties.declared.length > 0 || snapshot.contextProperties.undeclared.length > 0) {
+    pkgs.add(CORDIS);
+  }
+  for (const p of extraPackages) {
+    if (PACKAGE_RE.test(p)) pkgs.add(p);
+  }
+  return [...pkgs].sort(cmp);
 }
 
 // ---------- 读取与校验 ----------
@@ -358,12 +422,6 @@ export function validateSnapshot(raw) {
   const safePath = (s) =>
     s.length > 0 && s.length <= 500 && !isAbsolute(s) && !s.startsWith('/') && !s.includes('\\') && !s.split('/').includes('..') && !/[\u0000-\u001f]/.test(s);
   /** @param {unknown} v @param {string} where */
-  const typeRef = (v, where) => {
-    const err = checkTypeRef(v);
-    if (err) fail(where, err);
-    return /** @type {TypeRef} */ (v);
-  };
-  /** @param {unknown} v @param {string} where */
   const bool = (v, where) => {
     if (typeof v !== 'boolean') fail(where, '必须是布尔值');
     return /** @type {boolean} */ (v);
@@ -383,9 +441,7 @@ export function validateSnapshot(raw) {
     if (a.kind === 'type') {
       if (typeof a.module !== 'string' || !MODULE_RE.test(a.module)) fail(`${where}.module`, `非法模块名 ${JSON.stringify(a.module)}`);
       if (typeof a.name !== 'string' || !IDENT_RE.test(a.name)) fail(`${where}.name`, `非法类型名 ${JSON.stringify(a.name)}`);
-      if (a.args === undefined) return { kind: 'type', module: /** @type {string} */ (a.module), name: /** @type {string} */ (a.name) };
-      const args = arr(a.args, `${where}.args`).map((t, i) => typeRef(t, `${where}.args[${i}]`));
-      return { kind: 'type', module: /** @type {string} */ (a.module), name: /** @type {string} */ (a.name), args };
+      return { kind: 'type', module: /** @type {string} */ (a.module), name: /** @type {string} */ (a.name) };
     }
     return fail(`${where}.kind`, `未知锚点种类 ${JSON.stringify(a.kind)}`);
   };
@@ -399,7 +455,10 @@ export function validateSnapshot(raw) {
     const s = obj(v, where);
     const keys = Object.keys(s);
     if (keys.length !== 1) fail(where, '步骤对象必须恰有一个键');
-    if ('call' in s) return { call: arr(s.call, `${where}.call`).map((t, i) => typeRef(t, `${where}.call[${i}]`)) };
+    if ('call' in s) {
+      if (s.call !== true) fail(where, 'call 只能为 true');
+      return { call: true };
+    }
     if ('await' in s) {
       if (s.await !== true) fail(where, 'await 只能为 true');
       return { await: true };
@@ -416,14 +475,6 @@ export function validateSnapshot(raw) {
       const n = obj(s.narrow, `${where}.narrow`);
       const nk = Object.keys(n);
       if (nk.length !== 1) fail(`${where}.narrow`, '必须恰有一个键');
-      if ('nonNull' in n) {
-        if (n.nonNull !== 'null' && n.nonNull !== 'undefined' && n.nonNull !== 'both') fail(`${where}.narrow.nonNull`, '非法取值');
-        return { narrow: { nonNull: /** @type {'null' | 'undefined' | 'both'} */ (n.nonNull) } };
-      }
-      if ('truthy' in n) {
-        if (n.truthy !== true) fail(`${where}.narrow.truthy`, '只能为 true');
-        return { narrow: { truthy: true } };
-      }
       if ('discriminant' in n) {
         const d = obj(n.discriminant, `${where}.narrow.discriminant`);
         if (typeof d.prop !== 'string' || !isSafeName(d.prop)) fail(`${where}.narrow.discriminant.prop`, '非法属性名');
@@ -462,13 +513,21 @@ export function validateSnapshot(raw) {
   const upstreamRaw = o.upstream === undefined ? {} : obj(o.upstream, 'upstream');
   const cpRaw = o.contextProperties === undefined ? {} : obj(o.contextProperties, 'contextProperties');
 
+  /** @type {string[] | undefined} */
+  let tsconfig;
+  if (o.tsconfig !== undefined) {
+    const list = strings(o.tsconfig, 'tsconfig', safePath);
+    if (list.length === 0) fail('tsconfig', '显式 tsconfig 数组不能为空');
+    tsconfig = list;
+  }
+
   /** @type {Snapshot} */
   const snapshot = {
     schemaVersion: version,
     package: o.package === undefined ? '' : typeof o.package === 'string' ? o.package : fail('package', '必须是字符串'),
+    ...(tsconfig ? { tsconfig } : {}),
     upstream: {
       packages: strings(upstreamRaw.packages, 'upstream.packages', (s) => PACKAGE_RE.test(s)),
-      testPackages: strings(upstreamRaw.testPackages, 'upstream.testPackages', (s) => PACKAGE_RE.test(s)),
     },
     imports: strings(o.imports, 'imports', (s) => MODULE_RE.test(s)),
     declarationFiles: strings(o.declarationFiles, 'declarationFiles', (s) => safePath(s) && /\.d\.(ts|mts|cts)$/.test(s)),
@@ -484,10 +543,9 @@ export function validateSnapshot(raw) {
         if (mo.kind !== 'property' && mo.kind !== 'method') fail(`${mw}.kind`, '只能为 property 或 method');
         if (typeof mo.name !== 'string' || !isSafeName(mo.name)) fail(`${mw}.name`, '非法成员名');
         if (mo.optional !== undefined && mo.optional !== true) fail(`${mw}.optional`, '只能为 true');
-        const type = typeRef(mo.type, `${mw}.type`);
         const kind = /** @type {'property' | 'method'} */ (mo.kind);
         const name = /** @type {string} */ (mo.name);
-        return mo.optional ? { kind, name, optional: /** @type {true} */ (true), type } : { kind, name, type };
+        return mo.optional ? { kind, name, optional: /** @type {true} */ (true) } : { kind, name };
       });
       return { module: /** @type {string} */ (a.module), interface: /** @type {string} */ (a.interface), members, file: /** @type {string} */ (a.file) };
     }),
@@ -505,8 +563,7 @@ export function validateSnapshot(raw) {
       const w = `hooks[${i}]`;
       const h = obj(v, w);
       if (typeof h.event !== 'string' || !NAME_RE.test(h.event)) fail(`${w}.event`, '非法事件名');
-      const params = arr(h.params, `${w}.params`).map((p, j) => (p === null ? null : typeRef(p, `${w}.params[${j}]`)));
-      return { event: /** @type {string} */ (h.event), params, declared: bool(h.declared, `${w}.declared`), files: strings(h.files, `${w}.files`, safePath) };
+      return { event: /** @type {string} */ (h.event), declared: bool(h.declared, `${w}.declared`), files: strings(h.files, `${w}.files`, safePath) };
     }),
     fieldPaths,
   };
@@ -556,17 +613,19 @@ export function diffSnapshots(disk, fresh) {
   const at = (files) => (files.length ? ` @ ${files.join(', ')}` : '');
 
   section('package', plain([a.package]), plain([b.package]));
+  section('tsconfig', plain(a.tsconfig ?? []), plain(b.tsconfig ?? []));
   section('upstream.packages', plain(a.upstream.packages), plain(b.upstream.packages));
-  section('upstream.testPackages', plain(a.upstream.testPackages), plain(b.upstream.testPackages));
   section('imports', plain(a.imports), plain(b.imports));
   section('declarationFiles', plain(a.declarationFiles), plain(b.declarationFiles));
   /** @param {Snapshot} s */
   const augs = (s) =>
     s.augmentations.flatMap((g) =>
-      g.members.map((m) => ({
-        key: JSON.stringify([g.module, g.interface, g.file, m]),
-        label: `${g.module} ${g.interface}.${m.name}${m.optional ? '?' : ''}: ${typeRefLabel(m.type)} (${m.kind}) @ ${g.file}`,
-      })).concat(g.members.length === 0 ? [{ key: JSON.stringify([g.module, g.interface, g.file]), label: `${g.module} ${g.interface} @ ${g.file}` }] : []),
+      g.members
+        .map((m) => ({
+          key: JSON.stringify([g.module, g.interface, g.file, m]),
+          label: `${g.module} ${g.interface}.${m.name}${m.optional ? '?' : ''} (${m.kind}) @ ${g.file}`,
+        }))
+        .concat(g.members.length === 0 ? [{ key: JSON.stringify([g.module, g.interface, g.file]), label: `${g.module} ${g.interface} @ ${g.file}` }] : []),
     );
   section('augmentations', augs(a), augs(b));
   section('injectedServices', plain(a.injectedServices), plain(b.injectedServices));
@@ -578,7 +637,7 @@ export function diffSnapshots(disk, fresh) {
   const hk = (s) =>
     s.hooks.map((h) => ({
       key: JSON.stringify(h),
-      label: `${h.event}(${h.params.map((p) => (p ? typeRefLabel(p) : '_')).join(', ')})${h.declared ? '' : '（Events 未声明）'}${at(h.files)}`,
+      label: `${h.event}${h.declared ? '' : '（Events 未声明）'}${at(h.files)}`,
     }));
   section('hooks', hk(a), hk(b));
   /** @param {Snapshot} s */

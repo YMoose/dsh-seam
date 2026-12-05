@@ -33,7 +33,7 @@ export function normalizeText(text) {
  * @param {import('typescript').SourceFile[]} api.files
  * @param {string} api.root
  * @param {(node: import('typescript').Node) => unknown} api.pathOf
- * @param {import('./typeref.mjs').TypeNamer} api.nameType
+ * @param {import('./path-model.mjs').TypeNamer} api.nameType
  * @param {(call: import('typescript').CallExpression) => { event: string, method: string } | null} api.hookInfo
  * @param {(t: import('typescript').Type) => boolean} api.isErrorType
  * @param {readonly import('./sources.mjs').AmbientModuleDecl[]} [api.ambientDeclarations]

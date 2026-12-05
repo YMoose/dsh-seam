@@ -45,7 +45,7 @@ function stampedProblems(file, repo) {
   }
 }
 
-const VERDICT_LINE_RE = /^(?:[✓!]\s+(?:类型探针通过|静态类型探针为 0\/0|独立 \.d\.ts 检查通过|装配层检查通过)|✗\s+\[)/
+const VERDICT_LINE_RE = /^(?:[✓!]\s+(?:单独编译通过|无 TypeScript 源码耦合面|独立 \.d\.ts 检查通过|装配层检查通过)|✗\s+\[)/
 
 function extractVerdictLines(text) {
   return text

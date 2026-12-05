@@ -1,13 +1,12 @@
-// 仓内独立 .d.ts 检查（解决盲区 3）：
-// 以“仅含显式导入的虚拟入口（首行固定加载 cordis）+ 插件手写独立 .d.ts”构造 ts.Program，
-// 关闭 skipLibCheck，只保留插件仓内 .d.ts 文件的诊断（过滤外部 node_modules 诊断），有诊断即判 exit 1。
+// 仓内独立 .d.ts 检查：
+// 以“仅含编译单元显式导入的虚拟入口（首行固定加载 cordis）+ 插件手写独立 .d.ts”构造 ts.Program，
+// 关闭 skipLibCheck，先校验语法错误（exit 2），再只保留插件仓内 .d.ts 文件的诊断（过滤外部 node_modules 诊断），有诊断即判 exit 1。
 
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createVirtualHost, findPackageDir, isPluginSourcePath } from './env.mjs';
 import { UnverifiedError } from './errors.mjs';
-import { isDeclarationFile, relPath } from './sources.mjs';
-import { MODULE_RE } from './typeref.mjs';
+import { MODULE_RE, isDeclarationFile, relPath } from './sources.mjs';
 
 /** @typedef {typeof import('typescript')} TS */
 /** @typedef {{ file: string, line: number, code: number, message: string }} DtsViolation */
@@ -18,26 +17,35 @@ const DTS_ENTRY_BASENAME = '__dsh_seam_dts_entry__.mts';
 
 /**
  * 过滤插件 tsconfig 中显式声明的 `types` 列表，仅保留目标环境中实际存在的类型包，避免 TS2688 全局报错。
+ * @param {string} configDir
  * @param {string} envRoot
  * @param {string[] | undefined} configured
  * @returns {string[]}
  */
-function availableTypes(envRoot, configured) {
+function availableTypes(configDir, envRoot, configured) {
   if (!configured || configured.length === 0) return [];
-  return configured.filter((name) => findPackageDir(envRoot, `@types/${name}`) !== null || findPackageDir(envRoot, name) !== null);
+  return configured.filter(
+    (name) =>
+      findPackageDir(configDir, `@types/${name}`) !== null ||
+      findPackageDir(configDir, name) !== null ||
+      findPackageDir(envRoot, `@types/${name}`) !== null ||
+      findPackageDir(envRoot, name) !== null,
+  );
 }
 
 /**
- * 检查插件仓内手写独立 .d.ts 的引用完整性与声明合并冲突。
+ * 检查单个编译单元内插件手写独立 .d.ts 的语法正确性、引用完整性与声明合并冲突。
  * @param {TS} ts
  * @param {import('./env.mjs').Environment} env
  * @param {string} pluginRoot
- * @param {string[]} imports 显式导入模块列表（已过白名单校验）
+ * @param {string} configDir
+ * @param {string[]} imports 编译单元显式导入模块列表
  * @param {string[]} declarationFiles 绝对路径列表
  * @param {import('typescript').CompilerOptions} pluginOptions
+ * @param {'plugin' | 'tool'} [tsSource]
  * @returns {DtsCheckResult}
  */
-export function runDtsCheck(ts, env, pluginRoot, imports, declarationFiles, pluginOptions) {
+export function runDtsCheck(ts, env, pluginRoot, configDir, imports, declarationFiles, pluginOptions, tsSource = 'plugin') {
   if (declarationFiles.length === 0) {
     return { checked: 0, violations: [] };
   }
@@ -52,7 +60,7 @@ export function runDtsCheck(ts, env, pluginRoot, imports, declarationFiles, plug
   /** @type {string[]} */
   const entryLines = [];
   const emitted = new Set();
-  const hasCordis = imports.includes(CORDIS) || findPackageDir(env.envRoot, CORDIS) !== null;
+  const hasCordis = imports.includes(CORDIS) || findPackageDir(env.envRoot, CORDIS) !== null || findPackageDir(configDir, CORDIS) !== null;
   if (hasCordis) {
     entryLines.push(`import type {} from ${JSON.stringify(CORDIS)};`);
     emitted.add(CORDIS);
@@ -62,29 +70,57 @@ export function runDtsCheck(ts, env, pluginRoot, imports, declarationFiles, plug
     emitted.add(mod);
     entryLines.push(`import type {} from ${JSON.stringify(mod)};`);
   }
-  const virtualFile = join(env.envRoot, DTS_ENTRY_BASENAME);
+  const virtualFile = join(env.mode === 'local' ? configDir : env.envRoot, DTS_ENTRY_BASENAME);
   const virtualContent = (entryLines.length > 0 ? entryLines.join('\n') : 'export {};') + '\n';
 
   /** @type {import('typescript').CompilerOptions} */
   const options = {
-    target: ts.ScriptTarget.ES2022,
-    module: ts.ModuleKind.NodeNext,
-    moduleResolution: ts.ModuleResolutionKind.NodeNext,
-    strict: true,
+    target: pluginOptions.target ?? ts.ScriptTarget.ES2022,
+    module: pluginOptions.module ?? ts.ModuleKind.NodeNext,
+    moduleResolution: pluginOptions.moduleResolution ?? ts.ModuleResolutionKind.NodeNext,
+    strict: pluginOptions.strict ?? true,
     skipLibCheck: false,
     noEmit: true,
-    types: availableTypes(env.envRoot, pluginOptions.types),
-    preserveSymlinks: env.preserveSymlinks,
+    types: availableTypes(configDir, env.envRoot, pluginOptions.types),
   };
   if (pluginOptions.lib) options.lib = pluginOptions.lib;
+  if (pluginOptions.jsx !== undefined) options.jsx = pluginOptions.jsx;
+  if (pluginOptions.baseUrl) options.baseUrl = pluginOptions.baseUrl;
+  if (pluginOptions.paths) {
+    options.paths = pluginOptions.paths;
+    const basePath = /** @type {{ pathsBasePath?: string }} */ (pluginOptions).pathsBasePath;
+    if (basePath) /** @type {{ pathsBasePath?: string }} */ (options).pathsBasePath = basePath;
+  }
+  if (pluginOptions.ignoreDeprecations) {
+    options.ignoreDeprecations = pluginOptions.ignoreDeprecations;
+  } else {
+    const major = Number(ts.versionMajorMinor.split('.')[0]);
+    if (tsSource === 'tool' && major >= 6) options.ignoreDeprecations = '6.0';
+  }
   if (pluginOptions.exactOptionalPropertyTypes) options.exactOptionalPropertyTypes = true;
   if (pluginOptions.noUncheckedIndexedAccess) options.noUncheckedIndexedAccess = true;
 
-  const host = createVirtualHost(ts, env, pluginRoot, options, virtualFile, virtualContent);
+  const host = createVirtualHost(ts, env, configDir, options, virtualFile, virtualContent);
   const canon = (/** @type {string} */ f) => host.getCanonicalFileName(resolve(f));
   const virtualCanon = canon(virtualFile);
   // 虚拟显式导入入口放在最前面，保证上游模块声明先于插件独立 .d.ts 加载
   const program = ts.createProgram({ rootNames: [virtualFile, ...declarationFiles], options, host });
+
+  // 先检查独立 .d.ts 语法错误（exit 2）
+  for (const file of declarationFiles) {
+    const sf = program.getSourceFile(file);
+    if (!sf) continue;
+    const syn = program.getSyntacticDiagnostics(sf).filter((d) => d.category === ts.DiagnosticCategory.Error);
+    if (syn.length > 0) {
+      const d = syn[0];
+      const line = d.start !== undefined ? sf.getLineAndCharacterOfPosition(d.start).line + 1 : 0;
+      const msg = ts.flattenDiagnosticMessageText(d.messageText, ' ');
+      throw new UnverifiedError(`独立声明文件语法错误：${relPath(pluginRoot, sf.fileName)}:${line}（TS${d.code}: ${msg}）`, {
+        hint: '请先修复独立 .d.ts 语法错误后再运行 verify',
+      });
+    }
+  }
+
   const diagnostics = ts.getPreEmitDiagnostics(program);
 
   /** @type {DtsViolation[]} */

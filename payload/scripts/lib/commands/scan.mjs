@@ -1,8 +1,8 @@
-// `scan` / `scan --write` / `scan --check [--implicit]` / `scan --json` 命令实现（支持 `--recursive`）。
+// `scan` / `scan --write` / `scan --check [--implicit]` / `scan --json` 命令实现（支持 `--tsconfig` 与 `--recursive`）。
 
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { flag, stringOption } from '../args.mjs';
+import { flag, stringArrayOption, stringOption } from '../args.mjs';
 import {
   COUPLING_FILE,
   buildSnapshot,
@@ -31,15 +31,17 @@ export const SCAN_SPEC = {
     implicit: 'boolean',
     json: 'boolean',
     recursive: 'boolean',
+    tsconfig: 'string[]',
     root: 'string',
   },
   aliases: { repo: 'root' },
   exclusive: [
     ['write', 'check', 'json'],
     ['json', 'recursive'],
+    ['tsconfig', 'recursive'],
   ],
   requires: { implicit: ['check'] },
-  usage: 'dsh-seam scan [--write | --check [--implicit] | --json] [--recursive] [--root <dir>]',
+  usage: 'dsh-seam scan [--write | --check [--implicit] | --json] [--tsconfig <path>] [--recursive] [--root <dir>]',
 };
 
 /** @param {import('../coupling.mjs').Snapshot} snap */
@@ -52,6 +54,12 @@ function snapshotStats(snap) {
     for (const p of entry.paths) if (p.nonNull) nonNull++;
   }
   return { anchors, paths, nonNull };
+}
+
+/** @param {(string | null)[]} activeTsconfigs */
+function formatTsconfigLabel(activeTsconfigs) {
+  const names = activeTsconfigs.filter((x) => x !== null);
+  return names.length > 0 ? names.join(', ') : '默认配置（无 tsconfig.json）';
 }
 
 /**
@@ -102,12 +110,14 @@ function printNotices(snap, scan, manifest) {
 /**
  * 在单个已定位的插件包上执行 scan。
  * @param {import('../locate.mjs').PluginTarget} target
- * @param {{ write: boolean, check: boolean, implicit: boolean, json?: boolean }} opts
+ * @param {{ write: boolean, check: boolean, implicit: boolean, json?: boolean, tsconfigs?: string[] }} opts
  * @returns {number}
  */
 export function runScanOnTarget(target, opts) {
   if (opts.json) {
-    const scan = scanPlugin(target);
+    const disk = opts.tsconfigs ? null : loadSnapshot(target.root);
+    const explicitTsconfigs = opts.tsconfigs ?? disk?.tsconfig ?? null;
+    const scan = scanPlugin(target, { explicitTsconfigs });
     const fresh = buildSnapshot(scan);
     process.stdout.write(serializeSnapshot(fresh));
     return EXIT_OK;
@@ -116,24 +126,25 @@ export function runScanOnTarget(target, opts) {
   if (opts.write) {
     const raw = readRawSnapshot(target.root);
     if (raw !== null) checkSchemaVersion(raw, { allowLegacy: true });
-    const scan = scanPlugin(target);
-    const fresh = buildSnapshot(scan);
+    let existing = null;
     if (raw !== null) {
-      let existing = null;
       try {
         existing = validateSnapshot(raw);
       } catch {
         // 旧版（schemaVersion < 当前版本）或字段不完整的文件允许被 --write 原地迁移重写
       }
-      if (existing && sameContent(existing, fresh)) {
-        log.ok(`${COUPLING_FILE} 已是最新（未修改）`);
-        printNotices(fresh, scan, target.manifest);
-        return EXIT_OK;
-      }
+    }
+    const explicitTsconfigs = opts.tsconfigs ?? existing?.tsconfig ?? null;
+    const scan = scanPlugin(target, { explicitTsconfigs });
+    const fresh = buildSnapshot(scan);
+    if (existing && sameContent(existing, fresh)) {
+      log.ok(`${COUPLING_FILE} 已是最新（未修改）`);
+      printNotices(fresh, scan, target.manifest);
+      return EXIT_OK;
     }
     writeFileSync(join(target.root, COUPLING_FILE), serializeSnapshot(fresh), 'utf8');
     const st = snapshotStats(fresh);
-    log.ok(`已写入 ${COUPLING_FILE}（imports: ${fresh.imports.length}，hooks: ${fresh.hooks.length}，paths: ${st.paths}，nonNull: ${st.nonNull}）`);
+    log.ok(`已写入 ${COUPLING_FILE}（配置：${formatTsconfigLabel(scan.activeTsconfigs)}；imports: ${fresh.imports.length}，hooks: ${fresh.hooks.length}，paths: ${st.paths}，nonNull: ${st.nonNull}）`);
     printNotices(fresh, scan, target.manifest);
     return EXIT_OK;
   }
@@ -145,7 +156,8 @@ export function runScanOnTarget(target, opts) {
         hint: '请先运行 scan --write 生成 coupling.json',
       });
     }
-    const scan = scanPlugin(target);
+    const explicitTsconfigs = opts.tsconfigs ?? disk.tsconfig ?? null;
+    const scan = scanPlugin(target, { explicitTsconfigs });
     const fresh = buildSnapshot(scan);
     const diffs = diffSnapshots(disk, fresh);
     let code = EXIT_OK;
@@ -170,7 +182,7 @@ export function runScanOnTarget(target, opts) {
     }
 
     const { ts } = loadTypeScript(target.root);
-    const { ids: testIds, seamTestFiles } = collectSeamTestIds(ts, target.root, scan.testFiles);
+    const { ids: testIds, seamTestFiles } = collectSeamTestIds(ts, target.root, scan.seamTestFiles);
     if (seamTestFiles.length === 0) {
       throw new UnverifiedError('开启 --implicit 门禁但未找到用户定义测试文件（需包含 runSeamTests 或 defineSeamTest）', {
         hint: '请在 tests/ 下编写用户定义测试，并使用 defineSeamTest(id, fn) 覆盖隐含依赖',
@@ -196,10 +208,12 @@ export function runScanOnTarget(target, opts) {
   }
 
   // 默认：只打印摘要
-  const scan = scanPlugin(target);
+  const disk = opts.tsconfigs ? null : loadSnapshot(target.root);
+  const explicitTsconfigs = opts.tsconfigs ?? disk?.tsconfig ?? null;
+  const scan = scanPlugin(target, { explicitTsconfigs });
   const snap = buildSnapshot(scan);
   const st = snapshotStats(snap);
-  log.info(`包：${snap.package}（TypeScript ${scan.typescript.version} / ${scan.typescript.source}）`);
+  log.info(`包：${snap.package}（配置：${formatTsconfigLabel(scan.activeTsconfigs)}；TypeScript ${scan.typescript.version} / ${scan.typescript.source}）`);
   log.info(`显式导入：${snap.imports.length} 个${snap.imports.length ? `（${snap.imports.join(', ')}）` : ''}`);
   log.info(`独立声明文件：${snap.declarationFiles.length} 个；内联扩展：${snap.augmentations.length} 处`);
   log.info(`依赖服务（inject）：${snap.injectedServices.length} 个${snap.injectedServices.length ? `（${snap.injectedServices.join(', ')}）` : ''}`);
@@ -221,6 +235,7 @@ export async function runScan(parsed) {
     check: flag(parsed, 'check'),
     implicit: flag(parsed, 'implicit'),
     json: flag(parsed, 'json'),
+    tsconfigs: stringArrayOption(parsed, 'tsconfig'),
   };
   if (flag(parsed, 'recursive')) {
     const plugins = discoverWorkspacePlugins(dir);

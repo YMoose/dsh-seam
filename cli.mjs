@@ -21,8 +21,8 @@ const DEFAULT_REMOTE = 'https://github.com/YMoose/dsh-seam';
 const MANAGED_GIT_PATHS = ['scripts/dsh-seam.mjs', 'scripts/lib', 'tests/seam'];
 
 const USAGE = `usage: dsh-seam <command> [options]
-  scan   [--write | --check [--implicit] | --json] [--recursive] [--root <dir>]
-  verify [--upstream <ver|tag> | --types-root <dir>] [--recursive] [--root <dir>]
+  scan   [--write | --check [--implicit] | --json] [--tsconfig <path>] [--recursive] [--root <dir>]
+  verify [--upstream <ver|tag> | --types-root <dir>] [--tsconfig <path>] [--recursive] [--root <dir>]
   sync   [--into <dir>] [--source <dir>] [--update]`;
 
 /** @type {import('./payload/scripts/lib/args.mjs').CommandSpec} */

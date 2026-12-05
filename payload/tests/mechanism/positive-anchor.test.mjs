@@ -348,7 +348,7 @@ test('5A 分流对齐：probeRepo(L0) 支持纯清单插件与非 hoist monorepo
   const rManifest = mod.probeRepo(manifestOnly, ROOT_CLI, 0);
   assert.deepEqual(rManifest.failures, []);
   assert.equal(rManifest.row[1], 'probed', `纯清单插件应跑通 L0 闭环，实得: ${JSON.stringify(rManifest.row)}`);
-  assert.match(rManifest.row[2], /0\/0/);
+  assert.match(rManifest.row[2], /无 TypeScript 源码耦合面/);
   assert.equal(existsSync(join(manifestOnly, 'coupling.json')), false, 'L0 闭环结束后必须清理新建的 coupling.json');
 
   // 2. 非 hoist 的 monorepo（根目录无 node_modules，依赖装在子包 packages/p-sub/node_modules）→ 走完 recursive L0 闭环

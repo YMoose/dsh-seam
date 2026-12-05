@@ -453,7 +453,8 @@ export function apply(ctx: Context) {
   const rUnused = runSeamCli(['verify', '--root', manifestOnlyUnused, '--upstream', 'next'], { env });
   assert.equal(rUnused.code, 1, rUnused.stderr + rUnused.stdout);
   assert.match(rUnused.stdout, /仅声明于 package\.json.*已跳过/);
-  assert.match(rUnused.stderr, /TS2322/);
+  assert.match(rUnused.stderr, /非空约束/);
+  assert.match(rUnused.stderr, /title/);
 
   // 改为只读受保护字段（兼容 0.3.0-rc.1）→ 仅 package.json 缺包跳过，整体 exit 0
   writeFileSync(

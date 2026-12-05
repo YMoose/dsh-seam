@@ -46,10 +46,12 @@ export function rewriteNullable(ts, fileName, text) {
  * @param {TS} ts
  * @param {string[]} rootNames
  * @param {import('typescript').CompilerOptions} options
+ * @param {string} [configDir]
  * @returns {{ real: import('typescript').Program, nullable: import('typescript').Program, host: import('typescript').CompilerHost }}
  */
-export function createWorldPrograms(ts, rootNames, options) {
-  const host = ts.createCompilerHost(options, true);
+export function createWorldPrograms(ts, rootNames, options, configDir) {
+  const baseHost = ts.createCompilerHost(options, true);
+  const host = configDir ? Object.assign(Object.create(baseHost), { getCurrentDirectory: () => configDir }) : baseHost;
   const baseGet = host.getSourceFile.bind(host);
   /** @type {Map<string, import('typescript').SourceFile | undefined>} */
   const shared = new Map();

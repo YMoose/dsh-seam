@@ -22,8 +22,8 @@ const COMMANDS = {
 };
 
 const USAGE = `usage: dsh-seam <command> [options]
-  scan   [--write | --check [--implicit] | --json] [--recursive] [--root <dir>]
-  verify [--upstream <ver|tag> | --types-root <dir>] [--recursive] [--root <dir>]`;
+  scan   [--write | --check [--implicit] | --json] [--tsconfig <path>] [--recursive] [--root <dir>]
+  verify [--upstream <ver|tag> | --types-root <dir>] [--tsconfig <path>] [--recursive] [--root <dir>]`;
 
 /**
  * 执行命令行参数，返回退出码（0 / 1 / 2）。

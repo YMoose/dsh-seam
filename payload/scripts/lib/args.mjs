@@ -3,14 +3,14 @@
 import { UsageError } from './errors.mjs';
 
 /**
- * @typedef {'boolean' | 'string'} OptionType
+ * @typedef {'boolean' | 'string' | 'string[]'} OptionType
  * @typedef {object} CommandSpec
  * @property {Record<string, OptionType>} options 选项名（不含 `--`）到类型
  * @property {Record<string, string>} [aliases] 选项别名 → 规范选项名（如 `{ repo: 'root' }`）
  * @property {string[][]} [exclusive] 互斥选项组（同组至多出现一个）
  * @property {Record<string, string[]>} [requires] 选项 → 必须同时出现的选项
  * @property {string} [usage] 用法提示
- * @typedef {{ options: Record<string, string | boolean>, positionals: string[] }} ParsedArgs
+ * @typedef {{ options: Record<string, string | boolean | string[]>, positionals: string[] }} ParsedArgs
  */
 
 /**
@@ -20,7 +20,7 @@ import { UsageError } from './errors.mjs';
  * @returns {ParsedArgs}
  */
 export function parseArgs(command, argv, spec) {
-  /** @type {Record<string, string | boolean>} */
+  /** @type {Record<string, string | boolean | string[]>} */
   const options = {};
   /** @type {string[]} */
   const positionals = [];
@@ -37,17 +37,25 @@ export function parseArgs(command, argv, spec) {
     const name = Object.hasOwn(aliases, rawName) ? aliases[rawName] : rawName;
     const type = Object.hasOwn(spec.options, name) ? spec.options[name] : undefined;
     if (!type) throw new UsageError(`命令 ${command} 不支持选项 --${rawName}`, { hint });
-    if (Object.hasOwn(options, name)) throw new UsageError(`选项 --${rawName} 重复出现（或与 --${name} 冲突）`, { hint });
+    if (type !== 'string[]' && Object.hasOwn(options, name)) {
+      throw new UsageError(`选项 --${rawName} 重复出现（或与 --${name} 冲突）`, { hint });
+    }
     if (type === 'boolean') {
       if (eq !== -1) throw new UsageError(`选项 --${rawName} 不接受取值`, { hint });
       options[name] = true;
       continue;
     }
-    let value = eq === -1 ? argv[++i] : token.slice(eq + 1);
+    const value = eq === -1 ? argv[++i] : token.slice(eq + 1);
     if (value === undefined || value === '' || (eq === -1 && value.startsWith('--'))) {
       throw new UsageError(`选项 --${rawName} 缺少取值`, { hint });
     }
-    options[name] = value;
+    if (type === 'string[]') {
+      const existing = options[name];
+      if (Array.isArray(existing)) existing.push(value);
+      else options[name] = [value];
+    } else {
+      options[name] = value;
+    }
   }
   if (positionals.length > 0) {
     throw new UsageError(`命令 ${command} 不接受位置参数：${positionals.join(' ')}`, { hint });
@@ -77,6 +85,16 @@ export function parseArgs(command, argv, spec) {
 export function stringOption(parsed, name) {
   const v = parsed.options[name];
   return typeof v === 'string' ? v : undefined;
+}
+
+/**
+ * @param {ParsedArgs} parsed
+ * @param {string} name
+ * @returns {string[] | undefined}
+ */
+export function stringArrayOption(parsed, name) {
+  const v = parsed.options[name];
+  return Array.isArray(v) ? v : undefined;
 }
 
 /**
