@@ -36,8 +36,8 @@
           "to": "05ef8b3dfe3227f74a4e8af234a37189d7d9435c",
           "dshFrom": "0.2.1-rc.2",
           "dshTo": "0.2.2-rc.1",
-          "expect": "routine",
-          "note": "merge: 适配 dsh 0.2.2-rc.1 — 锁 dsh-client-runtime 回落 0.1.1-rc.2（该包停更、退出 lockstep）"
+          "expect": "detected",
+          "note": "merge: 适配 dsh 0.2.2-rc.1 — 源码单独编译直接检出 system-prompt/assemble 签名变更引发的 2 处 TS2345 破坏，适配提交后全部消除（NEW=2, FIXED=0）"
         },
         {
           "from": "dd74b3cc7f461e7705e1732f1c3b7c6a05f52a51",
