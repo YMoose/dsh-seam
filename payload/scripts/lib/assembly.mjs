@@ -8,7 +8,7 @@
 //      - 语法非法一律 exit 1；
 //      - 离线模式以目标宿主版本（未装主包时取对齐后的 dsh-* 版本）比对，失配判 exit 1；
 //      - 跨版本预演（--upstream / --types-root）超出当前 engines.dsh 区间时仅给 ! 提示，不阻断。
-//   4. package.json#dsh.client.inject 字段格式校验（离线 exit 1）与 npm registry 存在性探测（仅 --upstream；子路径按根包名查、本地路径提示跳过）。
+//   4. package.json#dsh.client.inject 字段格式校验（离线/跨版本非法均 exit 1）与按目标版本探测存在性（仅 --upstream；@deepseek-ai/dsh-* 按目标宿主版本查，其余外部包按根包名查，本地路径跳过，未找到仅给 ! 提示不阻断）。
 
 import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
@@ -351,12 +351,17 @@ function npmPackageNameOf(spec) {
 }
 
 /**
- * 校验 `package.json#dsh.client.inject` 格式（离线）；`--upstream` 模式下额外向 npm registry 探测包存在性（4A）。
+ * 校验 `package.json#dsh.client.inject` 格式（非法判 exit 1）；
+ * `--upstream` 模式下额外向 npm registry 探测存在性（未找到仅输出提示、不阻断）：
+ * - `@deepseek-ai/dsh-*`（含 `@deepseek-ai/dsh`）按目标宿主版本 `<pkgName>@<targetHostVersion>` 查询；
+ * - 其余外部包按根包名查询（带子路径先归一化为根包名）；
+ * - 本地相对/绝对路径输出提示并跳过 registry 探测。
  * @param {import('./package-json.mjs').Manifest} manifest
  * @param {boolean} probeRegistry
+ * @param {string | null} [targetHostVersion]
  * @returns {Promise<{ violations: AssemblyViolation[], notices: string[], count: number }>}
  */
-export async function checkClientInject(manifest, probeRegistry) {
+export async function checkClientInject(manifest, probeRegistry, targetHostVersion = null) {
   const dsh = manifest.dsh;
   if (!dsh || typeof dsh !== 'object' || Array.isArray(dsh)) {
     return { violations: [], notices: [], count: 0 };
@@ -397,21 +402,28 @@ export async function checkClientInject(manifest, probeRegistry) {
   }
 
   /** @type {Set<string>} */
-  const checkedPkgs = new Set();
+  const checkedSpecs = new Set();
   for (const entry of validEntries) {
     const pkgName = npmPackageNameOf(entry);
     if (pkgName === null) {
       notices.push(`package.json#dsh.client.inject 中的本地路径 ${entry} 跳过 npm registry 探测`);
       continue;
     }
-    if (checkedPkgs.has(pkgName)) continue;
-    checkedPkgs.add(pkgName);
-    const res = await npmView(pkgName, ['name']);
+    const versionedDsh = isDshPackage(pkgName) && targetHostVersion !== null;
+    const querySpec = versionedDsh ? `${pkgName}@${targetHostVersion}` : pkgName;
+    if (checkedSpecs.has(querySpec)) continue;
+    checkedSpecs.add(querySpec);
+    const res = await npmView(querySpec, ['name']);
     if (!res.found) {
-      violations.push({
-        category: 'client-inject',
-        message: `package.json#dsh.client.inject 引用的模块在 npm registry 中不存在：${entry}（包名 ${pkgName}）`,
-      });
+      if (versionedDsh) {
+        notices.push(
+          `package.json#dsh.client.inject 引用的 ${entry} 在目标版本 ${targetHostVersion} 中未找到（${querySpec}；宿主前端加载时将跳过，不阻断验证）`,
+        );
+      } else {
+        notices.push(
+          `package.json#dsh.client.inject 引用的 ${entry} 在 npm registry 中未找到（包名 ${pkgName}；宿主前端加载时将跳过，不阻断验证）`,
+        );
+      }
     }
   }
 
@@ -431,7 +443,7 @@ export async function runAssemblyChecks(opts) {
     isPreview: env.mode !== 'local',
     hasLockstepViolation: lockstep.violations.length > 0,
   });
-  const clientInject = await checkClientInject(manifest, env.mode === 'upstream');
+  const clientInject = await checkClientInject(manifest, env.mode === 'upstream', env.hostVersion);
 
   return {
     violations: [...lockstep.violations, ...engines.violations, ...clientInject.violations],

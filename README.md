@@ -47,7 +47,7 @@ i 包：my-plugin（数据：内存扫描；配置：tsconfig.json；环境：--
 3. 显式编译配置三级优先级，不做仓库布局猜测（[design.md §2.2.2](docs/design.md#222-提取插件包数据)）
    编译单元按「命令行 `--tsconfig` → `coupling.json` 记录的显式配置（含 `--recursive` 逐包沿用）→ 默认读取根 `tsconfig.json`（含标准 `references`）」确定；无 `tsconfig.json` 时回退默认编译选项扫描根目录 `*.d.ts`、`src/`、`types/`。每个编译单元仅剔除构建产物（`outDir` / `declarationDir` 及带同名 `.js` 的编译产物 `.d.ts`）与 `dsh-seam sync` 写入的工具同步文件，不猜测测试或脚本路径；需要隔离测试或脚本时，由插件仓拆出独立 `tsconfig` 并通过 `--tsconfig` 指定。
 4. 严格三态退出码契约、装配层校验与零第三方依赖分发（[problem-scope.md §2.1](docs/problem-scope.md#21-装配层packagejson-与依赖树装配进-tsc-之前)、[design.md §1](docs/design.md#1-问题空间与工具结果空间边界--工具行为契约)、[AGENTS.md](AGENTS.md)）
-   严格区分问题空间内裁决（`exit 0` 兼容、`exit 1` 不兼容 / 契约违约）与问题空间外未能完成验证（`exit 2`，如参数非法、未定位到插件包、缺少 `node_modules/@deepseek-ai`、快照或 `tsconfig` 损坏、源码语法错误、网络或编译器环境失守；多包递归按 `2 > 1 > 0` 聚合）。同时在装配层核对 `@deepseek-ai/dsh-*` 依赖组同版对齐（lockstep）、`engines.dsh` 准入范围与 `dsh.client.inject` 声明合法性及在线存在性。
+   严格区分问题空间内裁决（`exit 0` 兼容、`exit 1` 不兼容 / 契约违约）与问题空间外未能完成验证（`exit 2`，如参数非法、未定位到插件包、缺少 `node_modules/@deepseek-ai`、快照或 `tsconfig` 损坏、源码语法错误、网络或编译器环境失守；多包递归按 `2 > 1 > 0` 聚合）。同时在装配层核对 `@deepseek-ai/dsh-*` 依赖组同版对齐（lockstep）、`engines.dsh` 准入范围与 `dsh.client.inject` 声明格式及在线存在性提示。
 
 ---
 
@@ -73,7 +73,7 @@ usage: dsh-seam <command> [options]
 - `verify`：在插件包根目录依次执行装配层检查、源码单独编译与非空参照基线核对，以及仓内独立 `.d.ts` 检查。
   - 若存在 `coupling.json` 耦合面快照，直接读取其作为参照基线与目标上游包清单（不再重复在本地扫描提取基线）；无快照时在内存中即时扫描并验证；
   - `--types-root <dir>`：离线跨版本验证，将 `@deepseek-ai/dsh-*` 严格锚定至指定目录，非 `dsh-*` 基础包本地优先、`types-root` 补充；
-  - `--upstream <ver|tag>`：联网跨版本预演，从 npm 包仓库（npm registry）同版拉取目标版本 `@deepseek-ai/dsh-*` 及传递闭包（目标版本缺失静态耦合面直接引用的子包时不回退旧版或本地副本、直接判 `exit 1`），同时探测 `package.json#dsh.client.inject` 引用包在 npm registry 中的存在性；
+  - `--upstream <ver|tag>`：联网跨版本预演，从 npm 包仓库（npm registry）同版拉取目标版本 `@deepseek-ai/dsh-*` 及传递闭包（目标版本缺失静态耦合面直接引用的子包时不回退旧版或本地副本、直接判 `exit 1`），同时按目标版本探测 `package.json#dsh.client.inject` 引用包的存在性（未找到时终端提示、不阻断）；
   - `--tsconfig <path>` / `--recursive` / `--root <dir>`（别名 `--repo <dir>`）：含义同 `scan`。
 - `sync`：将通用验证脚本与 DSH 耦合面测试库从 `payload/` 单向同步到插件仓库。
   - 同步前检查消费仓目标路径与源仓 `payload/` 是否存在未提交修改，消费仓非 Git 仓库、任一侧有未提交修改或受管路径包含符号链接时拒绝执行（`exit 2`），同步时自动清理废弃同步文件且不触碰插件仓自有脚本；
@@ -217,7 +217,7 @@ npm test
 对应实现：`payload/scripts/lib/commands/verify.mjs`、`assembly.mjs`、`env.mjs`、`verify-source.mjs`、`dts-check.mjs`、`payload/tests/seam/index.mjs`。
 
 - 独立 CLI 验证器（`verify`）：
-  - 装配层检查：离线核对 `@deepseek-ai/dsh-*` 依赖组严格同版对齐（禁跨版本混装与嵌套多版本副本）、`engines.dsh` SemVer 准入范围与 `dsh.client.inject` 格式；`--upstream` 模式下额外探测 `dsh.client.inject` 在 npm registry 的存在性，目标版本缺失静态耦合面直接引用的 `@deepseek-ai/dsh-*` 子包时不回退、直接判 `exit 1`。
+  - 装配层检查：离线核对 `@deepseek-ai/dsh-*` 依赖组严格同版对齐（禁跨版本混装与嵌套多版本副本）、`engines.dsh` SemVer 准入范围与 `dsh.client.inject` 格式；`--upstream` 模式下额外按目标版本探测 `dsh.client.inject` 引用包的存在性（未找到仅终端提示、不阻断），目标版本缺失静态耦合面直接引用的 `@deepseek-ai/dsh-*` 子包时不回退、直接判 `exit 1`。
   - 源码单独编译与参照基线核对（`verify-source.mjs`）：按编译单元分别构造 `ts.Program`（`skipLibCheck: true`），跨版本模式下仅将 `@deepseek-ai/*` 重定向至临时混合符号链接树并忽略插件 `tsconfig#paths` 中指向本地 `@deepseek-ai/*` 的映射。先拦截源码语法错误（`exit 2`），再对语义诊断执行 `Context` `TS2339`/`TS2551` 参照基线归因（`Context` 未声明属性披露放行，其余全部类型错误判 `exit 1`），并在目标版本 `ts.Program` 上核对参照基线标记为 `nonNull: true` 的直接读取路径未变为可空（变可空按精确 `file:line` 判 `exit 1`）。
   - 仓内独立 `.d.ts` 检查（`dts-check.mjs`）：对每个含手写独立 `.d.ts` 的编译单元另行构造关闭 `skipLibCheck` 的 `ts.Program`，先拦截语法错误（`exit 2`），再过滤外部 `node_modules` 诊断，单独检出仓内手写声明文件的内部引用断裂与声明合并冲突（`exit 1`）。
 - 仓库内 DSH 耦合面测试库（`tests/seam/`）：在 Vitest 或 `node:test` 中提供 `defineSeamTest`、`mountPlugin`、`createMockService`、事件派发校验原语与 `runSeamTests`，结合 `coupling.json#injectedServices` 执行真实 `new Context()` 插件挂载与用户定义测试的真实执行校验。
@@ -254,7 +254,7 @@ npm test
 
 ### 5.3 静态层不覆盖的边界及对应去向
 
-- 纯 JS / manifest 注入形态（`dsh.client.inject`、`dsh.bundle.patch`）：`scan` 披露 manifest 声明面、`verify --upstream` 探测 `dsh.client.inject` 在 npm registry 的存在性；注入模块的实际装载与渲染归真实宿主启动检查，`dsh.bundle.patch` 运行行为归插件仓运行时测试。
+- 纯 JS / manifest 注入形态（`dsh.client.inject`、`dsh.bundle.patch`）：`scan` 披露 manifest 声明面、`verify --upstream` 按目标版本探测 `dsh.client.inject` 引用包的存在性并输出提示（字段格式非法判 `exit 1`，未找到不阻断）；注入模块的实际装载与渲染归真实宿主启动检查，`dsh.bundle.patch` 运行行为归插件仓运行时测试。
 - 上游向联合类型新增枚举值：TypeScript 仅在删除既有字面量时报 `TS2367` / `TS2678`，新增枚举值默认不报错；需插件仓在升级时人工审阅或在业务代码中补充穷尽分支检查（如 `never` 断言）。
 - `.d.ts` 未变但运行时行为、事件触发时序、对象引用（`WeakMap` Identity）或磁盘附属资源改变：静态层无法感知，移交 Cordis 运行层由插件仓自身的运行时测试验证。
 - 绕过静态类型检查的写法与本地自定义模块声明：`scan` 逐条识别暴露，测试套件模式下由 `scan --check --implicit` 与 `tests/seam/` 闭环验证。

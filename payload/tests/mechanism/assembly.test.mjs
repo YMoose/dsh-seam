@@ -1,7 +1,7 @@
 // 装配层与 2A / 2B 规则机制测试：
 //   - 2A 严格同版对齐（本地依赖树、嵌套多版本副本、package.json 精确声明、忽略 +build、--types-root 内部对齐）
 //   - engines.dsh 准入范围校验（兼容 / 失配 / 非法语法 / 无 @deepseek-ai/dsh 时从对齐的 dsh-* 推断）
-//   - dsh.client.inject 离线格式校验 + --upstream npm registry 存在性探测（0 / E404→1 / 网络故障→2 / 本地路径提示）
+//   - dsh.client.inject 离线格式校验（1）+ --upstream 按目标版本探测存在性（存在 0 / 目标版本或 registry 未找到仅提示 0 / 网络故障 2 / 本地路径提示）
 //   - 2B --upstream 缺失子包不回退（静态引用→1、仅 package.json 声明→提示跳过、宿主版本不存在→2、传递收盘拉取 + 临时目录清理）
 
 import assert from 'node:assert/strict';
@@ -263,7 +263,7 @@ export function apply(ctx: Context) { void ctx.sessions.get('1'); }
   assert.match(rNoHost.stdout, /未检测到目标宿主版本/);
 });
 
-test('装配层 dsh.client.inject：离线格式校验(1) 与 --upstream registry 存在性探测(0 / E404→1 / 网络故障→2)', (t) => {
+test('装配层 dsh.client.inject：离线格式校验(1) 与 --upstream 按目标版本探测存在性(0 / 未找到仅提示 0 / 网络故障→2)', (t) => {
   // 1. 离线格式错误（非数组 / 含空字符串）→ exit 1，不触网
   const badType = createPluginFixture(t, {
     manifest: { name: 'bad-inject', version: '1.0.0', dsh: { client: { inject: 'not-an-array' } } },
@@ -281,18 +281,26 @@ test('装配层 dsh.client.inject：离线格式校验(1) 与 --upstream registr
   });
   assert.equal(runSeamCli(['verify', '--root', badElem]).code, 1);
 
-  // 2. --upstream 在线探测（使用跨平台假 npm shim）
+  // 2. --upstream 在线探测（使用跨平台假 npm shim + 调用日志核对查询规格）
+  const logWork = mkdtempSync(join(tmpdir(), 'dsh-seam-inject-log-'));
+  t.after(() => rmSync(logWork, { recursive: true, force: true }));
+  const logFile = join(logWork, 'npm.log');
   const binDir = createFakeNpmBin(t, {
+    logFile,
     views: {
       '@deepseek-ai/dsh@0.3.0-rc.1': { status: 0, stdout: '"0.3.0-rc.1"\n' },
-      '@deepseek-ai/dsh-client-ui-layout': { status: 0, stdout: '"@deepseek-ai/dsh-client-ui-layout"\n' },
-      '@deepseek-ai/dsh-client-gone': { status: 1, stderr: 'npm error code E404\n' },
-      '@deepseek-ai/dsh-client-timeout': { status: 1, stderr: 'npm error code ETIMEDOUT\n' },
+      '@deepseek-ai/dsh-client-ui-layout@0.3.0-rc.1': { status: 0, stdout: '"@deepseek-ai/dsh-client-ui-layout"\n' },
+      // 模拟历史旧版仍在 registry，但目标版本 0.3.0-rc.1 已下线的 @deepseek-ai/dsh-* 包
+      '@deepseek-ai/dsh-client-retired': { status: 0, stdout: '"@deepseek-ai/dsh-client-retired"\n' },
+      '@deepseek-ai/dsh-client-retired@0.3.0-rc.1': { status: 1, stderr: 'npm error code ETARGET\n' },
+      // 非 dsh-* 外部包按根包名查询（未发布/不存在仅提示不阻断）
+      'other-client-plugin': { status: 1, stderr: 'npm error code E404\n' },
+      '@deepseek-ai/dsh-client-timeout@0.3.0-rc.1': { status: 1, stderr: 'npm error code ETIMEDOUT\n' },
     },
   });
   const env = { PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` };
 
-  // 存在（含 subpath 归一化与相对路径提示）→ 0
+  // 目标版本存在（含 subpath 归一化与相对路径提示）→ 0，且无未找到提示
   const okInject = createPluginFixture(t, {
     manifest: {
       name: 'ok-inject',
@@ -305,17 +313,31 @@ test('装配层 dsh.client.inject：离线格式校验(1) 与 --upstream registr
   const rOk = runSeamCli(['verify', '--root', okInject, '--upstream', '0.3.0-rc.1'], { env });
   assert.equal(rOk.code, 0, rOk.stderr + rOk.stdout);
   assert.match(rOk.stdout, /本地路径/);
+  assert.doesNotMatch(rOk.stdout, /未找到/);
 
-  // E404 → 1
+  // 目标版本已下线的 dsh-*（即便历史上存在旧版）与未发布的非 dsh-* 外部包 → 均输出终端提示且不阻断（exit 0）
   const missingInject = createPluginFixture(t, {
-    manifest: { name: 'gone-inject', version: '1.0.0', dsh: { client: { inject: ['@deepseek-ai/dsh-client-gone'] } } },
+    manifest: {
+      name: 'gone-inject',
+      version: '1.0.0',
+      dsh: { client: { inject: ['@deepseek-ai/dsh-client-retired', 'other-client-plugin/entry'] } },
+    },
     withCordis: false,
     upstreams: {},
   });
   const rGone = runSeamCli(['verify', '--root', missingInject, '--upstream', '0.3.0-rc.1'], { env });
-  assert.equal(rGone.code, 1, rGone.stderr + rGone.stdout);
-  assert.match(rGone.stderr, /装配层\/client\.inject/);
-  assert.match(rGone.stderr, /dsh-client-gone/);
+  assert.equal(rGone.code, 0, rGone.stderr + rGone.stdout);
+  assert.match(rGone.stdout, /@deepseek-ai\/dsh-client-retired.*0\.3\.0-rc\.1.*未找到/);
+  assert.match(rGone.stdout, /other-client-plugin\/entry.*未找到/);
+
+  // 校验查询粒度：dsh-* 绑定目标版本，非 dsh-* 查根包名
+  const viewLines = readFileSync(logFile, 'utf8')
+    .trim()
+    .split(/\r?\n/)
+    .filter((l) => l.startsWith('view '));
+  assert.ok(viewLines.includes('view @deepseek-ai/dsh-client-ui-layout@0.3.0-rc.1'), viewLines.join('\n'));
+  assert.ok(viewLines.includes('view @deepseek-ai/dsh-client-retired@0.3.0-rc.1'), viewLines.join('\n'));
+  assert.ok(viewLines.includes('view other-client-plugin'), viewLines.join('\n'));
 
   // 网络超时非 E404 → 2
   const netFailInject = createPluginFixture(t, {
