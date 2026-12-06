@@ -2445,3 +2445,62 @@ export function read(ev: SessionEventMap['ext/ev']) {
   const rComplete = runSeamCli(['verify', '--root', dir, '--types-root', completeTypes]);
   assert.equal(rComplete.code, 0, rComplete.stderr + rComplete.stdout);
 });
+
+test('P3-2：verify 检出违约判 exit 1 时，仍一并输出仅本地声明、Context 未声明属性与隐含依赖等 ! 披露，不得静默抑制', (t) => {
+  const sessionV1 = `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { id: string; title: string; }
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: { get(id: string): Session | undefined }; }
+}
+`;
+  const sessionV2 = `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { id: string; }
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: { get(id: string): Session | undefined }; }
+}
+`;
+  const dir = createPluginFixture(t, {
+    upstreams: { '@deepseek-ai/dsh-session': { dts: sessionV1 } },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type { Session } from '@deepseek-ai/dsh-session';
+declare module '@deepseek-ai/cordis' {
+  interface Context { myLocalExt: string; }
+}
+export function apply(ctx: Context) {
+  const s: Session | undefined = ctx.sessions.get('1');
+  if (s) {
+    console.log(s.title);
+    const extra = (s as { extra?: string }).extra;
+    void extra;
+  }
+  // @ts-expect-error runtime-only service
+  ctx.runtimeOnly.ping();
+}
+`,
+    },
+  });
+  const v2Types = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': { dts: sessionV2 },
+  });
+
+  // 1. 零配置模式 exit 1：同时输出违约(stderr) 与 仅本地声明 / Context 未声明属性 / 隐含依赖(stdout)
+  const rZero = runSeamCli(['verify', '--root', dir, '--types-root', v2Types]);
+  assert.equal(rZero.code, 1, rZero.stderr + rZero.stdout);
+  assert.match(rZero.stderr, /\[单独编译\].*TS2339.*title/);
+  assert.match(rZero.stdout, /仅本地声明的上游接口扩展成员/);
+  assert.match(rZero.stdout, /@deepseek-ai\/cordis#Context: myLocalExt/);
+  assert.match(rZero.stdout, /Context 未声明属性/);
+  assert.match(rZero.stdout, /runtimeOnly/);
+  assert.match(rZero.stdout, /检测到 \d+ 处隐含依赖/);
+
+  // 2. 快照模式 exit 1：同样输出仅本地声明与 Context 未声明属性披露
+  assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 0);
+  const rSnap = runSeamCli(['verify', '--root', dir, '--types-root', v2Types]);
+  assert.equal(rSnap.code, 1, rSnap.stderr + rSnap.stdout);
+  assert.match(rSnap.stderr, /\[单独编译\].*TS2339.*title/);
+  assert.match(rSnap.stdout, /仅本地声明的上游接口扩展成员/);
+  assert.match(rSnap.stdout, /@deepseek-ai\/cordis#Context: myLocalExt/);
+  assert.match(rSnap.stdout, /Context 未声明属性/);
+  assert.match(rSnap.stdout, /runtimeOnly/);
+});

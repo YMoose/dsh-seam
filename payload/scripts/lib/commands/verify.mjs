@@ -311,6 +311,9 @@ export async function runVerifyOnTarget(target, opts) {
         const at = v.line > 0 ? ` @ ${v.file}:${v.line}` : ` @ ${v.file}`;
         log.violation(`[独立 .d.ts] TS${v.code}: ${v.message}${at}`);
       }
+      if (env.missingUpstreamPackages.length === 0) {
+        printNonBlockingNotices(snapshot, memoryScan, sourceResult.undeclaredContextProps, sourceResult.localOnlyAugmentations, target.manifest);
+      }
       return EXIT_VIOLATION;
     }
 
