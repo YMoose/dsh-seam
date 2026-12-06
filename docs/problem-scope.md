@@ -119,9 +119,9 @@ import type {} from '@deepseek-ai/dsh-tools'
 在这一前提下，源码接触到的上游类型按当前编译单元内静态类型声明与约束的完备程度，由强到弱分为四类：
 
 1. 有真实上游 `.d.ts` 锚定的类型 —— `tsc` 编译层直接裁决
-   - 涵盖源码显式 `import`（含 `import type {}` 触发的上游 `declare module`）、已导入上游 `.d.ts` 的传递引用、`tsconfig#types` / `/// <reference>` 引入的类型、由上游 `.d.ts` 定义的 `Context` 已声明属性，以及插件包在本地 `declare module` 中重声明的上游已有成员，须同时满足两个条件：
+   - 涵盖源码显式 `import`（含 `import type {}` 触发的上游 `declare module`）、已导入上游 `.d.ts` 的间接引用、`tsconfig#types` / `/// <reference>` 引入的类型、由上游 `.d.ts` 定义的 `Context` 已声明属性，以及插件包在本地 `declare module` 中重声明的上游已有成员，须同时满足两个条件：
       - 目标包已在 `package.json` 依赖段声明，或扩展写在含顶层 `import`/`export` 的文件中
-      - 该文件内的该成员在包含它的任一编译单元已加载的 `node_modules/@deepseek-ai/*` `.d.ts` 中存在定义
+      - 该文件内的该成员在包含它的任一编译单元已加载的 `node_modules/@deepseek-ai/*` `.d.ts` 中存在定义，含该接口从上游父接口继承的同名成员
    - `tsc` 可直接解析真实上游 `.d.ts`，上游删除字段、修改签名、破坏声明合并或将未受空值保护的直接读取字段改为可空时直接报错阻断。
    - 对于插件本地 `declare module` 重声明过的上游已有成员，上游修改类型时 `tsc` 直接报合并冲突（如 `TS2717`）；上游删除该成员时，因插件本地声明仍在、原生 `tsc` 不会报错，须对照参照基线核对原本有上游声明锚定的成员在目标版本是否失去上游定义，一旦失去即按上游删字段阻断。
 

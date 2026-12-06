@@ -87,7 +87,7 @@ digraph ConclusionSpace {
 2. **问题空间三层耦合数据**（供执行裁决使用，对应 [problem-scope.md §2](problem-scope.md#2-按检验载体与管辖边界划分问题空间)）：
    - 装配层：插件 `package.json` 配置与依赖版本数据
    - `tsc` 编译层：
-      - 显式耦合清单：显式导入（`import`）、包内独立 `.d.ts`、源码内联 `declare module`、事件监听、上游字段读取路径、依赖服务注入清单（`injectedServices`）；
+      - 显式耦合清单：显式导入（`import`）、包内独立 `.d.ts`、针对真实上游包的 `declare module` 接口扩展清单（覆盖 `.ts` 源码与包内独立 `.d.ts`）、事件监听、上游字段读取路径、依赖服务注入清单（`injectedServices`）；
       - 在兼容性良好的上游版本下建立的参照基线：记录 `ctx.xxx` 属性在旧版上游 `.d.ts` 中是否存在定义（即 `Context` 已声明/未声明属性）、插件包在 `declare module` 中重声明的成员在旧版上游 `.d.ts` 中是否存在上游声明锚定，以及未写判空保护的字段读取在旧版上游 `.d.ts` 中是否为非空类型（即未受空值保护的直接读取，`nonNull`）。
    - Cordis 运行层：源码中绕过静态类型检查的写法、本地自定义模块声明、`Context` 未声明属性（按属性名归并）与出现在 `inject` 中的仅本地声明 `Context` 扩展成员（按属性名归并）构成的隐含依赖（及可选的与之关联的用户定义测试）
 
@@ -129,10 +129,11 @@ digraph ConclusionSpace {
       - 源码扫描（`scan` 命令，或无 `coupling.json` 的零配置模式 `verify`）：对各编译单元在本地环境分别构建 `ts.Program`，结合 AST 遍历与 `TypeChecker` 类型分析，提取 `tsc` 编译层数据与隐含依赖，同时记录快照格式版本与生成工具版本。
          - 空值保护：仅追踪同函数内的不可变局部别名链并检查其最终使用位置，任一使用位置未受空值保护即记为非空读取约束，带显式类型注解的局部绑定直接按注解判定，跨函数/闭包、可变重赋值及容器存取不再继续追踪，在越界处按已使用记为非空读取约束。
          - 模块来源：普通 `.ts` 源码及含顶层 `import`/`export` 的独立 `.d.ts` 对 `@deepseek-ai/*` 的引用与扩展一律按真实上游包提取为静态耦合面与目标上游包集合；不含顶层 `import`/`export` 的包内独立 `.d.ts` 中的 `declare module` 按 `package.json` 依赖段声明区分归类（不随本地 `node_modules` 提升状态静默切换）：目标包已在 `package.json` 依赖段声明时按真实上游包处理；既未在 `package.json` 声明也未在本地 `node_modules` 安装时，以单个 `declare module` 声明为单位提取为隐含依赖（不按源码中对该模块的各处调用重复拆条，且不纳入普通 `.ts` 脚本文件中的 `declare module`）；未在 `package.json` 声明但本地 `node_modules`（含父级 workspace）已存在该包时，在数据提取阶段拒绝继续。
-      - 读取 `coupling.json` 耦合面快照（存在 `coupling.json` 的 `verify` 命令）：直接读取插件包根目录的 `coupling.json` 耦合面快照作为参照基线与目标 `@deepseek-ai/*` 依赖包清单，不再在本地重复提取参照基线。
+      - 读取 `coupling.json` 耦合面快照（存在 `coupling.json` 的 `verify` 命令）：直接读取插件包根目录的 `coupling.json` 耦合面快照作为参照基线与目标 `@deepseek-ai/*` 依赖包清单，不再依赖本地 `node_modules` 重复提取类型基线；同时仅基于当前编译单元的纯源码语法树（AST）核对包内独立 `.d.ts` 清单（`declarationFiles`）、显式导入（`imports`）及针对真实上游包的 `declare module` 接口扩展清单（`augmentations`）是否相对快照发生漂移——只升级本地 `node_modules`、未改动插件源码时不会误判漂移，照常以快照中的旧基线验证新上游；若插件源码结构已变更而快照未同步，则在前置阶段拒绝继续。
 
 **未能完成验证（`exit 2`）的触发条件**
    - `coupling.json` 耦合面快照损坏、结构非法，或在 `scan --check` 时缺失；
+   - `coupling.json` 耦合面快照与当前源码结构不同步：`verify` 读取磁盘快照时，经纯源码 AST 核对发现包内独立 `.d.ts` 清单、显式导入或 `declare module` 接口扩展清单相对快照存在增删或挪动（提示先运行 `scan --write` 同步快照）；
    - 命中的 `tsconfig` 配置（含 `references` 与 `coupling.json` 记录的配置）缺失、路径越出插件包根目录或配置损坏；
    - 编译单元源码或包内独立 `.d.ts` 存在语法错误；
    - 包内独立 `.d.ts` 与未声明提升依赖冲突：无顶层 `import`/`export` 的包内独立 `.d.ts` 对未在 `package.json` 声明的 `@deepseek-ai/*` 模块编写了 `declare module`，但本地 `node_modules`（含父级 workspace）已存在该包；
@@ -150,10 +151,10 @@ digraph ConclusionSpace {
 **环境装配与编译器内核加载**
    - 向上查找本地 `node_modules` 与拼装跨版本混合符号链接树：
       1. 从插件包根目录向父目录定位最近的 `node_modules/@deepseek-ai`（兼容 workspace 依赖提升）。
-      2. 在 `--upstream <ver>` 或 `--types-root` 跨版本验证时，按耦合面数据中的目标 `@deepseek-ai/*` 依赖包集合，同版拉取（或从指定目录加载）目标版本的 `@deepseek-ai/dsh-*` 业务包及其 `@deepseek-ai/dsh-*` 传递依赖闭包，缺失时不回退至旧版本或本地副本。其中 `--upstream` 模式下某子包在目标版本不存在时按来源分类处理：
+      2. 在 `--upstream <ver>` 或 `--types-root` 跨版本验证时，按耦合面数据中的目标 `@deepseek-ai/*` 依赖包集合，同版拉取（或从指定目录加载）目标版本的 `@deepseek-ai/dsh-*` 业务包及其所有 `@deepseek-ai/dsh-*` 间接依赖，缺失时不回退至旧版本或本地副本。其中 `--upstream` 模式下某子包在目标版本不存在时按来源分类处理：
          - 被静态耦合面直接引用的子包先记入缺失清单、留待后续裁决阶段判 `exit 1`（不在此阶段中止为 `exit 2`）
          - 仅声明于 `package.json` 未被静态耦合面引用的子包输出提示并跳过
-         - 目标版本上游包自身的传递依赖在 npm 包仓库（npm registry）中缺失则无法装配完整目标依赖树，直接判 `exit 2`。
+         - 目标版本上游包自身的间接依赖在 npm 包仓库（npm registry）中缺失则无法装配完整目标依赖树，直接判 `exit 2`。
       3. 通过符号链接将新拉取的 `@deepseek-ai/dsh-*` 与本地已安装的 `@deepseek-ai/cordis` 等独立版本号基础框架包拼装到同一棵临时 `node_modules/@deepseek-ai/` 目录树中，并开启 `preserveSymlinks`（`@deepseek-ai/dsh-*` 的 `.d.ts` 中编写的 `declare module '@deepseek-ai/cordis'` 会从该业务包所在目录出发寻找同级 `node_modules/@deepseek-ai/cordis`，只有将两者拼入同一目录树且开启 `preserveSymlinks` 阻止软链解析回原真实路径，各业务包的声明合并才能挂载到同一个 `Context` 接口实例上）。编译插件源码时，仅将 `@deepseek-ai/*` 模块说明符重定向到该临时目录树解析（同时忽略插件 `tsconfig#paths` 中指向本地 `@deepseek-ai/*` 的映射），其余第三方依赖与插件内部路径别名（如 `@/*`）照常按插件本地配置解析。
    - 校验版本信息：读取 `coupling.json` 耦合面快照时，核对其快照格式版本是否受当前工具支持。
    - 加载/回退编译器内核：为保证类型收窄语义及 `.d.ts` 语法兼容性与插件实际构建环境一致，单包检查优先加载插件包自身安装的 `typescript`，插件包未安装或遇到尚未暴露经典 Compiler API 的 `typescript@7.0.x`（Go 原生重写版，`7.0.x` 根导出仅为 4 行版本存根）时，自动回退至工具侧与宿主水位对齐的 5.x/6.x 编译器内核，并在终端输出中披露实际加载的编译器版本与来源（`plugin` 或 `tool`；发生回退时明确提示）。
@@ -164,9 +165,9 @@ digraph ConclusionSpace {
    - 本地 `node_modules` 与插件 `package.json` 声明不同步：离线验证时，本地 `node_modules` 中实际安装的 `@deepseek-ai/dsh-*` 版本不满足插件 `package.json` 自身声明的版本要求（本地依赖未更新，提示重新安装依赖后再验证）
    - 本地 `node_modules` 中 `@deepseek-ai/dsh-*` 版本未同版对齐：离线验证时，本地 `node_modules`（含嵌套副本与父级 workspace 提升目录）实际混装了多个不同版本的 `@deepseek-ai/dsh` / `@deepseek-ai/dsh-*`（本地依赖树无法代表单一宿主版本，提示对齐锁文件并重新安装依赖后再验证）
    - `--types-root` 目录内 `@deepseek-ai/dsh-*` 版本不一致：跨版本验证传入的 `--types-root` 目录中包含多个不同版本的 `@deepseek-ai/dsh` / `@deepseek-ai/dsh-*`
-   - `--types-root` 目录缺少所需的 `@deepseek-ai/*` 依赖包：跨版本验证传入的 `--types-root` 目录中缺少插件静态耦合面引用的 `@deepseek-ai/dsh-*` 子包或基础包（本地自备目录缺包无法区分目标版本真实下架与目录未准备完整，故按环境输入不完整拒绝继续；区别于 `--upstream` 经 npm 包仓库按同版探测确认缺包）
+   - `--types-root` 目录缺少所需的 `@deepseek-ai/*` 依赖包或间接依赖：跨版本验证传入的 `--types-root` 目录中缺少插件静态耦合面引用的 `@deepseek-ai/dsh-*` 子包、基础包，或目标版本上游包自身 `dependencies` 中声明的 `@deepseek-ai/dsh-*` 间接依赖（本地自备目录缺包无法区分目标版本真实下架与目录未准备完整，故按环境输入不完整拒绝继续；区别于 `--upstream` 经 npm 包仓库按同版探测确认缺包）
    - 宿主机无法启动 `npm` / `tar` / `git` 子进程（`ENOENT` / exit 127），npm 包仓库（npm registry）网络超时或非 `E404` 故障
-   - 命令行 `--upstream <spec>` 传入的目标版本在 npm 包仓库（npm registry）中不存在，或目标版本上游包自身的 `@deepseek-ai/dsh-*` 传递依赖在 registry 中缺失（无法装配完整目标依赖树）
+   - 命令行 `--upstream <spec>` 传入的目标版本在 npm 包仓库（npm registry）中不存在，或目标版本上游包自身的 `@deepseek-ai/dsh-*` 间接依赖在 registry 中缺失（无法装配完整目标依赖树）
    - `coupling.json` 耦合面快照的格式版本不受当前工具支持（高于支持版本，或校验/验证遇到不兼容的旧版）
    - 插件包与工具侧均无暴露经典 Compiler API 的 `typescript` 内核。
 
@@ -188,7 +189,7 @@ digraph ConclusionSpace {
    - 单独编译与 `Context` `TS2339` 归因（防止跨配置/跨包 `declare module` 污染、区分上游删字段与未声明属性，并完成跨版本全量类型检查）：为每个编译单元分别构造 `ts.Program`（开启 `skipLibCheck: true`，不混入其他 `tsconfig` 或其他子包的声明合并。若需排除测试与脚本文件，由插件仓拆出独立生产 `tsconfig` 配合 `--tsconfig` 指定），由 TypeScript 编译器直接校验源码中的模块导入、字段与方法读取、函数与事件监听的参数和返回值、判别字面量以及源码内联 `declare module`。遇到 `Context` 属性缺失诊断（`TS2339`）时，对照参照基线中记录的 `Context` 已声明属性区分阻断性的上游删字段与非阻断的 `Context` 未声明属性（终端披露）；除 `Context` 未声明属性外，编译单元内的所有其他类型错误均作为不兼容报错（要求插件源码本身可编译，不做启发式过滤）；
    - 未受空值保护的直接读取核对（拦截上游非空字段变为可空时的静默放行）：在目标版本的源码 `ts.Program` 上，对照参照基线中标记为未受空值保护的直接读取路径（`nonNull`），检查目标版本下该读取位置经控制流收窄后的类型是否变为含 `null` 或 `undefined`，一旦变可空即按源码精确 `file:line` 报错；当编译单元自身未开启 `strictNullChecks` 时，仅为该项核对临时开启 `strictNullChecks` 构造核对 Program（不改变前一项单独编译的严格度）；
    - 包内独立 `.d.ts` 检查 `ts.Program`（避免 `skipLibCheck: true` 一并跳过包内手写声明文件的引用断裂）：构造仅装载编译单元显式导入与插件包手写独立 `.d.ts` 且关闭 `skipLibCheck` 的 `ts.Program`，按文件路径过滤掉外部 `node_modules` 诊断，单独检出插件包手写声明文件的内部引用断裂；沿用编译单元自身的 `tsconfig#typeRoots` 与 `tsconfig#types` 配置——当 `tsconfig#types` 显式声明时仅保留目标环境中实际存在的条目（避免缺失类型包触发 `TS2688`），未显式配置时不覆写 `types`，由实际加载的 TypeScript 内核按其默认规则决定是否自动发现 `@types/*`（TS 5.x 自动加载、TS 6.x 默认不自动加载），外部 `node_modules/@types/*` 内部的诊断仍按文件路径过滤；
-   - 本地 `declare module` 扩展成员的基线核对与披露：扫描各编译单元内插件自身源码（含 `.ts` 与包内独立 `.d.ts`，不含已归入隐含依赖的本地自定义模块声明）中针对真实 `@deepseek-ai/*` 包编写的 `declare module` 接口成员，按「声明所在文件 + `模块#接口.成员`」跨编译单元汇总检查合并后接口符号上的全部声明位置：只要该文件在包含它的任一编译单元中存在来自 `node_modules/@deepseek-ai/` 的声明即视为有上游声明锚定（多 `tsconfig` 共享同一声明文件不误报，另一编译单元独立文件中的未锚定手抄声明不漏报）；若在包含它的全部编译单元中均无来自 `node_modules/@deepseek-ai/` 的声明，先对照参照基线核对——若扫描基线时该文件内的该成员存在上游声明锚定，则在目标版本中判定为上游删除该成员并阻断（防止插件本地重声明掩盖上游删字段）；否则按以下规则分流：属于出现在 `inject` 声明中的 `Context` 属性时按属性名归并为隐含依赖（零配置与默认 `scan --check` 仅提示，测试套件模式 `--check --implicit` 纳入 `defineSeamTest` 门禁），其余成员（未在 `inject` 声明的 `Context` 成员及 `Events`、`SlotMap` 等其他接口成员）在终端按 `模块#接口` 显式披露（不阻断，也不纳入 `--implicit` 门禁）；
+   - 本地 `declare module` 扩展成员的基线核对与披露：扫描各编译单元内插件自身源码（含 `.ts` 与包内独立 `.d.ts`，不含已归入隐含依赖的本地自定义模块声明）中针对真实 `@deepseek-ai/*` 包编写的 `declare module` 接口成员，按「声明所在文件 + `模块#接口.成员`」跨编译单元汇总检查合并后接口（含其继承的父接口）上该成员的全部声明位置：只要该文件在包含它的任一编译单元中，该接口自身或其父接口上存在来自 `node_modules/@deepseek-ai/` 的同名成员声明即视为有上游声明锚定（多 `tsconfig` 共享同一声明文件不误报，另一编译单元独立文件中的未锚定手抄声明不漏报）；若在包含它的全部编译单元中均无来自 `node_modules/@deepseek-ai/` 的声明，先对照参照基线核对——若扫描基线时该文件内的该成员存在上游声明锚定，则在目标版本中判定为上游删除该成员并阻断（防止插件本地重声明掩盖上游删字段）；否则按以下规则分流：属于出现在 `inject` 声明中的 `Context` 属性时按属性名归并为隐含依赖（零配置与默认 `scan --check` 仅提示，测试套件模式 `--check --implicit` 纳入 `defineSeamTest` 门禁），其余成员（未在 `inject` 声明的 `Context` 成员及 `Events`、`SlotMap` 等其他接口成员）在终端按 `模块#接口` 显式披露（不阻断，也不纳入 `--implicit` 门禁）；
    - 耦合面快照漂移比对（`scan --check`）：将当前源码新扫出的目标依赖包、显式编译配置与 `tsc` 编译层数据，与已有 `coupling.json` 耦合面快照做对比。
 
 **Cordis 运行层检查机制**
@@ -204,7 +205,7 @@ digraph ConclusionSpace {
 **裁决结果（`exit 1` 与 `exit 0`）**
 
    上述 `exit 0 / 1 / 2` 三值退出码契约适用于 `dsh-seam` 自身 CLI 命令（`scan` / `verify` / `sync`）：
-   - `不兼容 / 契约违约`（`exit 1`）：任一已执行层检出不兼容即阻断：
+   - `不兼容 / 契约违约`（`exit 1`）：任一已执行层检出不兼容即阻断（`verify` 已完成源码编译但检出违约时，仍一并在终端输出下述按职责边界不作阻断的接触面披露，不因存在阻断报错而吞掉其余披露）：
       - 装配层：`package.json` 中 `@deepseek-ai/dsh-*` 依赖声明版本冲突、`engines.dsh` 语法非法或离线准入失配、`package.json#dsh.client.inject` 字段格式非法、`package.json#dsh.bundle.patch` 字段格式非法/路径越界/补丁文件缺失，或 `verify --upstream` 目标版本缺失插件静态耦合面直接引用的 `@deepseek-ai/dsh-*` 子包；
       - `tsc` 编译层：单独编译出现类型错误（不含 `Context` 未声明属性）、参照基线标记为未受空值保护的直接读取字段在目标版本变为可空、参照基线中有上游声明锚定的本地 `declare module` 重声明成员在目标版本失去上游定义、包内独立 `.d.ts` 引用断裂或声明合并冲突，或 `coupling.json` 耦合面快照发生漂移；
       - Cordis 运行层：`scan --check --implicit` 检出未关联 `defineSeamTest` 的隐含依赖或已失效的测试条目。
@@ -235,7 +236,7 @@ digraph ConclusionSpace {
 `coupling.json` 耦合面快照是耦合面数据中的环境装配与版本溯源数据以及 `tsc` 编译层数据在插件包根目录下的持久化文件，始终依托所在插件包根目录执行验证，与插件包内的源码、`package.json` 及手写独立 `.d.ts` 协同工作。快照遵循以下版本与结构校验规范：
 
 - 版本与生成器信息：记录 `schemaVersion`、`generator: { dshSeam, typescript }` 与 `generatedAt`（`scan --write` 落盘时保持幂等写入：目标依赖包、显式编译配置与 `tsc` 编译层数据未变时不重写文件刷新 `generatedAt` 时间戳），排障时可直接区分“上游接口变更”与“扫描工具或编译器升级”。遇到高于当前支持版本的 `schemaVersion` 时，验证与写入命令均在前置阶段对称拒绝执行（`exit 2`）并提示升级工具；遇到不兼容的旧版或缺失 `schemaVersion` 的快照时，校验与验证命令前置拒绝（`exit 2`）并提示重新运行 `scan --write` 迁移，`scan --write` 允许原地升级为当前格式。
-- 结构校验：读取 `coupling.json` 时核对必需字段与字段类型是否合法，损坏或结构非法前置拒绝（`exit 2`）并提示修复或重新运行 `scan --write`。
+- 结构校验：读取 `coupling.json` 时核对必需字段与字段类型是否合法，损坏、缺必需字段或结构非法前置拒绝（`exit 2`）并提示修复或重新运行 `scan --write`。
 
 ### 3.3 测试套件模式（接入 DSH 耦合面测试库 + 编写用户定义测试）
 
