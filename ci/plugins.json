@@ -49,7 +49,6 @@
         }
       ]
     },
-    { "repo": "https://github.com/YMoose/dsh-log-enhance", "level": 2 },
     { "repo": "https://github.com/dsh-market/dsh-market", "level": 0 },
     { "repo": "https://github.com/woniuniuniu/dsh-media-desk", "level": 0 },
     { "repo": "https://github.com/T-Auto/dsh-ops", "level": 0 },
