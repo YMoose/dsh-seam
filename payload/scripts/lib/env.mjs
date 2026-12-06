@@ -48,7 +48,7 @@ const onSigTerm = () => {
  * 创建受托管临时目录：正常通过 dispose() 幂等删除，进程收到 SIGINT/SIGTERM 时也自动清理且无监听器泄漏。
  * @param {string} prefix
  */
-function createManagedTempDir(prefix) {
+export function createManagedTempDir(prefix) {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   if (activeTempDirs.size === 0) {
     process.once('SIGINT', onSigInt);

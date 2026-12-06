@@ -1025,3 +1025,61 @@ export function applyB(ctx: Context) {
   const toolImplicit = mixedScan.implicit.filter((x) => x.id.endsWith(':tools'));
   assert.equal(toolImplicit.length, 1, '同一属性跨单元不应同时产出 undeclared-context 与 local-context-inject');
 });
+
+test('多编译单元共享文件且命中隐含依赖子集不同时，合并后必须统一按文件重编 ~2 后缀且无重复 ID', (t) => {
+  const dir = createPluginFixture(t, {
+    upstreams: {
+      '@deepseek-ai/dsh-session': {
+        dts: `export interface Session { id: string; }\n`,
+      },
+    },
+    files: {
+      'tsconfig.json': JSON.stringify({
+        files: [],
+        references: [{ path: './tsconfig.a.json' }, { path: './tsconfig.b.json' }],
+      }),
+      'tsconfig.a.json': JSON.stringify({
+        compilerOptions: { target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true },
+        include: ['src/a-types.d.ts', 'src/shared.ts'],
+      }),
+      'tsconfig.b.json': JSON.stringify({
+        compilerOptions: { target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true },
+        include: ['src/b-types.d.ts', 'src/shared.ts'],
+      }),
+      // Unit A：仅 BoxB 指向真实上游 Session → 只命中 shared.ts 第二处 `v as unknown`
+      'src/a-types.d.ts': `declare global {
+  interface BoxA { localOnly: number; }
+  type BoxB = import('@deepseek-ai/dsh-session').Session;
+}
+export {};
+`,
+      // Unit B：BoxA 与 BoxB 均指向真实上游 Session → 同时命中第一处与第二处 `v as unknown`
+      'src/b-types.d.ts': `declare global {
+  type BoxA = import('@deepseek-ai/dsh-session').Session;
+  type BoxB = import('@deepseek-ai/dsh-session').Session;
+}
+export {};
+`,
+      'src/shared.ts': `export function run(a: BoxA, b: BoxB) {
+  {
+    const v = a;
+    void (v as unknown);
+  }
+  {
+    const v = b;
+    void (v as unknown);
+  }
+}
+`,
+    },
+  });
+
+  const scan = scanPlugin(locatePlugin(dir));
+  const asItems = scan.implicit.filter((x) => x.kind === 'as');
+  assert.equal(asItems.length, 2, `应合并出 2 处隐含依赖，实际: ${JSON.stringify(asItems)}`);
+  assert.deepEqual(
+    asItems.map((x) => x.id),
+    ['src/shared.ts#run:as:v as unknown', 'src/shared.ts#run:as:v as unknown~2'],
+  );
+  assert.equal(asItems[0].line < asItems[1].line, true, '行号靠前者应获得基础 ID，后者获得 ~2');
+});

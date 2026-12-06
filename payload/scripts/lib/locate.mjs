@@ -191,10 +191,13 @@ export function parsePnpmWorkspacePackages(text, file) {
     for (let j = i + 1; j < lines.length; j++) {
       const item = stripComment(lines[j]);
       if (item.trim() === '') continue;
-      if (!/^\s/.test(item)) break;
-      const im = /^\s+-\s+(.+)$/.exec(item);
-      if (!im) throw new UnverifiedError(`pnpm-workspace.yaml 无法解析 packages 条目：${file}:${j + 1}`);
-      out.push(unquote(im[1]));
+      const im = /^\s*-\s+(.+)$/.exec(item);
+      if (im) {
+        out.push(unquote(im[1]));
+        continue;
+      }
+      if (!/^\s/.test(item) && !item.startsWith('-')) break;
+      throw new UnverifiedError(`pnpm-workspace.yaml 无法解析 packages 条目：${file}:${j + 1}`);
     }
     return out;
   }

@@ -3,12 +3,12 @@
 //   - scan / verify：转发至 payload/scripts/dsh-seam.mjs
 //   - sync [--into <dir>] [--source <dir>] [--update]：将验证脚本与 DSH 耦合面测试库单向同步至插件仓库
 
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runCli as runPayloadCli } from './payload/scripts/dsh-seam.mjs';
 import { flag, parseArgs, stringOption } from './payload/scripts/lib/args.mjs';
+import { createManagedTempDir } from './payload/scripts/lib/env.mjs';
 import { EXIT_OK, EXIT_UNVERIFIED, UnverifiedError, UsageError } from './payload/scripts/lib/errors.mjs';
 import { toPosix } from './payload/scripts/lib/locate.mjs';
 import { log } from './payload/scripts/lib/log.mjs';
@@ -411,7 +411,7 @@ async function runSync(parsed) {
       return EXIT_OK;
     }
 
-    const tmp = mkdtempSync(join(tmpdir(), 'dsh-seam-update-'));
+    const { dir: tmp, dispose } = createManagedTempDir('dsh-seam-update-');
     try {
       const cloneDir = join(tmp, 'repo');
       const cloned = await runProcess('git', ['clone', '--depth', '1', '--branch', latest.tag, remoteUrl, cloneDir]);
@@ -425,7 +425,7 @@ async function runSync(parsed) {
       log.ok(`已从 ${remoteUrl}@${latest.tag} 更新同步 ${stats.total} 个文件（${fromText}${latest.tag}；写入 ${stats.written}、未变 ${stats.unchanged}、移除 ${stats.removed}）`);
       return EXIT_OK;
     } finally {
-      rmSync(tmp, { recursive: true, force: true });
+      dispose();
     }
   }
 

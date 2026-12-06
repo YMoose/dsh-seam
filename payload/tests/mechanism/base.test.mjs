@@ -49,6 +49,19 @@ test('semver 解析、比较与 includePrerelease 范围判定', () => {
   assert.equal(satisfies('2.0.0', '^1.0.0 || ^2.0.0'), true);
   assert.equal(isValidRange('>=0.2.2-rc.3 <0.3.0-0'), true);
   assert.equal(isValidRange('not-a-range'), false);
+
+  // 严格 SemVer 语法边界：拒绝 =/vv 前缀版本、数字预发布前导零、x-range 附带预发布与空 || 析取分支
+  assert.ok(parseVersion('v1.0.0'));
+  assert.equal(parseVersion('=1.0.0'), null);
+  assert.equal(parseVersion('vv1.0.0'), null);
+  assert.equal(parseVersion('v 1.0.0'), null);
+  assert.equal(isValidRange('1.0.0-01'), false);
+  assert.equal(isValidRange('1.0.0-01a'), true);
+  assert.equal(isValidRange('1.0.0+..'), false);
+  assert.equal(isValidRange('1.2.x-alpha'), false);
+  assert.equal(isValidRange('>=0.2.0 || '), false);
+  assert.equal(isValidRange('|| >=0.2.0'), false);
+  assert.equal(isValidRange('>=0.2.0 || || >=0.3.0'), false);
 });
 
 test('args 参数校验：未知选项、别名冲突、互斥、依赖与缺值均抛 UsageError', () => {
@@ -120,6 +133,12 @@ test('isPluginManifest 与 locate 识别插件包、monorepo 引导提示与 wor
   assert.equal(ws.skipped.length, 1);
 
   assert.deepEqual(parsePnpmWorkspacePackages('packages: ["a/*", \'b/*\']\n', 'x'), ['a/*', 'b/*']);
+  // YAML 规范允许块序列与父键同缩进（零缩进）
+  assert.deepEqual(
+    parsePnpmWorkspacePackages("packages:\n- 'packages/*'\n- '!packages/ignored'\nonlyBuiltDependencies:\n  - esbuild\n", 'x'),
+    ['packages/*', '!packages/ignored'],
+  );
+  assert.throws(() => parsePnpmWorkspacePackages('packages:\n-\n', 'x'), UnverifiedError);
 });
 
 test('coupling v2 白名单与 schemaVersion 校验（旧版拒绝校验但允许 --write 迁移，新版对称拒绝）', () => {

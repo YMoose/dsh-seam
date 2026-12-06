@@ -7,7 +7,7 @@
  */
 
 const VERSION_RE =
-  /^[v=\s]*(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+  /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 /**
  * 解析精确版本号；非法时返回 null。
@@ -69,7 +69,7 @@ function mk(major, minor, patch, pre = []) {
 const ZERO = [0];
 
 const PARTIAL_RE =
-  /^v?(0|[1-9]\d*|[xX*])(?:\.(0|[1-9]\d*|[xX*]))?(?:\.(0|[1-9]\d*|[xX*]))?(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/;
+  /^v?(0|[1-9]\d*|[xX*])(?:\.(0|[1-9]\d*|[xX*]))?(?:\.(0|[1-9]\d*|[xX*]))?(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 /**
  * @typedef {{ major: number | null, minor: number | null, patch: number | null, pre: (string|number)[] }} Partial
@@ -85,7 +85,8 @@ function parsePartial(text) {
   let major = num(m[1]);
   let minor = major === null ? null : num(m[2]);
   let patch = minor === null ? null : num(m[3]);
-  const pre = m[4] && patch !== null ? m[4].split('.').map((id) => (/^\d+$/.test(id) ? Number(id) : id)) : [];
+  if (m[4] && patch === null) throw new SyntaxError(`非法版本：${text}`);
+  const pre = m[4] ? m[4].split('.').map((id) => (/^\d+$/.test(id) ? Number(id) : id)) : [];
   return { major, minor, patch, pre };
 }
 
@@ -152,8 +153,10 @@ function desugar(op, p) {
  */
 export function parseRange(range) {
   if (typeof range !== 'string') throw new SyntaxError('版本范围必须是字符串');
-  return range.split('||').map((part) => {
+  const parts = range.split('||');
+  return parts.map((part) => {
     const set = part.trim();
+    if (parts.length > 1 && set === '') throw new SyntaxError(`版本范围存在空的 || 分支：${range}`);
     const hyphen = /^(\S+)\s+-\s+(\S+)$/.exec(set);
     if (hyphen) {
       const lo = parsePartial(hyphen[1]);

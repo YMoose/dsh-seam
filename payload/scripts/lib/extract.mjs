@@ -163,8 +163,13 @@ export function scanPlugin(target, scanOpts = {}) {
     }
     for (const h of r.hooks) hooks.push(h);
     for (const c of r.contacts) contacts.push(c);
+    /** @type {Map<string, number>} */
+    const sameLineCounts = new Map();
     for (const imp of r.implicit) {
-      const key = `${imp.file}:${imp.line}\0${imp.kind}\0${imp.text}`;
+      const siteKey = `${imp.file}:${imp.line}\0${imp.kind}\0${imp.text}`;
+      const occ = (sameLineCounts.get(siteKey) ?? 0) + 1;
+      sameLineCounts.set(siteKey, occ);
+      const key = `${siteKey}\0${occ}`;
       if (!implicitByKey.has(key)) implicitByKey.set(key, imp);
     }
     for (const pkg of r.packages) packages.add(pkg);
@@ -173,7 +178,7 @@ export function scanPlugin(target, scanOpts = {}) {
   // 若独立 .d.ts 未出现在任何含源码编译单元（如纯 .d.ts 插件或独立 ambient），仍需收录其 ambient 隐含依赖
   for (const decl of ambient.decls) {
     const text = `declare module ${JSON.stringify(decl.module)}`;
-    const key = `${decl.file}:${decl.line}\0ambient\0${text}`;
+    const key = `${decl.file}:${decl.line}\0ambient\0${text}\0${1}`;
     if (!implicitByKey.has(key)) {
       implicitByKey.set(key, {
         id: `${decl.file}#<top>:ambient:${text}`,
@@ -185,9 +190,28 @@ export function scanPlugin(target, scanOpts = {}) {
     }
   }
 
+  // 多编译单元共享文件时各单元独立计数的 ~2 后缀可能错位或冲突；合并后按 (file, line, kind, base) 统一重编唯一 ID
+  const siteImplicit = [...implicitByKey.values()].sort(
+    (a, b) =>
+      cmp(a.file, b.file) ||
+      a.line - b.line ||
+      cmp(a.kind, b.kind) ||
+      cmp(a.id.replace(/~\d+$/, ''), b.id.replace(/~\d+$/, '')) ||
+      cmp(a.text, b.text),
+  );
+  /** @type {Map<string, number>} */
+  const mergedBaseCounts = new Map();
+  /** @type {ImplicitDep[]} */
+  const mergedImplicit = siteImplicit.map((imp) => {
+    const base = imp.id.replace(/~\d+$/, '');
+    const n = (mergedBaseCounts.get(base) ?? 0) + 1;
+    mergedBaseCounts.set(base, n);
+    return { ...imp, id: n === 1 ? base : `${base}~${n}` };
+  });
+
   // Context 未声明属性按属性名归并为单条隐含依赖（零配置与默认 --check 仅提示，--check --implicit 纳入门禁）
   for (const imp of undeclaredContextImplicitDeps(undeclaredContextProperties)) {
-    implicitByKey.set(`undeclared-context\0${imp.id}`, imp);
+    mergedImplicit.push(imp);
   }
 
   // 多编译单元共享同一声明文件时按「文件 + 成员」跨单元聚合：只要该文件在包含它的任一单元存在上游声明锚定，即不再归入仅本地声明；
@@ -201,7 +225,7 @@ export function scanPlugin(target, scanOpts = {}) {
   );
   const undeclaredPropNames = new Set(undeclaredContextProperties.map((u) => u.name));
   for (const imp of localContextInjectImplicitDeps(localOnlyInjectedContext, undeclaredPropNames)) {
-    implicitByKey.set(`local-context-inject\0${imp.id}`, imp);
+    mergedImplicit.push(imp);
   }
 
   return {
@@ -220,7 +244,7 @@ export function scanPlugin(target, scanOpts = {}) {
     undeclaredContextProperties,
     hooks,
     contacts,
-    implicit: [...implicitByKey.values()].sort((a, b) => cmp(a.id, b.id)),
+    implicit: mergedImplicit.sort((a, b) => cmp(a.id, b.id)),
     upstream: { packages: [...packages].sort(cmp) },
     seamTestFiles: collectSeamTestCandidateFiles(root),
     manifestUpstream: manifestUp,

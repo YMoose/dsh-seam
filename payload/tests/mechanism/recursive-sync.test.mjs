@@ -1,10 +1,10 @@
 // --recursive 编排、根 CLI 裁剪（仅 scan / verify / sync）与 sync [--update] 机制测试。
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import test from 'node:test';
 import {
   DEFAULT_SESSION_DTS,
@@ -308,4 +308,91 @@ test('sync --update 远端版本检测与自动更新：忽略预发布 tag、�
   git(badRemote, ['remote', 'add', 'origin', join(bare, 'nonexistent-remote-repo')]);
   const failRemote = runSeamCli(['sync', '--into', consumer, '--source', badRemote, '--update'], { bin: ROOT_CLI });
   assert.equal(failRemote.code, 2);
+});
+
+test('sync --update 在 git clone 期间收到 SIGTERM 时自动中止子进程并清理临时目录', async (t) => {
+  if (!existsSync(ROOT_CLI)) return t.skip('缺少仓库根目录 cli.mjs');
+  if (process.platform === 'win32') return t.skip('Windows 无 POSIX SIGTERM');
+
+  const bare = mkdtempSync(join(tmpdir(), 'dsh-seam-sig-remote-'));
+  t.after(() => rmSync(bare, { recursive: true, force: true }));
+  git(bare, ['init', '--bare']);
+
+  const work = createCleanSourceRepo(t, '0.2.0');
+  git(work, ['remote', 'add', 'origin', bare]);
+  git(work, ['tag', 'v0.2.0']);
+  git(work, ['push', 'origin', 'main', 'v0.2.0']);
+
+  const consumer = createGitRepo(t, 'dsh-seam-sig-consumer-');
+  writeFileSync(join(consumer, 'package.json'), JSON.stringify({ name: 'p', version: '1.0.0' }));
+  git(consumer, ['add', '.']);
+  git(consumer, ['commit', '-m', 'init']);
+
+  // 构造拦截 git clone 的假 git shim（其余子命令透传给系统真实 git）
+  const shimDir = mkdtempSync(join(tmpdir(), 'dsh-seam-git-shim-'));
+  t.after(() => rmSync(shimDir, { recursive: true, force: true }));
+  const readyFile = join(shimDir, 'clone-started');
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const gitShim = join(shimDir, 'git');
+  writeFileSync(
+    gitShim,
+    `#!/bin/sh
+if [ "$1" = "clone" ]; then
+  printf ok > ${JSON.stringify(readyFile)}
+  sleep 30
+  exit 0
+fi
+exec ${JSON.stringify(realGit)} "$@"
+`,
+  );
+  chmodSync(gitShim, 0o755);
+
+  const isoTmp = mkdtempSync(join(tmpdir(), 'dsh-seam-sync-sigtmp-'));
+  t.after(() => rmSync(isoTmp, { recursive: true, force: true }));
+
+  /** @type {NodeJS.ProcessEnv} */
+  const env = {
+    ...process.env,
+    PATH: `${shimDir}${delimiter}${process.env.PATH ?? ''}`,
+    TMPDIR: isoTmp,
+    TMP: isoTmp,
+    TEMP: isoTmp,
+  };
+  delete env.NODE_TEST_CONTEXT;
+
+  const child = spawn(process.execPath, [ROOT_CLI, 'sync', '--into', consumer, '--source', work, '--update'], {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let errBuf = '';
+  child.stderr.on('data', (chunk) => {
+    errBuf += chunk.toString();
+  });
+  await new Promise((resolveReady, rejectReady) => {
+    const timer = setInterval(() => {
+      if (existsSync(readyFile)) {
+        clearInterval(timer);
+        clearTimeout(timeout);
+        resolveReady(undefined);
+      }
+    }, 20);
+    const timeout = setTimeout(() => {
+      clearInterval(timer);
+      rejectReady(new Error(`clone did not start in time; stderr=${errBuf}`));
+    }, 10_000);
+    child.on('exit', (code) => {
+      clearInterval(timer);
+      clearTimeout(timeout);
+      rejectReady(new Error(`child exited before clone started: ${code}; stderr=${errBuf}`));
+    });
+  });
+
+  assert.ok(
+    readdirSync(isoTmp).some((name) => name.startsWith('dsh-seam-update-')),
+    '中断前应已创建 dsh-seam-update-* 临时目录',
+  );
+  child.kill('SIGTERM');
+  const exitCode = await new Promise((res) => child.on('exit', (code) => res(code)));
+  assert.equal(exitCode, 143);
+  assert.deepEqual(readdirSync(isoTmp), [], '收到 SIGTERM 后应自动清理 sync --update 临时目录');
 });
