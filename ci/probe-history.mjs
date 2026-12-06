@@ -104,24 +104,45 @@ function verifyAt(worktree, version) {
   return { exit: result.status, surfaces, output }
 }
 
-/** 给 worktree 挂 ref 并软链 node_modules（依赖装在主克隆上；DSH 系列会被
- *  --upstream 遮蔽，本地装什么版本无所谓，cordis 等沿用 HEAD 安装）。 */
-function attachWorktree(repo, ref, dir) {
+/** 给 worktree 挂 ref 并准备独立依赖环境：
+ *  - 默认（完全隔离）：在每个 worktree 自身按锁文件执行 `--ignore-scripts` 安装，
+ *    避免主克隆 HEAD 的 node_modules 把新版新增包污染给历史提交；
+ *  - `--reuse-node-modules`（仅供离线合成测试 fixture）：软链主仓预置 node_modules。 */
+function attachWorktree(repo, ref, dir, { reuseNodeModules = false } = {}) {
   const added = git(repo, ['worktree', 'add', '--detach', dir, ref])
   if (added.status !== 0) throw new Error(`worktree add ${ref} failed: ${String(added.stderr).trim().slice(0, 160)}`)
-  if (existsSync(join(repo, 'node_modules')) && !existsSync(join(dir, 'node_modules'))) {
-    symlinkSync(join(repo, 'node_modules'), join(dir, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir')
+  if (reuseNodeModules) {
+    if (existsSync(join(repo, 'node_modules')) && !existsSync(join(dir, 'node_modules'))) {
+      symlinkSync(join(repo, 'node_modules'), join(dir, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir')
+    }
+    return
   }
+  const commands = installCommand(dir)
+  if (commands.length === 0) return
+  const notes = []
+  for (const [bin, args] of commands) {
+    // shell:true：npm/pnpm/yarn 在 Windows 均为垫片脚本，无 shell 直接 ENOENT。
+    const result = spawnSync(bin, args, {
+      encoding: 'utf8',
+      timeout: 600_000,
+      cwd: dir,
+      shell: true,
+      env: { ...process.env, npm_config_ignore_scripts: 'true' },
+    })
+    if ((result.status ?? 1) === 0) return
+    notes.push(`${bin} ${args.join(' ')} -> exit ${result.status}`)
+  }
+  throw new Error(`install at ${ref.slice(0, 8)} failed: ${notes.join('; ').slice(0, 160)} — cannot replay without local resolution for independent packages; prune or fix this history entry`)
 }
 
-/** 跑一个案例的三点矩阵。返回 { verdict, new: [...], fixed: [...], details }。 */
-function runCase(repo, from, to, dshFrom, dshTo) {
+/** 跑一个案例的三点矩阵。返回 { verdict, newSurfaces, fixed, details }。 */
+function runCase(repo, from, to, dshFrom, dshTo, opts = {}) {
   const workspace = mkdtempSync(join(tmpdir(), 'dsh-hist-'))
   try {
     const pDir = join(workspace, 'P')
     const cDir = join(workspace, 'C')
-    attachWorktree(repo, from, pDir)
-    attachWorktree(repo, to, cDir)
+    attachWorktree(repo, from, pDir, opts)
+    attachWorktree(repo, to, cDir, opts)
     const pAtFrom = verifyAt(pDir, dshFrom)
     const pAtTo = verifyAt(pDir, dshTo)
     const cAtTo = verifyAt(cDir, dshTo)
@@ -132,7 +153,7 @@ function runCase(repo, from, to, dshFrom, dshTo) {
         : 'incomplete'
     return { verdict, newSurfaces, fixed, details: { pAtFrom: pAtFrom.exit, pAtTo: pAtTo.exit, cAtTo: cAtTo.exit } }
   } finally {
-    // 先移除 worktree 内的 node_modules 软链/junction，避免 Windows 下 git worktree remove 异常
+    // 先移除 worktree 内的 node_modules（独立安装目录或软链/junction），避免 Windows 下 git worktree remove 异常
     rmSync(join(workspace, 'P', 'node_modules'), { recursive: true, force: true })
     rmSync(join(workspace, 'C', 'node_modules'), { recursive: true, force: true })
     git(repo, ['worktree', 'remove', '--force', join(workspace, 'P')], { timeout: 30_000 })
@@ -220,6 +241,7 @@ function check() {
   const listPath = resolve(argValue('--list') ?? join(DSH_SEAM, 'ci', 'plugins.json'))
   const reportPath = argValue('--report') === undefined ? null : resolve(argValue('--report'))
   const only = argValue('--only')?.split(',').map(s => s.trim()).filter(Boolean)
+  const reuseNodeModules = process.argv.includes('--reuse-node-modules')
   const workspaceParent = existsSync('/tmp/opencode') ? '/tmp/opencode' : tmpdir()
   const workspace = resolve(argValue('--workspace') ?? mkdtempSync(join(workspaceParent, 'dsh-histci-')))
   const { plugins } = JSON.parse(readFileSync(listPath, 'utf8'))
@@ -238,26 +260,6 @@ function check() {
         continue
       }
     }
-    // 安装依赖（一律 --ignore-scripts）：--upstream 只遮蔽 DSH 系列，cordis 等
-    // 独立包仍需本地解析；不装则探针的独立包 import 全部 TS2307、类型级联失真，
-    // 与 discover（软链本地 node_modules）形态不可比。安装失败 = 无法回放，
-    // 与 commit 腐烂同语义判红（提示修剪该条 history）。
-    if (!existsSync(join(repo, 'node_modules'))) {
-      let installed = false
-      const notes = []
-      for (const [bin, args] of installCommand(repo)) {
-        // shell:true：npm/pnpm/yarn 在 Windows 均为垫片脚本，无 shell 直接 ENOENT
-        // （与 probe-corpus 的安装同构）。
-        const result = spawnSync(bin, args, { encoding: 'utf8', timeout: 600_000, cwd: repo, shell: true,
-          env: { ...process.env, npm_config_ignore_scripts: 'true' } })
-        if ((result.status ?? 1) === 0) { installed = true; break }
-        notes.push(`${bin} ${args.join(' ')} -> exit ${result.status}`)
-      }
-      if (!installed) {
-        failures.push(`${name} [install]: ${notes.join('; ').slice(0, 160)} — cannot replay without local resolution for independent packages; prune or fix this history entry`)
-        continue
-      }
-    }
     for (const [index, testCase] of entry.history.entries()) {
       const expect = testCase.expect ?? 'detected'
       if (expect !== 'detected' && expect !== 'routine') {
@@ -272,7 +274,7 @@ function check() {
       }
       if (failures.some(f => f.startsWith(`${label}:`))) { rows.push([label, 'ROT', 'commit missing', '✖']); continue }
       try {
-        const outcome = runCase(repo, testCase.from, testCase.to, testCase.dshFrom, testCase.dshTo)
+        const outcome = runCase(repo, testCase.from, testCase.to, testCase.dshFrom, testCase.dshTo, { reuseNodeModules })
         const ok = expect === 'detected' ? outcome.verdict === 'validated' : outcome.verdict === 'routine'
         rows.push([label, ok ? 'PASS' : outcome.verdict.toUpperCase(),
           `NEW=${outcome.newSurfaces.length} FIXED=${outcome.fixed.length}`, ok ? '✓' : '✖'])

@@ -291,7 +291,7 @@ declare module '@deepseek-ai/cordis' {
     );
     const res = spawnSync(
       process.execPath,
-      [PROBE_HISTORY_PATH, '--check', '--list', listFile, '--workspace', wsDir, '--report', reportFile],
+      [PROBE_HISTORY_PATH, '--check', '--reuse-node-modules', '--list', listFile, '--workspace', wsDir, '--report', reportFile],
       { encoding: 'utf8', env: childEnv, timeout: 120_000 },
     );
     const report = existsSync(reportFile) ? readFileSync(reportFile, 'utf8') : '';

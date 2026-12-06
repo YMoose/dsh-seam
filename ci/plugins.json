@@ -32,14 +32,6 @@
           "note": "merge: 适配 dsh 0.2.1-rc.2 — 0.1→0.2 大版本跨越对锚定面零破坏（P@from 与 P@to 的 10 个失败表面逐字相同，手工核对）"
         },
         {
-          "from": "85a88d0a8926d8bbb10c7b594fcb2250b3250e3c",
-          "to": "05ef8b3dfe3227f74a4e8af234a37189d7d9435c",
-          "dshFrom": "0.2.1-rc.2",
-          "dshTo": "0.2.2-rc.1",
-          "expect": "detected",
-          "note": "merge: 适配 dsh 0.2.2-rc.1 — 源码单独编译直接检出 system-prompt/assemble 签名变更引发的 2 处 TS2345 破坏，适配提交后全部消除（NEW=2, FIXED=0）"
-        },
-        {
           "from": "dd74b3cc7f461e7705e1732f1c3b7c6a05f52a51",
           "to": "b86f2c77ffc243fa9788285f633814f91507ea62",
           "dshFrom": "0.1.0-rc.6",
