@@ -308,7 +308,6 @@ function analyzeUnit(ts, real, nullable, host, options, root, unitFiles, ambient
     pathOf,
     bindingPath,
     hasNullish,
-    nullishKinds,
     isAnyOrUnknown,
     isErrorType,
     literalValue,
@@ -316,6 +315,7 @@ function analyzeUnit(ts, real, nullable, host, options, root, unitFiles, ambient
     isConstDecl,
     inOptionalChain,
     rootDeclarationOf,
+    sourcePropertyTypeOfBinding,
     createNonNullConsumer,
     isCandidate,
     isHookCallee,
@@ -323,11 +323,11 @@ function analyzeUnit(ts, real, nullable, host, options, root, unitFiles, ambient
     EQUALITY,
   } = model;
 
-  /** @param {import('typescript').Node} node N 世界读取位置类型是否含 undefined（未经空值守卫） */
+  /** @param {import('typescript').Node} node N 世界读取位置类型是否含 null 或 undefined（未经完整空值守卫） */
   const unguardedInN = (node) => {
     const t = nChecker.getTypeAtLocation(node);
     if (isAnyOrUnknown(t)) return false;
-    return nullishKinds(t).u;
+    return hasNullish(t);
   };
   const { consumptionNeedsNonNull, aliasNeedsNonNull } = createNonNullConsumer(unguardedInN);
 
@@ -348,13 +348,8 @@ function analyzeUnit(ts, real, nullable, host, options, root, unitFiles, ambient
   /** @param {import('typescript').BindingElement} be */
   function bindingNeedsNonNull(be) {
     if (be.initializer || !ts.isObjectBindingPattern(be.parent)) return false;
-    const key = be.propertyName ?? be.name;
-    if (!ts.isIdentifier(key) && !ts.isStringLiteralLike(key)) return false;
-    const srcType = checker.getTypeAtLocation(be.parent);
-    const prop = checker.getPropertyOfType(srcType, key.text);
-    if (!prop) return false;
-    const pd = checker.getTypeOfSymbol(prop);
-    if (hasNullish(pd) || isAnyOrUnknown(pd)) return false;
+    const pd = sourcePropertyTypeOfBinding(be);
+    if (!pd || hasNullish(pd) || isAnyOrUnknown(pd)) return false;
     if (!ts.isIdentifier(be.name)) return true;
     const owner = rootDeclarationOf(be);
     if (owner && ts.isVariableDeclaration(owner) && owner.type) {
@@ -484,14 +479,19 @@ function analyzeUnit(ts, real, nullable, host, options, root, unitFiles, ambient
 
     if (isCandidate(node) && !isHookCallee(node)) {
       const r = pathOf(node);
-      if (r && !isExtendedByParent(node)) {
+      if (r) {
         let idx = r.steps.length - 1;
         while (idx >= 0 && typeof r.steps[idx] === 'object' && 'narrow' in /** @type {object} */ (r.steps[idx])) idx--;
         const lastNonNarrow = idx >= 0 ? r.steps[idx] : undefined;
         const isRead =
           typeof lastNonNarrow === 'string' &&
           (ts.isPropertyAccessExpression(node) || (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)));
-        record(r, isRead ? readNeedsNonNull(/** @type {import('typescript').PropertyAccessExpression | import('typescript').ElementAccessExpression} */ (node)) : false, node);
+        const nonNull = isRead
+          ? readNeedsNonNull(/** @type {import('typescript').PropertyAccessExpression | import('typescript').ElementAccessExpression} */ (node))
+          : false;
+        if (!isExtendedByParent(node) || nonNull) {
+          record(r, nonNull, node);
+        }
       }
     }
     if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent)) {

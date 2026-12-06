@@ -1810,3 +1810,151 @@ export function applyClient(ctx: Context, ev: SessionEventMap['model/selection']
   assert.match(vDelTools.stderr, /@deepseek-ai\/cordis#Context\.tools.*@ src\/server-aug\.d\.ts:/);
   assert.doesNotMatch(vDelTools.stderr, /@ src\/client-stub\.d\.ts:/);
 });
+
+test('nonNull 完备性：!== undefined 守卫下 T -> T | null 必拦(1) 且 T -> T | undefined 放行(0)；strictNullChecks:false 下链式中间节点与带注解解构变可空必拦(1)', (t) => {
+  // 1. !== undefined 仅防护 undefined：目标变为 string | undefined 放行(0)，变为 string | null 必拦(1)
+  const undefGuardDir = createPluginFixture(t, {
+    upstreams: {
+      '@deepseek-ai/dsh-session': {
+        dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { title: string; }
+declare module '@deepseek-ai/cordis' {
+  interface Context { session: Session; }
+}
+`,
+      },
+    },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) {
+  if (ctx.session.title !== undefined) {
+    console.log(ctx.session.title);
+  }
+}
+`,
+    },
+  });
+  assert.equal(runSeamCli(['scan', '--write', '--root', undefGuardDir]).code, 0);
+
+  const undefAllowed = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { title: string | undefined; }
+declare module '@deepseek-ai/cordis' {
+  interface Context { session: Session; }
+}
+`,
+    },
+  });
+  const rUndefOk = runSeamCli(['verify', '--root', undefGuardDir, '--types-root', undefAllowed]);
+  assert.equal(rUndefOk.code, 0, rUndefOk.stderr + rUndefOk.stdout);
+
+  const nullBreaks = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { title: string | null; }
+declare module '@deepseek-ai/cordis' {
+  interface Context { session: Session; }
+}
+`,
+    },
+  });
+  const rNullFail = runSeamCli(['verify', '--root', undefGuardDir, '--types-root', nullBreaks]);
+  assert.equal(rNullFail.code, 1, rNullFail.stderr + rNullFail.stdout);
+  assert.match(rNullFail.stderr, /非空约束/);
+  assert.match(rNullFail.stderr, /title/);
+
+  // 2. strictNullChecks: false 下链式读取中间节点（.title.trim() / .meta.tag / .items[0]）与带注解解构绑定
+  const baseDts = `import type { Context } from '@deepseek-ai/cordis';
+export interface Session {
+  title: string;
+  meta: { tag: string };
+  items: string[];
+  guardedTitle: string;
+  optTitle: string;
+  annotatedTitle: string;
+  annotatedMeta: { tag: string };
+  nullableAnnotated: string;
+  alreadyNullable: string | undefined;
+}
+declare module '@deepseek-ai/cordis' {
+  interface Context { session: Session; }
+}
+`;
+  const looseDir = createPluginFixture(t, {
+    upstreams: { '@deepseek-ai/dsh-session': { dts: baseDts } },
+    files: {
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'NodeNext',
+          moduleResolution: 'NodeNext',
+          strict: false,
+          strictNullChecks: false,
+        },
+        include: ['src/**/*.ts'],
+      }),
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) {
+  console.log(ctx.session.title.trim());
+  console.log(ctx.session.meta.tag);
+  console.log(ctx.session.items[0]);
+  if (ctx.session.guardedTitle) console.log(ctx.session.guardedTitle.trim());
+  console.log(ctx.session.optTitle?.trim());
+  console.log(ctx.session.alreadyNullable.trim());
+  const { annotatedTitle }: { annotatedTitle: string } = ctx.session;
+  console.log(annotatedTitle);
+  const { annotatedMeta: { tag } }: { annotatedMeta: { tag: string } } = ctx.session;
+  console.log(tag);
+  const { nullableAnnotated }: { nullableAnnotated: string | undefined } = ctx.session;
+  console.log(nullableAnnotated);
+  const { alreadyNullable }: { alreadyNullable: string } = ctx.session;
+  console.log(alreadyNullable);
+}
+`,
+    },
+  });
+  assert.equal(runSeamCli(['scan', '--write', '--root', looseDir]).code, 0);
+
+  // 2a. 仅受保护字段与基线原本就可空的字段保持/变可空 → 绝不误报 (0)
+  const looseCompat = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: baseDts
+        .replace('guardedTitle: string;', 'guardedTitle: string | undefined;')
+        .replace('optTitle: string;', 'optTitle: string | undefined;')
+        .replace('nullableAnnotated: string;', 'nullableAnnotated: string | undefined;'),
+    },
+  });
+  const rLooseCompat = runSeamCli(['verify', '--root', looseDir, '--types-root', looseCompat]);
+  assert.equal(rLooseCompat.code, 0, rLooseCompat.stderr + rLooseCompat.stdout);
+
+  // 2b. 中间节点 title / meta / items 变可空 → 全部必拦 (1) 且精确指向对应行
+  const chainNullable = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: baseDts
+        .replace('title: string;', 'title: string | undefined;')
+        .replace('meta: { tag: string };', 'meta: { tag: string } | undefined;')
+        .replace('items: string[];', 'items: string[] | undefined;'),
+    },
+  });
+  const rChainFail = runSeamCli(['verify', '--root', looseDir, '--types-root', chainNullable]);
+  assert.equal(rChainFail.code, 1, rChainFail.stderr + rChainFail.stdout);
+  assert.match(rChainFail.stderr, /非空约束.*title.*src\/index\.ts:4/);
+  assert.match(rChainFail.stderr, /非空约束.*meta.*src\/index\.ts:5/);
+  assert.match(rChainFail.stderr, /非空约束.*items.*src\/index\.ts:6/);
+
+  // 2c. 带非空显式类型注解的解构绑定（顶层与嵌套）变可空 → 必拦 (1)
+  const destructNullable = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: baseDts
+        .replace('annotatedTitle: string;', 'annotatedTitle: string | undefined;')
+        .replace('annotatedMeta: { tag: string };', 'annotatedMeta: { tag: string } | undefined;'),
+    },
+  });
+  const rDestructFail = runSeamCli(['verify', '--root', looseDir, '--types-root', destructNullable]);
+  assert.equal(rDestructFail.code, 1, rDestructFail.stderr + rDestructFail.stdout);
+  assert.match(rDestructFail.stderr, /非空约束.*annotatedTitle.*src\/index\.ts:10/);
+  assert.match(rDestructFail.stderr, /非空约束.*annotatedMeta.*src\/index\.ts:12/);
+});

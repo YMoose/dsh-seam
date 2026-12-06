@@ -731,6 +731,47 @@ export function createPathModel(api) {
   };
 
   /**
+   * 解析对象解构绑定元素对应上游源属性的实际类型（外层声明带显式类型注解时沿 initializer 逐层求取真实源属性类型）。
+   * @param {import('typescript').BindingElement} be
+   * @returns {import('typescript').Type | undefined}
+   */
+  function sourcePropertyTypeOfBinding(be) {
+    const owner = rootDeclarationOf(be);
+    if (owner && ts.isVariableDeclaration(owner) && owner.type && owner.initializer) {
+      /** @type {import('typescript').BindingElement[]} */
+      const chain = [];
+      /** @type {import('typescript').Node} */
+      let cur = be;
+      while (ts.isBindingElement(cur)) {
+        chain.unshift(cur);
+        cur = cur.parent.parent;
+      }
+      let curType = checker.getTypeAtLocation(owner.initializer);
+      for (const step of chain) {
+        const nonNull = checker.getNonNullableType(curType);
+        if (ts.isObjectBindingPattern(step.parent)) {
+          const key = step.propertyName ?? step.name;
+          if (!ts.isIdentifier(key) && !ts.isStringLiteralLike(key)) return undefined;
+          const prop = checker.getPropertyOfType(nonNull, key.text);
+          if (!prop) return undefined;
+          curType = checker.getTypeOfSymbol(prop);
+        } else {
+          const idx = checker.getIndexTypeOfType(nonNull, ts.IndexKind.Number);
+          if (!idx) return undefined;
+          curType = idx;
+        }
+      }
+      return curType;
+    }
+    if (!ts.isObjectBindingPattern(be.parent)) return undefined;
+    const key = be.propertyName ?? be.name;
+    if (!ts.isIdentifier(key) && !ts.isStringLiteralLike(key)) return undefined;
+    const srcType = checker.getTypeAtLocation(be.parent);
+    const prop = checker.getPropertyOfType(checker.getNonNullableType(srcType), key.text);
+    return prop ? checker.getTypeOfSymbol(prop) : undefined;
+  }
+
+  /**
    * 构造通用的非空消费检查器，支持在扫描期（用 N 世界检查 `nullishKinds.u`）或验证期（用目标 checker 检查 `hasNullish`）复用。
    * @param {(node: import('typescript').Node) => boolean} isUnguarded
    */
@@ -922,6 +963,7 @@ export function createPathModel(api) {
     isConstDecl,
     inOptionalChain,
     rootDeclarationOf,
+    sourcePropertyTypeOfBinding,
     createNonNullConsumer,
     isCandidate,
     isHookCallee,

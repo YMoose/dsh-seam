@@ -160,9 +160,9 @@ function checkNonNullBaseline(ts, model, root, codeFiles, nonNullKeys, effective
     isConstDecl,
     inOptionalChain,
     rootDeclarationOf,
+    sourcePropertyTypeOfBinding,
     createNonNullConsumer,
     isHookCallee,
-    isExtendedByParent,
   } = model;
 
   /** @param {import('typescript').Node} node */
@@ -214,7 +214,6 @@ function checkNonNullBaseline(ts, model, root, codeFiles, nonNullKeys, effective
       if (
         (ts.isPropertyAccessExpression(node) || (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression))) &&
         !isHookCallee(node) &&
-        !isExtendedByParent(node) &&
         !inOptionalChain(node)
       ) {
         const r = pathOf(node);
@@ -227,21 +226,29 @@ function checkNonNullBaseline(ts, model, root, codeFiles, nonNullKeys, effective
       if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent) && !node.initializer) {
         const r = bindingPath(node);
         if (r && r.steps.length > 0 && nonNullKeys.has(fieldPathKey(r.anchor, r.steps))) {
-          if (!ts.isIdentifier(node.name)) {
-            const t = checker.getTypeAtLocation(node.name);
-            if (!isAnyOrUnknown(t) && !isErrorType(t) && hasNullish(t) && !effectiveStrictNullChecks) {
-              record(r.anchor, r.steps, t, sf, node);
-            }
-          } else {
-            const t = checker.getTypeAtLocation(node.name);
-            if (!isAnyOrUnknown(t) && !isErrorType(t) && hasNullish(t)) {
-              const owner = rootDeclarationOf(node);
-              const annotated = !!(owner && ts.isVariableDeclaration(owner) && owner.type);
-              if (!annotated) {
-                const mutable = !!(owner && ts.isVariableDeclaration(owner) && !isConstDecl(owner));
-                if (mutable || aliasNeedsNonNull(node.name, new Set())) {
-                  record(r.anchor, r.steps, t, sf, node);
+          const owner = rootDeclarationOf(node);
+          const annotated = !!(owner && ts.isVariableDeclaration(owner) && owner.type);
+          const srcType = annotated ? sourcePropertyTypeOfBinding(node) : checker.getTypeAtLocation(node.name);
+          if (srcType && !isAnyOrUnknown(srcType) && !isErrorType(srcType) && hasNullish(srcType)) {
+            if (annotated) {
+              if (!effectiveStrictNullChecks) {
+                if (!ts.isIdentifier(node.name)) {
+                  record(r.anchor, r.steps, srcType, sf, node);
+                } else {
+                  const annType = checker.getTypeAtLocation(node.name);
+                  if (!hasNullish(annType) && !isAnyOrUnknown(annType)) {
+                    record(r.anchor, r.steps, srcType, sf, node);
+                  }
                 }
+              }
+            } else if (!ts.isIdentifier(node.name)) {
+              if (!effectiveStrictNullChecks) {
+                record(r.anchor, r.steps, srcType, sf, node);
+              }
+            } else {
+              const mutable = !!(owner && ts.isVariableDeclaration(owner) && !isConstDecl(owner));
+              if (mutable || aliasNeedsNonNull(node.name, new Set())) {
+                record(r.anchor, r.steps, srcType, sf, node);
               }
             }
           }

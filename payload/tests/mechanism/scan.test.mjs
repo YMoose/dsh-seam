@@ -155,6 +155,7 @@ export interface Bag {
   nullishCoalesced: string;
   undefChecked: string;
   nullOnlyChecked: string;
+  bothNullishChecked: string;
   aliasGuarded: string;
   aliasUnguarded: string;
   destructDefault: string;
@@ -180,6 +181,7 @@ export function use(b: Bag) {
   console.log(c);
   if (b.undefChecked !== undefined) console.log(b.undefChecked);
   if (b.nullOnlyChecked !== null) console.log(b.nullOnlyChecked);
+  if (b.bothNullishChecked != null) console.log(b.bothNullishChecked);
 
   const a1 = b.aliasGuarded;
   const a2 = a1;
@@ -232,8 +234,9 @@ export function use(b: Bag) {
   assert.equal(isNonNull('unguarded'), true);
   assert.equal(isNonNull('ifGuarded'), false);
   assert.equal(isNonNull('nullishCoalesced'), false);
-  assert.equal(isNonNull('undefChecked'), false);
+  assert.equal(isNonNull('undefChecked'), true, '!== undefined 不防护 null');
   assert.equal(isNonNull('nullOnlyChecked'), true, '!== null 不防护 undefined');
+  assert.equal(isNonNull('bothNullishChecked'), false, '!= null 同时防护 null 与 undefined');
   assert.equal(isNonNull('aliasGuarded'), false);
   assert.equal(isNonNull('aliasUnguarded'), true);
   assert.equal(isNonNull('destructDefault'), false);
