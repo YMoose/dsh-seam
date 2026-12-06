@@ -891,3 +891,112 @@ export function apply(ctx: Context) {
   assert.equal(rZebra.code, 2, rZebra.stderr + rZebra.stdout);
   assert.match(rZebra.stderr, /传递依赖 @deepseek-ai\/dsh-zebra 在 npm registry 中不存在/);
 });
+
+test('装配层 dsh.bundle.patch（6B）：合法字符串/数组/空数组(0)、格式非法(1)、缺失文件/目录(1)、路径或符号链接越界(1)', (t) => {
+  // 1. 合法单文件字符串
+  const okSingle = createPluginFixture(t, {
+    manifest: { name: 'bundle-ok-single', version: '1.0.0', dsh: { bundle: { patch: './cordis.patch.yml' } } },
+    withCordis: false,
+    upstreams: {},
+    files: { 'cordis.patch.yml': '- insert:\n    - id: demo\n' },
+  });
+  const rSingle = runSeamCli(['verify', '--root', okSingle]);
+  assert.equal(rSingle.code, 0, rSingle.stderr + rSingle.stdout);
+  assert.match(rSingle.stdout, /bundle\.patch\(1\)/);
+
+  // 2. 合法有序文件列表与空数组
+  const okArray = createPluginFixture(t, {
+    manifest: { name: 'bundle-ok-array', version: '1.0.0', dsh: { bundle: { patch: ['./a.patch.yml', 'patches/b.patch.yml'] } } },
+    withCordis: false,
+    upstreams: {},
+    files: { 'a.patch.yml': '[]\n', 'patches/b.patch.yml': '[]\n' },
+  });
+  const rArray = runSeamCli(['verify', '--root', okArray]);
+  assert.equal(rArray.code, 0, rArray.stderr + rArray.stdout);
+  assert.match(rArray.stdout, /bundle\.patch\(2\)/);
+
+  const okEmpty = createPluginFixture(t, {
+    manifest: { name: 'bundle-ok-empty', version: '1.0.0', dsh: { bundle: { patch: [] } } },
+    withCordis: false,
+    upstreams: {},
+  });
+  assert.equal(runSeamCli(['verify', '--root', okEmpty]).code, 0);
+
+  // 3. 字段格式非法（非字符串/非数组、空字符串、含空元素数组）→ exit 1
+  for (const badPatch of [123, '', '   ', ['./a.yml', ''], ['./a.yml', 42]]) {
+    const dir = createPluginFixture(t, {
+      manifest: { name: 'bundle-bad-type', version: '1.0.0', dsh: { bundle: { patch: badPatch } } },
+      withCordis: false,
+      upstreams: {},
+      files: { 'a.yml': '[]\n' },
+    });
+    const r = runSeamCli(['verify', '--root', dir]);
+    assert.equal(r.code, 1, `expected exit 1 for ${JSON.stringify(badPatch)}: ${r.stdout}\n${r.stderr}`);
+    assert.match(r.stderr, /装配层\/bundle\.patch/);
+  }
+
+  // 4. 补丁文件不存在或指向目录 → exit 1
+  const missingDir = createPluginFixture(t, {
+    manifest: { name: 'bundle-missing', version: '1.0.0', dsh: { bundle: { patch: './missing.patch.yml' } } },
+    withCordis: false,
+    upstreams: {},
+  });
+  const rMissing = runSeamCli(['verify', '--root', missingDir]);
+  assert.equal(rMissing.code, 1, rMissing.stderr + rMissing.stdout);
+  assert.match(rMissing.stderr, /装配层\/bundle\.patch/);
+  assert.match(rMissing.stderr, /不存在/);
+
+  const dirTarget = createPluginFixture(t, {
+    manifest: { name: 'bundle-dir-target', version: '1.0.0', dsh: { bundle: { patch: './patches' } } },
+    withCordis: false,
+    upstreams: {},
+    files: { 'patches/keep.yml': '[]\n' },
+  });
+  const rDirTarget = runSeamCli(['verify', '--root', dirTarget]);
+  assert.equal(rDirTarget.code, 1, rDirTarget.stderr + rDirTarget.stdout);
+  assert.match(rDirTarget.stderr, /装配层\/bundle\.patch/);
+
+  // 5. 相对路径越出插件包根目录或绝对路径 → exit 1
+  const escapeDir = createPluginFixture(t, {
+    manifest: { name: 'bundle-escape', version: '1.0.0', dsh: { bundle: { patch: '../outside.patch.yml' } } },
+    withCordis: false,
+    upstreams: {},
+  });
+  const rEscape = runSeamCli(['verify', '--root', escapeDir]);
+  assert.equal(rEscape.code, 1, rEscape.stderr + rEscape.stdout);
+  assert.match(rEscape.stderr, /装配层\/bundle\.patch/);
+  assert.match(rEscape.stderr, /越出插件包根目录/);
+
+  const absDir = createPluginFixture(t, {
+    manifest: { name: 'bundle-abs', version: '1.0.0', dsh: { bundle: { patch: join(tmpdir(), 'abs.patch.yml') } } },
+    withCordis: false,
+    upstreams: {},
+  });
+  const rAbs = runSeamCli(['verify', '--root', absDir]);
+  assert.equal(rAbs.code, 1, rAbs.stderr + rAbs.stdout);
+  assert.match(rAbs.stderr, /装配层\/bundle\.patch/);
+
+  // 6. 符号链接指向插件包外部 → exit 1（非 Windows 无权限环境）
+  const outsideWork = mkdtempSync(join(tmpdir(), 'dsh-seam-outside-patch-'));
+  t.after(() => rmSync(outsideWork, { recursive: true, force: true }));
+  const outsideFile = join(outsideWork, 'outside.patch.yml');
+  writeFileSync(outsideFile, '[]\n');
+  const linkPkg = createPluginFixture(t, {
+    manifest: { name: 'bundle-symlink-escape', version: '1.0.0', dsh: { bundle: { patch: './link.patch.yml' } } },
+    withCordis: false,
+    upstreams: {},
+  });
+  let linked = false;
+  try {
+    symlinkSync(outsideFile, join(linkPkg, 'link.patch.yml'));
+    linked = true;
+  } catch {
+    // Windows 未开开发者模式时可能无文件软链权限
+  }
+  if (linked) {
+    const rLink = runSeamCli(['verify', '--root', linkPkg]);
+    assert.equal(rLink.code, 1, rLink.stderr + rLink.stdout);
+    assert.match(rLink.stderr, /装配层\/bundle\.patch/);
+    assert.match(rLink.stderr, /越出插件包根目录/);
+  }
+});

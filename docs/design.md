@@ -175,7 +175,8 @@ digraph ConclusionSpace {
    - 离线静态核对（默认 `verify` 随 `tsc` 编译层一并执行，不触发网络请求）：
       - `@deepseek-ai/dsh-*` 依赖组：离线模式下核对本地 `node_modules` 已安装版本及插件 `package.json` 精确声明中的全部 `@deepseek-ai/dsh` 与 `@deepseek-ai/dsh-*` 版本号是否同版对齐，无跨版本混装与多版本嵌套副本；
       - 目标宿主版本：校验 `engines.dsh` SemVer 范围语法合法性，并在离线模式下以本地宿主版本（未单独安装 `@deepseek-ai/dsh` 主包时取同版对齐后的 `@deepseek-ai/dsh-*` 版本）核对准入范围；跨版本预演（`--upstream` / `--types-root`）下目标版本超出当前 `engines.dsh` 区间时仅终端提示升级需同步调整 `engines.dsh`，不作阻断；
-      - `package.json#dsh.client.inject` 字段格式合法性校验。因 DSH 前端加载器将 `package.json` 中 `dsh.client.inject` 视作提示性加载排序声明、运行时遇到缺项会跳过，目标版本或 registry 中未找到时仅在终端输出提示，不作阻断。
+      - `package.json#dsh.client.inject` 字段格式合法性校验。因 DSH 前端加载器将 `package.json` 中 `dsh.client.inject` 视作提示性加载排序声明、运行时遇到缺项会跳过，目标版本或 registry 中未找到时仅在终端输出提示，不作阻断；
+      - `package.json#dsh.bundle.patch` 字段格式与包内补丁文件存在性校验：核对字段必须为非空字符串或元素均为非空字符串的数组（相对路径不得越出插件包根目录），且指向的补丁文件在包内实际存在（不解析补丁文件内部的 YAML / `!!js` 语法，也不模拟宿主 profile 合并）。
    - 联网存在性探测（`verify --upstream` 显式触发）：
       - 宿主注入模块存在性探测：向 npm 包仓库（npm registry）查询 `package.json#dsh.client.inject` 引用包是否存在——其中 `@deepseek-ai/dsh-*` 按目标宿主版本查询，其余外部包按根包名查询（带子路径的说明符均先提取根包名），本地相对/绝对路径输出提示并跳过 registry 探测。
 
@@ -201,7 +202,7 @@ digraph ConclusionSpace {
 
    上述 `exit 0 / 1 / 2` 三值退出码契约适用于 `dsh-seam` 自身 CLI 命令（`scan` / `verify` / `sync`）：
    - `不兼容 / 契约违约`（`exit 1`）：任一已执行层检出不兼容即阻断：
-      - 装配层：`@deepseek-ai/dsh-*` 依赖组同版对齐失配、`engines.dsh` 语法非法或离线准入失配、`package.json#dsh.client.inject` 字段格式非法，或 `verify --upstream` 目标版本缺失插件静态耦合面直接引用的 `@deepseek-ai/dsh-*` 子包；
+      - 装配层：`@deepseek-ai/dsh-*` 依赖组同版对齐失配、`engines.dsh` 语法非法或离线准入失配、`package.json#dsh.client.inject` 字段格式非法、`package.json#dsh.bundle.patch` 字段格式非法/路径越界/补丁文件缺失，或 `verify --upstream` 目标版本缺失插件静态耦合面直接引用的 `@deepseek-ai/dsh-*` 子包；
       - `tsc` 编译层：单独编译出现类型错误（不含 `Context` 未声明属性）、参照基线标记为未受空值保护的直接读取字段在目标版本变为可空、包内独立 `.d.ts` 引用断裂或声明合并冲突，或 `coupling.json` 耦合面快照发生漂移；
       - Cordis 运行层：`scan --check --implicit` 检出未覆盖的隐含依赖或已失效的测试条目。
    - `兼容`（`exit 0`）：当前模式承诺覆盖的闭合检查子集全部通过且具备非空正向证据（不担保子集之外的运行期或宿主启动风险），同时在终端披露静态层按职责边界不作阻断的接触面与提示：

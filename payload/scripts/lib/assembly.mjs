@@ -9,9 +9,10 @@
 //      - 离线模式以目标宿主版本（未装主包时取对齐后的 dsh-* 版本）比对，失配判 exit 1；
 //      - 跨版本预演（--upstream / --types-root）超出当前 engines.dsh 区间时仅给 ! 提示，不阻断。
 //   4. package.json#dsh.client.inject 字段格式校验（离线/跨版本非法均 exit 1）与按目标版本探测存在性（仅 --upstream；@deepseek-ai/dsh-* 按目标宿主版本查，其余外部包按根包名查，本地路径跳过，未找到仅给 ! 提示不阻断）。
+//   5. package.json#dsh.bundle.patch 字段格式（非空字符串或元素均为非空字符串的数组）、包内相对路径不越界与文件存在性校验（非法/缺失判 exit 1）。
 
 import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { findPackageDir, isDshPackage, readPackageManifest, readPackageVersion } from './env.mjs';
 import { UnverifiedError } from './errors.mjs';
 import { localNodeModulesDirs, toPosix } from './locate.mjs';
@@ -23,8 +24,8 @@ const SCOPE = '@deepseek-ai';
 const EXACT_VERSION_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
 /**
- * @typedef {{ category: 'lockstep' | 'engines' | 'client-inject', message: string }} AssemblyViolation
- * @typedef {{ violations: AssemblyViolation[], notices: string[], alignedVersion: string | null, checkedLockstep: number, checkedEngines: boolean, checkedClientInject: number }} AssemblyResult
+ * @typedef {{ category: 'lockstep' | 'engines' | 'client-inject' | 'bundle-patch', message: string }} AssemblyViolation
+ * @typedef {{ violations: AssemblyViolation[], notices: string[], alignedVersion: string | null, checkedLockstep: number, checkedEngines: boolean, checkedClientInject: number, checkedBundlePatch: number }} AssemblyResult
  */
 
 /**
@@ -430,6 +431,119 @@ export async function checkClientInject(manifest, probeRegistry, targetHostVersi
   return { violations, notices, count: validEntries.length };
 }
 
+/** @param {string} child @param {string} parent */
+function isWithin(child, parent) {
+  const a = process.platform === 'win32' ? resolve(parent).toLowerCase() : resolve(parent);
+  const b = process.platform === 'win32' ? resolve(child).toLowerCase() : resolve(child);
+  const rel = relative(a, b);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+/**
+ * 校验 `package.json#dsh.bundle.patch` 字段格式（非空字符串或元素均为非空字符串的数组）、
+ * 包内相对路径不越出插件包根目录且指向的补丁文件实际存在（不解析 YAML / `!!js` 内容）。
+ * @param {string} root
+ * @param {import('./package-json.mjs').Manifest} manifest
+ * @returns {{ violations: AssemblyViolation[], notices: string[], count: number }}
+ */
+export function checkBundlePatch(root, manifest) {
+  const dsh = manifest.dsh;
+  if (!dsh || typeof dsh !== 'object' || Array.isArray(dsh)) {
+    return { violations: [], notices: [], count: 0 };
+  }
+  const bundle = /** @type {Record<string, unknown>} */ (dsh).bundle;
+  if (!bundle || typeof bundle !== 'object' || Array.isArray(bundle) || !Object.hasOwn(bundle, 'patch')) {
+    return { violations: [], notices: [], count: 0 };
+  }
+  const rawPatch = /** @type {Record<string, unknown>} */ (bundle).patch;
+  /** @type {AssemblyViolation[]} */
+  const violations = [];
+  /** @type {{ raw: string, label: string }[]} */
+  const entries = [];
+
+  if (typeof rawPatch === 'string') {
+    if (rawPatch.trim() === '') {
+      violations.push({
+        category: 'bundle-patch',
+        message: `package.json#dsh.bundle.patch 必须是非空字符串或元素均为非空字符串的数组，实际为 ${JSON.stringify(rawPatch)}`,
+      });
+      return { violations, notices: [], count: 1 };
+    }
+    entries.push({ raw: rawPatch.trim(), label: 'package.json#dsh.bundle.patch' });
+  } else if (Array.isArray(rawPatch)) {
+    for (let i = 0; i < rawPatch.length; i++) {
+      const item = rawPatch[i];
+      if (typeof item !== 'string' || item.trim() === '') {
+        violations.push({
+          category: 'bundle-patch',
+          message: `package.json#dsh.bundle.patch[${i}] 必须是非空字符串，实际为 ${JSON.stringify(item)}`,
+        });
+        continue;
+      }
+      entries.push({ raw: item.trim(), label: `package.json#dsh.bundle.patch[${i}]` });
+    }
+  } else {
+    violations.push({
+      category: 'bundle-patch',
+      message: `package.json#dsh.bundle.patch 必须是非空字符串或元素均为非空字符串的数组，实际为 ${JSON.stringify(rawPatch)}`,
+    });
+    return { violations, notices: [], count: 1 };
+  }
+
+  const rootAbs = resolve(root);
+  const rootReal = safeRealpath(rootAbs);
+  for (const entry of entries) {
+    if (isAbsolute(entry.raw) || /^[A-Za-z]:[\\/]/.test(entry.raw)) {
+      violations.push({
+        category: 'bundle-patch',
+        message: `${entry.label} 必须为插件包内相对路径，不能使用绝对路径：${entry.raw}`,
+      });
+      continue;
+    }
+    const abs = resolve(rootAbs, entry.raw);
+    if (!isWithin(abs, rootAbs)) {
+      violations.push({
+        category: 'bundle-patch',
+        message: `${entry.label} 路径越出插件包根目录：${entry.raw}`,
+      });
+      continue;
+    }
+    if (!existsSync(abs)) {
+      violations.push({
+        category: 'bundle-patch',
+        message: `${entry.label} 指向的补丁文件不存在：${entry.raw}`,
+      });
+      continue;
+    }
+    let st;
+    try {
+      st = statSync(abs);
+    } catch {
+      violations.push({
+        category: 'bundle-patch',
+        message: `${entry.label} 指向的补丁文件无法读取：${entry.raw}`,
+      });
+      continue;
+    }
+    if (!st.isFile()) {
+      violations.push({
+        category: 'bundle-patch',
+        message: `${entry.label} 指向的路径不是文件：${entry.raw}`,
+      });
+      continue;
+    }
+    const real = safeRealpath(abs);
+    if (!isWithin(real, rootReal)) {
+      violations.push({
+        category: 'bundle-patch',
+        message: `${entry.label} 符号链接越出插件包根目录：${entry.raw}`,
+      });
+    }
+  }
+
+  return { violations, notices: [], count: entries.length };
+}
+
 /**
  * 执行装配层全部检查。
  * @param {{ root: string, manifest: import('./package-json.mjs').Manifest, env: import('./env.mjs').Environment }} opts
@@ -444,14 +558,16 @@ export async function runAssemblyChecks(opts) {
     hasLockstepViolation: lockstep.violations.length > 0,
   });
   const clientInject = await checkClientInject(manifest, env.mode === 'upstream', env.hostVersion);
+  const bundlePatch = checkBundlePatch(root, manifest);
 
   return {
-    violations: [...lockstep.violations, ...engines.violations, ...clientInject.violations],
-    notices: [...lockstep.notices, ...engines.notices, ...clientInject.notices],
+    violations: [...lockstep.violations, ...engines.violations, ...clientInject.violations, ...bundlePatch.violations],
+    notices: [...lockstep.notices, ...engines.notices, ...clientInject.notices, ...bundlePatch.notices],
     alignedVersion: targetHostVersion,
     checkedLockstep: lockstep.count,
     checkedEngines: engines.checked,
     checkedClientInject: clientInject.count,
+    checkedBundlePatch: bundlePatch.count,
   };
 }
 

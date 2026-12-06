@@ -45,6 +45,8 @@ function assemblyTag(category) {
       return '装配层/engines.dsh';
     case 'client-inject':
       return '装配层/client.inject';
+    case 'bundle-patch':
+      return '装配层/bundle.patch';
   }
 }
 
@@ -272,6 +274,7 @@ export async function runVerifyOnTarget(target, opts) {
     if (assembly.checkedLockstep > 0) assemblyParts.push(`lockstep ${assembly.alignedVersion ?? 'aligned'}`);
     if (assembly.checkedEngines) assemblyParts.push('engines.dsh');
     if (assembly.checkedClientInject > 0) assemblyParts.push(`client.inject(${assembly.checkedClientInject})`);
+    if (assembly.checkedBundlePatch > 0) assemblyParts.push(`bundle.patch(${assembly.checkedBundlePatch})`);
     if (assemblyParts.length > 0) {
       log.ok(`装配层检查通过（${assemblyParts.join('、')}）`);
     }
