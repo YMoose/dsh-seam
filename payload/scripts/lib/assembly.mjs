@@ -1,9 +1,9 @@
 // 装配层检查（docs/problem-scope.md §2.1 / docs/design.md §2.3.1–§2.3.2）：
-//   1. 环境同步性前置检查（exit 2）：
-//      - 离线模式：本地 node_modules 中已安装的 @deepseek-ai/dsh-* 不满足 package.json 声明 → exit 2（提示更新本地依赖）；
+//   1. 环境同步性与依赖树对齐前置检查（exit 2）：
+//      - 离线模式：本地 node_modules 中已安装的 @deepseek-ai/dsh-* 不满足 package.json 声明，或本地 node_modules（含嵌套副本与父级 workspace）实际混装多个版本 → exit 2（本地依赖环境未对齐）；
 //      - --types-root 模式：外部传入的 types-root 目录内部版本混装 → exit 2（外部目标环境未对齐）。
-//   2. @deepseek-ai/dsh-* 依赖组严格同版对齐（2A，exit 1）：
-//      - 忽略 +build 元数据，禁 package.json 精确声明冲突、依赖树跨版本混装与多版本嵌套副本。
+//   2. package.json 中 @deepseek-ai/dsh-* 依赖声明同版对齐（2A / 8A，exit 1）：
+//      - 忽略 +build 元数据，禁 package.json 自身精确声明冲突及精确声明与同包范围声明冲突。
 //   3. engines.dsh SemVer 准入范围校验：
 //      - 语法非法一律 exit 1；
 //      - 离线模式以目标宿主版本（未装主包时取对齐后的 dsh-* 版本）比对，失配判 exit 1；
@@ -217,60 +217,96 @@ export function checkLockstep(root, manifest, env) {
     return { violations: [], notices: [], alignedVersion: [...byVersion.keys()][0] ?? null, count: entries.length };
   }
 
-  // 离线本地模式：
-  // 1) 先检查 package.json 自身精确声明是否自相矛盾（冲突 → 2A exit 1）
+  // 离线本地模式（8A 统一归因）：
+  // 1) 先校验插件 package.json 自身声明是否自相矛盾（精确声明互相冲突，或精确声明与同包范围声明不兼容 → exit 1）
   /** @type {{ name: string, version: string, normalized: string | null, where: string }[]} */
   const exactDecls = [];
+  /** @type {{ name: string, spec: string, where: string }[]} */
+  const rangeDecls = [];
   for (const field of DEP_FIELDS) {
     for (const [name, spec] of Object.entries(depField(manifest, field))) {
       if (!isDshPackage(name)) continue;
       const trimmed = spec.trim();
-      if (!EXACT_VERSION_RE.test(trimmed)) continue;
-      exactDecls.push({
-        name,
-        version: trimmed,
-        normalized: normalizeLockstepVersion(trimmed),
-        where: `package.json#${field}`,
-      });
+      if (EXACT_VERSION_RE.test(trimmed)) {
+        exactDecls.push({
+          name,
+          version: trimmed,
+          normalized: normalizeLockstepVersion(trimmed),
+          where: `package.json#${field}`,
+        });
+      } else if (isValidRange(trimmed)) {
+        rangeDecls.push({ name, spec: trimmed, where: `package.json#${field}` });
+      }
     }
-  }
-  const declGroups = groupByVersion(exactDecls);
-  if (declGroups.byVersion.size <= 1) {
-    // 2) package.json 自身无精确声明冲突时，先校验本地 node_modules 是否跟上了 package.json（不同步 → exit 2 提示重装）
-    assertLocalNodeModulesSynced(root, manifest);
-  }
-
-  // 3) 综合核对本地可见依赖树（含嵌套副本）与 package.json 精确声明的 2A 严格同版对齐（混装 → exit 1）
-  /** @type {{ name: string, version: string, normalized: string | null, where: string }[]} */
-  const entries = [];
-  for (const nm of localNodeModulesDirs(root)) {
-    scanNodeModulesForDsh(nm, root, entries, visitedNms);
-  }
-  entries.push(...exactDecls);
-
-  if (entries.length === 0) {
-    return { violations: [], notices: [], alignedVersion: null, count: 0 };
   }
 
   /** @type {AssemblyViolation[]} */
   const violations = [];
-  const { unparseable, byVersion, versionsByPkg } = groupByVersion(entries);
-  for (const u of unparseable) {
+  const declGroups = groupByVersion(exactDecls);
+  for (const u of declGroups.unparseable) {
     violations.push({
       category: 'lockstep',
       message: `${u.name} 的版本号无法按 SemVer 解析：${u.version}（${u.where}）`,
     });
   }
-  if (byVersion.size > 1) {
+  if (declGroups.byVersion.size > 1) {
     violations.push({
       category: 'lockstep',
-      message: `@deepseek-ai/dsh-* 依赖组版本未同版对齐（检测到 ${byVersion.size} 个不同版本）：\n${formatVersionGroups(byVersion, versionsByPkg)}`,
+      message: `package.json 中 @deepseek-ai/dsh-* 精确声明版本未同版对齐（检测到 ${declGroups.byVersion.size} 个不同版本）：\n${formatVersionGroups(declGroups.byVersion, declGroups.versionsByPkg)}`,
     });
-    return { violations, notices: [], alignedVersion: null, count: entries.length };
+  }
+  const exactVer = declGroups.byVersion.size === 1 ? [...declGroups.byVersion.keys()][0] : null;
+  if (exactVer !== null) {
+    for (const r of rangeDecls) {
+      if (!satisfies(exactVer, r.spec)) {
+        violations.push({
+          category: 'lockstep',
+          message: `package.json 中 ${r.name}（${r.where}）声明的版本范围 ${r.spec} 与精确声明版本 ${exactVer} 冲突`,
+        });
+      }
+    }
+  }
+  if (violations.length > 0) {
+    return { violations, notices: [], alignedVersion: null, count: exactDecls.length + rangeDecls.length };
   }
 
-  const alignedVersion = byVersion.size === 1 ? [...byVersion.keys()][0] : null;
-  return { violations, notices: [], alignedVersion, count: entries.length };
+  // 2) package.json 自身无冲突时，校验本地 node_modules 是否跟上了 package.json（不同步 → exit 2 提示重装）
+  assertLocalNodeModulesSynced(root, manifest);
+
+  // 3) 校验本地可见依赖树（含嵌套副本与父级 workspace 提升目录）同版对齐（混装归因本地依赖环境未对齐 → exit 2）
+  /** @type {{ name: string, version: string, normalized: string | null, where: string }[]} */
+  const nmEntries = [];
+  for (const nm of localNodeModulesDirs(root)) {
+    scanNodeModulesForDsh(nm, root, nmEntries, visitedNms);
+  }
+  if (nmEntries.length === 0 && exactDecls.length === 0) {
+    return { violations: [], notices: [], alignedVersion: null, count: 0 };
+  }
+
+  let nmVer = null;
+  if (nmEntries.length > 0) {
+    const nmGroups = groupByVersion(nmEntries);
+    if (nmGroups.unparseable.length > 0) {
+      const detail = nmGroups.unparseable.map((u) => `${u.name}@${u.version}（${u.where}）`).join(', ');
+      throw new UnverifiedError(`本地 node_modules 中包含无法按 SemVer 解析的 @deepseek-ai/dsh-* 版本：${detail}`);
+    }
+    if (nmGroups.byVersion.size > 1) {
+      throw new UnverifiedError(
+        `本地 node_modules 中的 @deepseek-ai/dsh-* 未同版对齐（检测到 ${nmGroups.byVersion.size} 个不同版本）：\n${formatVersionGroups(nmGroups.byVersion, nmGroups.versionsByPkg)}`,
+        { hint: '本地依赖树存在跨版本混装或多版本嵌套副本，请对齐锁文件并重新执行 npm install / pnpm install 后再验证' },
+      );
+    }
+    nmVer = nmGroups.byVersion.size === 1 ? [...nmGroups.byVersion.keys()][0] : null;
+    if (exactVer !== null && nmVer !== null && exactVer !== nmVer) {
+      throw new UnverifiedError(
+        `本地 node_modules 已安装的 @deepseek-ai/dsh-* 版本（${nmVer}）与 package.json 精确声明版本（${exactVer}）不一致`,
+        { hint: '请重新执行 npm install / pnpm install 对齐本地依赖树后再验证' },
+      );
+    }
+  }
+
+  const alignedVersion = nmVer ?? exactVer;
+  return { violations: [], notices: [], alignedVersion, count: nmEntries.length + exactDecls.length };
 }
 
 /**

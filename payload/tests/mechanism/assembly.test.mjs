@@ -23,7 +23,7 @@ import {
   writeFakeUpstream,
 } from './helpers.mjs';
 
-test('装配层 2A / 2-1A：同版(+build 忽略)通过(0)、依赖树混装(1)、嵌套副本(1)、package.json 自相矛盾(1)、node_modules 与 package.json 不同步(2)、外部 types-root 混装(2)', (t) => {
+test('装配层 2A / 2-1A / 8A：同版(+build 忽略)通过(0)、package.json 自相矛盾(1)、本地依赖树混装与嵌套副本(2)、node_modules 不同步(2)、外部 types-root 混装(2)', (t) => {
   // 1. 同版对齐（含 +build 元数据忽略、SemVer range 不冲突）→ 0
   const okDir = createPluginFixture(t, {
     manifest: {
@@ -51,7 +51,7 @@ export function apply(ctx: Context) { void ctx.sessions.get('1'); }
   assert.equal(ok.code, 0, ok.stderr + ok.stdout);
   assert.match(ok.stdout, /lockstep 0\.2\.2-rc\.5/);
 
-  // 2. node_modules 中两个 @deepseek-ai/dsh-* 均满足范围 ^0.2.2-rc.3，但实际混装不同版本 → 1
+  // 2. 8A：package.json 本身无冲突（^0.2.2-rc.3），但本地 node_modules 实际混装不同版本 → 归因环境未对齐判 exit 2
   const mixDir = createPluginFixture(t, {
     manifest: {
       name: 'lockstep-mix',
@@ -75,10 +75,10 @@ export function apply(ctx: Context) { void ctx.sessions.get('1'); }
     },
   });
   const failMix = runSeamCli(['verify', '--root', mixDir]);
-  assert.equal(failMix.code, 1, failMix.stderr + failMix.stdout);
-  assert.match(failMix.stderr, /装配层\/lockstep/);
+  assert.equal(failMix.code, 2, failMix.stderr + failMix.stdout);
+  assert.match(failMix.stderr, /未能完成验证.*本地 node_modules/);
 
-  // 3. 嵌套 node_modules 中存在同一 dsh-* 包的另一版本副本 → 1
+  // 3. 8A：嵌套 node_modules 中存在同一 dsh-* 包的另一版本副本 → 归因环境未对齐判 exit 2
   const nestedDir = createPluginFixture(t, {
     upstreams: {
       '@deepseek-ai/dsh-session': { version: '0.2.2-rc.5', dts: DEFAULT_SESSION_DTS },
@@ -95,11 +95,11 @@ export function apply(ctx: Context) { void ctx.sessions.get('1'); }
     dts: DEFAULT_SESSION_DTS,
   });
   const failNested = runSeamCli(['verify', '--root', nestedDir]);
-  assert.equal(failNested.code, 1, failNested.stderr + failNested.stdout);
-  assert.match(failNested.stderr, /装配层\/lockstep/);
+  assert.equal(failNested.code, 2, failNested.stderr + failNested.stdout);
+  assert.match(failNested.stderr, /未能完成验证.*本地 node_modules/);
   assert.match(failNested.stderr, /多版本并存/);
 
-  // 4. package.json 自身精确声明自相矛盾 → 1
+  // 4. package.json 自身声明自相矛盾（精确声明互相冲突，或精确声明与另一条范围声明不兼容）→ 仍判 exit 1
   const selfConflictDir = createPluginFixture(t, {
     manifest: {
       name: 'lockstep-self-conflict',
@@ -125,6 +125,32 @@ export function apply(ctx: Context) { void ctx.sessions.get('1'); }
   const failSelfConflict = runSeamCli(['verify', '--root', selfConflictDir]);
   assert.equal(failSelfConflict.code, 1, failSelfConflict.stderr + failSelfConflict.stdout);
   assert.match(failSelfConflict.stderr, /装配层\/lockstep/);
+
+  const exactVsRangeConflictDir = createPluginFixture(t, {
+    manifest: {
+      name: 'lockstep-exact-vs-range-conflict',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: {
+        '@deepseek-ai/dsh-session': '0.2.2-rc.3',
+        '@deepseek-ai/dsh-tools': '>=0.2.2-rc.5 <0.3.0-0',
+      },
+    },
+    upstreams: {
+      '@deepseek-ai/dsh-session': { version: '0.2.2-rc.3', dts: DEFAULT_SESSION_DTS },
+      '@deepseek-ai/dsh-tools': { version: '0.2.2-rc.5', dts: `export interface Tool {}\n` },
+    },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) { void ctx.sessions.get('1'); }
+`,
+    },
+  });
+  const failExactVsRange = runSeamCli(['verify', '--root', exactVsRangeConflictDir]);
+  assert.equal(failExactVsRange.code, 1, failExactVsRange.stderr + failExactVsRange.stdout);
+  assert.match(failExactVsRange.stderr, /装配层\/lockstep/);
 
   // 5. 本地 node_modules 与 package.json 声明不同步（精确版本或范围均不满足）→ exit 2 且提示更新依赖
   const staleExactDir = createPluginFixture(t, {
@@ -733,7 +759,7 @@ export const b: Brand = { name: 'x' };
   assert.deepEqual(readdirSync(envTmp), [], '在途任务中止后隔离 TMPDIR 必须零残留');
 });
 
-test('装配层 2A：monorepo 子包与根 node_modules 跨层混装（含子包仅含 cordis 时）均检出 lockstep 违约', (t) => {
+test('装配层 2A / 8A：monorepo 子包与根 node_modules 跨层混装（含子包仅含 cordis 时）均按依赖环境未对齐判 exit 2', (t) => {
   const work = mkdtempSync(join(tmpdir(), 'dsh-seam-mono-lockstep-'));
   t.after(() => rmSync(work, { recursive: true, force: true }));
 
@@ -771,8 +797,8 @@ export function apply(ctx: Context, tool: Tool) {
   );
 
   const rSplit = runSeamCli(['verify', '--root', p1]);
-  assert.equal(rSplit.code, 1, rSplit.stderr + rSplit.stdout);
-  assert.match(rSplit.stderr, /装配层\/lockstep/);
+  assert.equal(rSplit.code, 2, rSplit.stderr + rSplit.stdout);
+  assert.match(rSplit.stderr, /未能完成验证.*本地 node_modules/);
 
   // 场景 2：子包 node_modules/@deepseek-ai 中仅有 cordis，根部 node_modules 混装两个版本的 dsh-* → 不得因遇到 cordis 提前截断而放行
   const mono2 = join(work, 'mono-cordis-only');
@@ -807,8 +833,8 @@ export function apply(ctx: Context) {
   );
 
   const rCordisOnly = runSeamCli(['verify', '--root', p2]);
-  assert.equal(rCordisOnly.code, 1, rCordisOnly.stderr + rCordisOnly.stdout);
-  assert.match(rCordisOnly.stderr, /装配层\/lockstep/);
+  assert.equal(rCordisOnly.code, 2, rCordisOnly.stderr + rCordisOnly.stdout);
+  assert.match(rCordisOnly.stderr, /未能完成验证.*本地 node_modules/);
 });
 
 test('I5：manifest-only 包被上游目标包声明为缺失传递依赖时必须升级按传递依赖判 exit 2（不降级为 notice）', (t) => {

@@ -217,7 +217,7 @@ npm test
 对应实现：`payload/scripts/lib/commands/verify.mjs`、`assembly.mjs`、`env.mjs`、`verify-source.mjs`、`dts-check.mjs`、`payload/tests/seam/index.mjs`。
 
 - 独立 CLI 验证器（`verify`）：
-  - 装配层检查：离线核对 `@deepseek-ai/dsh-*` 依赖组严格同版对齐（禁跨版本混装与嵌套多版本副本）、`engines.dsh` SemVer 准入范围、`dsh.bundle.patch` 字段格式与包内补丁文件存在性，以及 `dsh.client.inject` 格式；`--upstream` 模式下额外按目标版本探测 `dsh.client.inject` 引用包的存在性（未找到仅终端提示、不阻断），目标版本缺失静态耦合面直接引用的 `@deepseek-ai/dsh-*` 子包时不回退、直接判 `exit 1`。
+  - 装配层检查：离线核对 `package.json` 中 `@deepseek-ai/dsh-*` 依赖声明版本一致（声明冲突判 `exit 1`；本地 `node_modules` 不同步、跨版本混装或存在嵌套多版本副本按依赖环境未对齐判 `exit 2`）、`engines.dsh` SemVer 准入范围、`dsh.bundle.patch` 字段格式与包内补丁文件存在性，以及 `dsh.client.inject` 格式；`--upstream` 模式下额外按目标版本探测 `dsh.client.inject` 引用包的存在性（未找到仅终端提示、不阻断），目标版本缺失静态耦合面直接引用的 `@deepseek-ai/dsh-*` 子包时不回退、直接判 `exit 1`。
   - 源码单独编译与参照基线核对（`verify-source.mjs`）：按编译单元分别构造 `ts.Program`（`skipLibCheck: true`），跨版本模式下仅将 `@deepseek-ai/*` 重定向至临时混合符号链接树并忽略插件 `tsconfig#paths` 中指向本地 `@deepseek-ai/*` 的映射。先拦截源码语法错误（`exit 2`），再对语义诊断执行 `Context` `TS2339`/`TS2551` 参照基线归因（`Context` 未声明属性披露放行，其余全部类型错误判 `exit 1`），并在目标版本 `ts.Program` 上核对参照基线标记为 `nonNull: true` 的直接读取路径未变为可空（变可空按精确 `file:line` 判 `exit 1`）。
   - 包内独立 `.d.ts` 检查（`dts-check.mjs`）：对每个含手写独立 `.d.ts` 的编译单元另行构造关闭 `skipLibCheck` 的 `ts.Program`，先拦截语法错误（`exit 2`），再过滤外部 `node_modules` 诊断，单独检出包内手写声明文件的内部引用断裂与声明合并冲突（`exit 1`）。
 - 仓库内 DSH 耦合面测试库（`tests/seam/`）：在 Vitest 或 `node:test` 中提供 `defineSeamTest`、`mountPlugin`、`createMockService`、事件派发校验原语与 `runSeamTests`，结合 `coupling.json#injectedServices` 执行真实 `new Context()` 插件挂载，并检查每条用户定义测试至少触发过一次插件挂载或事件派发。
