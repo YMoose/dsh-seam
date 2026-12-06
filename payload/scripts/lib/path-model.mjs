@@ -899,6 +899,43 @@ export function createPathModel(api) {
   const isUpstreamDeclaration = (d) => d.getSourceFile().fileName.replace(/\\/g, '/').includes('/node_modules/@deepseek-ai/');
 
   /**
+   * 检查接口类型自身及其继承的父接口链（含多层继承、泛型基接口与交叉基类型）上是否存在来自
+   * `node_modules/@deepseek-ai/` 的同名成员声明，避免子接口本地重声明遮蔽上游父接口定义。
+   * @param {import('typescript').Type} rootType
+   * @param {string} memberName
+   * @returns {boolean}
+   */
+  function hasUpstreamMemberInType(rootType, memberName) {
+    /** @type {Set<import('typescript').Type>} */
+    const visited = new Set();
+    /** @type {import('typescript').Type[]} */
+    const queue = [rootType];
+    while (queue.length > 0) {
+      const cur = /** @type {import('typescript').Type} */ (queue.shift());
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      const propSym = checker.getPropertyOfType(cur, memberName);
+      if ((propSym?.declarations ?? []).some(isUpstreamDeclaration)) return true;
+      const target =
+        cur.flags & ts.TypeFlags.Object &&
+        /** @type {import('typescript').ObjectType} */ (cur).objectFlags & ts.ObjectFlags.Reference
+          ? /** @type {import('typescript').TypeReference} */ (cur).target
+          : cur;
+      if (target !== cur && !visited.has(target)) queue.push(target);
+      if (target.isClassOrInterface()) {
+        for (const base of checker.getBaseTypes(target)) {
+          if (!visited.has(base)) queue.push(base);
+        }
+      } else if (cur.isIntersection()) {
+        for (const part of cur.types) {
+          if (!visited.has(part)) queue.push(part);
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
    * 收集编译单元内所有插件源码（含 .ts 与包内独立 .d.ts，不含已归入隐含依赖的本地自定义模块声明）
    * 针对真实 `@deepseek-ai/*` 包编写的 `declare module` 接口成员，按是否存在 `node_modules/@deepseek-ai/` 上游声明分为：
    * - `anchored`：存在上游声明锚定的成员（用于基线记录与目标版本上游删字段拦截）；
@@ -956,10 +993,7 @@ export function createPathModel(api) {
             if (!isSafeName(memberName)) continue;
             const line = sf.getLineAndCharacterOfPosition(m.getStart(sf)).line + 1;
             const site = { module: moduleName, interface: decl.name.text, member: memberName, file: rel, line };
-            const hasUpstream = candidateTypes.some((ifaceType) => {
-              const propSym = checker.getPropertyOfType(ifaceType, memberName);
-              return (propSym?.declarations ?? []).some(isUpstreamDeclaration);
-            });
+            const hasUpstream = candidateTypes.some((ifaceType) => hasUpstreamMemberInType(ifaceType, memberName));
             if (hasUpstream) anchored.push(site);
             else localOnly.push(site);
           }

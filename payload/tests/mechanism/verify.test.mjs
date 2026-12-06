@@ -2312,3 +2312,69 @@ export const ok = 1;
   assert.equal(rAddDts.code, 2, rAddDts.stderr + rAddDts.stdout);
   assert.match(rAddDts.stderr, /不同步.*declarationFiles/);
 });
+
+test('失真二：上游成员声明在父接口（含多层与泛型继承）时同样计为上游锚定——删父接口成员必拦(1)、子接口成员上提父接口不误报(0)、本地父接口不误算锚定', (t) => {
+  const inheritedV1 = `export interface GrandBase { title: string; }
+export interface SessionBase<T> extends GrandBase { label: T; }
+export interface Session extends SessionBase<string> { id: string; }
+`;
+  const inheritedV2DeletedTitle = `export interface GrandBase {}
+export interface SessionBase<T> extends GrandBase { label: T; }
+export interface Session extends SessionBase<string> { id: string; }
+`;
+
+  // 1. 假阴性修复 + 本地父接口对照：title（二层继承）/ label（一层泛型继承）必须记入 anchoredAugmentations，localOnlyProp（仅本地父接口）不得记入
+  const fnDir = createPluginFixture(t, {
+    upstreams: { '@deepseek-ai/dsh-session': { dts: inheritedV1 } },
+    files: {
+      'src/index.ts': `import type { Session } from '@deepseek-ai/dsh-session';
+interface LocalBase { localOnlyProp: string; }
+declare module '@deepseek-ai/dsh-session' {
+  interface Session extends LocalBase {
+    title: string;
+    label: string;
+    localOnlyProp: string;
+  }
+}
+export function read(s: Session) {
+  return s.id + s.title + s.label + s.localOnlyProp;
+}
+`,
+    },
+  });
+  assert.equal(runSeamCli(['scan', '--write', '--root', fnDir]).code, 0);
+  const fnSnap = JSON.parse(readFileSync(join(fnDir, 'coupling.json'), 'utf8'));
+  assert.deepEqual(fnSnap.anchoredAugmentations, [
+    { module: '@deepseek-ai/dsh-session', interface: 'Session', members: ['label', 'title'], file: 'src/index.ts' },
+  ]);
+
+  const v2DelTypes = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': { dts: inheritedV2DeletedTitle },
+  });
+  const rFn = runSeamCli(['verify', '--root', fnDir, '--types-root', v2DelTypes]);
+  assert.equal(rFn.code, 1, rFn.stderr + rFn.stdout);
+  assert.match(rFn.stderr, /\[重声明锚定\].*@deepseek-ai\/dsh-session#Session\.title/);
+
+  // 2. 假阳性修复：原本直接声明在 Session 的 title 上提到父接口 SessionBase（并未删除）→ 必须放行 exit 0
+  const directV1 = `export interface Session { id: string; title: string; }\n`;
+  const hoistedV2 = `export interface SessionBase { title: string; }\nexport interface Session extends SessionBase { id: string; }\n`;
+  const fpDir = createPluginFixture(t, {
+    upstreams: { '@deepseek-ai/dsh-session': { dts: directV1 } },
+    files: {
+      'src/index.ts': `import type { Session } from '@deepseek-ai/dsh-session';
+declare module '@deepseek-ai/dsh-session' {
+  interface Session { title: string; }
+}
+export function read(s: Session) {
+  return s.id + s.title;
+}
+`,
+    },
+  });
+  assert.equal(runSeamCli(['scan', '--write', '--root', fpDir]).code, 0);
+  const hoistedTypes = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': { dts: hoistedV2 },
+  });
+  const rFp = runSeamCli(['verify', '--root', fpDir, '--types-root', hoistedTypes]);
+  assert.equal(rFp.code, 0, rFp.stderr + rFp.stdout);
+});
