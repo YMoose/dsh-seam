@@ -409,3 +409,116 @@ test('I8：mountPlugin 在 setup / inject 预检失败路径自动回收已挂�
   assert.equal(okTargetDisposed, 1);
   assert.equal(okSetupDisposed, 1);
 });
+
+test('mountPlugin 与 runSeamTests 默认按 coupling.json#injectedServices 与 plugin.inject 共同补齐服务，显式 services 仍严格覆盖', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-seam-union-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 模拟静态扫描只采到 apply 内 ctx.inject(['optionalSvc'])，漏掉非常量字面量的顶层 plugin.inject
+  writeFileSync(join(dir, 'coupling.json'), JSON.stringify({ schemaVersion: 2, injectedServices: ['optionalSvc'] }));
+
+  const DEPS = ['sessions'];
+  let seenOptional = false;
+  const plugin = {
+    name: 'non-literal-inject-plugin',
+    inject: DEPS,
+    /** @param {any} ctx */
+    apply(ctx) {
+      seenOptional = ctx.get('optionalSvc', false) !== undefined;
+      ctx.on('ev/check', () => ctx.sessions.ping());
+    },
+  };
+  const subPlugin = {
+    name: 'sub-plugin-with-own-inject',
+    inject: ['subSvc'],
+    /** @param {any} ctx */
+    apply(ctx) {
+      ctx.on('ev/sub', () => ctx.subSvc.ok());
+    },
+  };
+
+  /** @type {Array<{ name: string, fn: () => void | Promise<void> }>} */
+  const registered = [];
+  runSeamTests({
+    plugin,
+    root: dir,
+    stubs: { optionalSvc: { enabled: true } },
+    describe: (_title, fn) => fn(),
+    test: (name, fn) => {
+      registered.push({ name, fn });
+    },
+    tests: [
+      defineSeamTest('src/index.ts#apply:as:union', async ({ mountPlugin: mount }) => {
+        // 未显式传 services：应同时补齐 coupling.json 的 optionalSvc 与 plugin.inject 的 sessions
+        const h = await mount(plugin, { stubs: { sessions: { ping: () => 'pong' } } });
+        assert.equal(seenOptional, true);
+        assert.equal(h.bail('ev/check'), 'pong');
+        // 挂载声明了自身 inject 的辅助子插件时，也不应被外层 coupling.json 屏蔽
+        const sub = await mount(subPlugin, { stubs: { subSvc: { ok: () => 'sub-ok' } } });
+        assert.equal(sub.bail('ev/sub'), 'sub-ok');
+        // 显式传入 services: [] 时仍严格按传入清单覆盖，触发 inject 预检报错
+        await assert.rejects(() => mount(plugin, { services: [] }), /缺少必需的注入服务 "sessions"/);
+      }),
+      defineSeamTest('src/index.ts#apply:as:omit', async ({ mountPlugin: mount }) => {
+        const h = await mount(plugin, { omit: ['optionalSvc'] });
+        assert.equal(seenOptional, false);
+        await h.dispose();
+      }),
+    ],
+  });
+
+  assert.equal(registered.length, 3);
+  await registered[0].fn(); // 基础挂载测试：sessions 占位放行且未在 apply 访问其方法，应通过
+  await registered[1].fn(); // 联合补齐 + 子插件 + 显式 services 覆盖
+  await registered[2].fn(); // omit 省略可选服务降级
+});
+
+test('dispatchEvent 保持 Cordis ctx.once 一次触发语义，且不破坏回调内 dispose 自卸载与同事件卸载其他监听', async () => {
+  let onceCalls = 0;
+  let selfDisposeCalls = 0;
+  let otherCalls = 0;
+
+  const plugin = {
+    name: 'once-and-dispose-plugin',
+    /** @param {any} ctx */
+    apply(ctx) {
+      ctx.once('ev/once', () => {
+        onceCalls += 1;
+      });
+      const disposeSelf = ctx.on('ev/self-dispose', () => {
+        selfDisposeCalls += 1;
+        disposeSelf();
+      });
+      /** @type {() => boolean} */
+      let disposeOther = () => false;
+      ctx.on('ev/cross-dispose', () => {
+        disposeOther();
+      });
+      disposeOther = ctx.on('ev/cross-dispose', () => {
+        otherCalls += 1;
+      });
+    },
+  };
+
+  const h = await mountPlugin(plugin);
+  try {
+    await h.emit('ev/once');
+    assert.equal(onceCalls, 1);
+    // ctx.once 触发一次后必须已被卸载，二次派发应报未注册且原始 root.emit 不再触发
+    assert.throws(() => h.emit('ev/once'), /未注册事件 "ev\/once"/);
+    /** @type {any} */ (h.root).emit('ev/once');
+    assert.equal(onceCalls, 1);
+
+    await h.emit('ev/self-dispose');
+    assert.equal(selfDisposeCalls, 1);
+    assert.throws(() => h.emit('ev/self-dispose'), /未注册事件 "ev\/self-dispose"/);
+
+    await h.emit('ev/cross-dispose');
+    assert.equal(otherCalls, 1, '本次快照内的第二个监听照常执行');
+    // 下次派发时被第一个监听卸载掉的第二个监听不得再次执行
+    await h.emit('ev/cross-dispose');
+    assert.equal(otherCalls, 1, '回调内卸载同事件其他监听后，后续派发不得再次触发被卸载的监听');
+  } finally {
+    await h.dispose();
+  }
+});

@@ -38,7 +38,7 @@ if (process.env.VITEST) {
  * @property {(root: Context) => void | Promise<void>} [setup] 挂载前在真实 Context 上预装真实上游服务或官方 testkit
  * @property {string[]} [omit] 故意省略的服务名列表（用于测试可选服务缺失降级）
  * @property {StubsMap} [stubs] 按服务名声明的 Mock 方法/属性表（与顶层 stubs 按服务合并覆盖）
- * @property {string[]} [services] 覆盖默认的待补齐依赖服务清单（缺省读取 coupling.json#injectedServices 或 plugin.inject）
+ * @property {string[]} [services] 覆盖默认的待补齐依赖服务清单（缺省合并 coupling.json#injectedServices 与 plugin.inject）
  *
  * @typedef {object} MountHandle
  * @property {Context} root
@@ -240,9 +240,21 @@ function dispatchEvent(mode, root, fiberUid, eventName, args) {
   const pendingPromises = [];
   const originals = owned.map((hook) => ({ hook, callback: hook.callback }));
 
+  let restored = false;
+  const restore = () => {
+    if (restored) return;
+    restored = true;
+    for (const { hook, callback } of originals) {
+      hook.callback = callback;
+    }
+  };
+
   for (const { hook, callback } of originals) {
     hook.callback = function wrappedSeamCallback(...cbArgs) {
       invoked += 1;
+      // Cordis 已在 _resolve 阶段同步拷贝本轮回调快照；在执行原回调前立即还原全部 hook.callback，
+      // 确保 ctx.once 与回调内 dispose() 调用 unregister(name, originalCallback) 时能精确命中并移除监听。
+      restore();
       try {
         const res = Reflect.apply(callback, this, cbArgs);
         if (mode === 'emit' && res !== null && (typeof res === 'object' || typeof res === 'function') && typeof (/** @type {any} */ (res).then) === 'function') {
@@ -259,12 +271,6 @@ function dispatchEvent(mode, root, fiberUid, eventName, args) {
       }
     };
   }
-
-  const restore = () => {
-    for (const { hook, callback } of originals) {
-      hook.callback = callback;
-    }
-  };
 
   const verifyAfter = () => {
     if (capturedErrors.length > 0) throw capturedErrors[0];
@@ -308,7 +314,7 @@ function dispatchEvent(mode, root, fiberUid, eventName, args) {
 /**
  * 在真实 Cordis `new Context()` 上挂载被测插件：
  * 1. 先执行 `setup(root)` 供测试挂载真实上游服务或官方 testkit；
- * 2. 对 `services`（缺省取 `coupling.json#injectedServices` 或 `plugin.inject`）中尚未提供的服务补齐严格 Mock；
+ * 2. 对 `services`（缺省合并 `coupling.json#injectedServices` 与 `plugin.inject`）中尚未提供的服务补齐严格 Mock；
  * 3. `inject` 预检防止缺必需服务导致静默挂起（PENDING）；
  * 4. 挂载插件并等待进入 ACTIVE 状态；返回带事件校验原语和幂等 `dispose()` 的句柄。
  * @param {unknown} plugin
@@ -334,7 +340,11 @@ export async function mountPlugin(plugin, options = {}) {
 
     const resolvedInject = Inject.resolve(/** @type {any} */ (plugin)?.inject);
     const requiredNames = Object.keys(resolvedInject);
-    const serviceSet = new Set(options.services ?? scope?.injectedServices ?? requiredNames);
+    const serviceSet = new Set(
+      options.services !== undefined
+        ? options.services
+        : [...(scope?.injectedServices ?? []), ...requiredNames],
+    );
     for (const name of Object.keys(mergedStubs)) serviceSet.add(name);
     const omitSet = new Set(options.omit ?? []);
 
@@ -467,11 +477,12 @@ export function runSeamTests(options) {
 
   const registerAll = () => {
     runner.test('mounts plugin in real Cordis Context', async () => {
+      const pluginInject = Object.keys(Inject.resolve(/** @type {any} */ (options.plugin)?.inject));
       const handle = await mountPlugin(options.plugin, {
         config: options.config,
         setup: options.setup,
         stubs: options.stubs,
-        services: injectedServices,
+        services: [...new Set([...injectedServices, ...pluginInject])],
       });
       try {
         // 已通过 inject 预检、apply 执行与 ACTIVE 状态校验
