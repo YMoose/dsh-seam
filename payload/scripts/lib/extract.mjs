@@ -2,7 +2,7 @@
 
 import { IDENT_RE, isSafeLiteral, isSafeName } from './coupling.mjs';
 import { UnverifiedError } from './errors.mjs';
-import { detectImplicit } from './implicit.mjs';
+import { detectImplicit, undeclaredContextImplicitDeps } from './implicit.mjs';
 import { findLocalUpstreamDir } from './locate.mjs';
 import { manifestName, upstreamDependencies } from './package-json.mjs';
 import { CORDIS, createPathModel } from './path-model.mjs';
@@ -154,6 +154,11 @@ export function scanPlugin(target, scanOpts = {}) {
         text,
       });
     }
+  }
+
+  // Context 未声明属性按属性名归并为单条隐含依赖（零配置与默认 --check 仅提示，--check --implicit 纳入门禁）
+  for (const imp of undeclaredContextImplicitDeps(undeclaredContextProperties)) {
+    implicitByKey.set(`undeclared-context\0${imp.id}`, imp);
   }
 
   return {

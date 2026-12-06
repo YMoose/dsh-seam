@@ -1,15 +1,17 @@
 // 隐含依赖（闭合集合）检测与 defineSeamTest 覆盖核对。
-// 检测六类写法（前五类在生产 .ts 中检测，ambient 以仓内独立 .d.ts 的单个 declare module 声明为单位）：
-//   as           —— `as` / `<T>` 断言（排除 `as const`），操作数或目标类型牵涉上游
-//   any          —— 显式 `: any` 参数/变量，其上下文类型或初值牵涉上游
-//   widen        —— `: string` / `: number` 标注的变量，初值是上游字面量联合字段
-//   unstructured —— 上游锚定接收者上经索引签名或 any 继续读属性
-//   nonnull      —— 对上游锚定表达式使用 `!`
-//   ambient      —— 独立 .d.ts 中无真实上游包锚定的 `@deepseek-ai/*` 本地自定义模块声明
-// ID：`相对路径#外层函数链:kind:规范化表达式文本`（不含行号；同文件重复依次加 ~2、~3）。
+// 检测七类写法（前五类在生产 .ts 中检测，ambient 以包内独立 .d.ts 的单个 declare module 为单位，undeclared-context 按未声明 Context 属性名合并）：
+//   as                 —— `as` / `<T>` 断言（排除 `as const`），操作数或目标类型牵涉上游
+//   any                —— 显式 `: any` 参数/变量，其上下文类型或初值牵涉上游
+//   widen              —— `: string` / `: number` 标注的变量，初值是上游字面量联合字段
+//   unstructured       —— 上游锚定接收者上经索引签名或 any 继续读属性
+//   nonnull            —— 对上游锚定表达式使用 `!`
+//   ambient            —— 独立 .d.ts 中无真实上游包锚定的 `@deepseek-ai/*` 本地自定义模块声明
+//   undeclared-context —— 当前编译单元未在 Context 上声明的属性（按属性名合并为单条）
+// ID：`相对路径#外层函数链:kind:规范化表达式文本`（不含行号；同文件重复依次加 ~2、~3；undeclared-context 固定为 `context#<top>:undeclared-context:<属性名>`）。
 
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { IDENT_RE } from './coupling.mjs';
 import { UnverifiedError } from './errors.mjs';
 import { relPath } from './sources.mjs';
 
@@ -217,6 +219,31 @@ export function detectImplicit(api) {
     });
   }
   return out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+/**
+ * 将未声明的 `Context` 属性按属性名归并为单条隐含依赖（跨文件重复访问只生成 1 条，ID 不绑具体文件路径与行号）。
+ * @param {readonly { name: string, file: string, line: number }[]} sites
+ * @returns {ImplicitDep[]}
+ */
+export function undeclaredContextImplicitDeps(sites) {
+  /** @type {Map<string, { name: string, file: string, line: number }>} */
+  const earliest = new Map();
+  for (const s of sites) {
+    const prev = earliest.get(s.name);
+    if (!prev || s.file < prev.file || (s.file === prev.file && s.line < prev.line)) {
+      earliest.set(s.name, s);
+    }
+  }
+  return [...earliest.values()]
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    .map((s) => ({
+      id: `context#<top>:undeclared-context:${s.name}`,
+      kind: 'undeclared-context',
+      file: s.file,
+      line: s.line,
+      text: IDENT_RE.test(s.name) ? `ctx.${s.name}` : `ctx[${JSON.stringify(s.name)}]`,
+    }));
 }
 
 /**

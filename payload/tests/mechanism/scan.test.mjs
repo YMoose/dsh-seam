@@ -440,6 +440,105 @@ export function f(s: Session) {
   assert.equal(runSeamCli(['scan', '--check', '--implicit', '--root', zeroImplicit]).code, 0);
 });
 
+test('H5 方案 B：Context 未声明属性按属性名归并为隐含依赖，零配置与默认 --check 仅提示(0)，--check --implicit 纳入 defineSeamTest 门禁', (t) => {
+  const dir = createPluginFixture(t, {
+    upstreams: {
+      '@deepseek-ai/dsh-other': {
+        dts: `import '@deepseek-ai/cordis';
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    otherSvc: { run(): void; stop(): void };
+  }
+}
+`,
+      },
+    },
+    files: {
+      'src/a.ts': `import type { Context } from '@deepseek-ai/cordis';
+export const inject = ['otherSvc'];
+export function start(ctx: Context) {
+  // @ts-expect-error cross-plugin or missing import
+  ctx.otherSvc.run();
+}
+`,
+      'src/b.ts': `import type { Context } from '@deepseek-ai/cordis';
+export function stop(ctx: Context) {
+  // @ts-expect-error same undeclared prop in second file (must deduplicate to 1 entry)
+  ctx.otherSvc.stop();
+  // @ts-expect-error second undeclared prop
+  ctx.dynamicPeer.ping();
+}
+`,
+    },
+  });
+
+  // 1. 跨文件重复访问同一未声明属性仅归并为 1 条隐含依赖，共 2 条
+  const scan1 = scanPlugin(locatePlugin(dir));
+  const ctxImplicit = scan1.implicit.filter((x) => x.kind === 'undeclared-context');
+  assert.deepEqual(
+    ctxImplicit.map((x) => x.id),
+    ['context#<top>:undeclared-context:dynamicPeer', 'context#<top>:undeclared-context:otherSvc'],
+  );
+
+  // 2. 零配置 verify、scan --write 与默认 scan --check 均 exit 0 且提示隐含依赖
+  const vZero = runSeamCli(['verify', '--root', dir]);
+  assert.equal(vZero.code, 0, vZero.stderr + vZero.stdout);
+  assert.match(vZero.stdout, /context#<top>:undeclared-context:otherSvc/);
+  assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 0);
+  const checkDefault = runSeamCli(['scan', '--check', '--root', dir]);
+  assert.equal(checkDefault.code, 0, checkDefault.stderr + checkDefault.stdout);
+  assert.match(checkDefault.stdout, /context#<top>:undeclared-context:dynamicPeer/);
+
+  // 3. 测试套件模式 --check --implicit：未覆盖 → exit 1；补齐两条 defineSeamTest → exit 0
+  mkdirSync(join(dir, 'tests'), { recursive: true });
+  writeFileSync(join(dir, 'tests', 'seam.test.ts'), `runSeamTests({ plugin: {}, tests: [] });\n`);
+  const rUncovered = runSeamCli(['scan', '--check', '--implicit', '--root', dir]);
+  assert.equal(rUncovered.code, 1, rUncovered.stderr + rUncovered.stdout);
+  assert.match(rUncovered.stderr, /context#<top>:undeclared-context:otherSvc/);
+  assert.match(rUncovered.stderr, /context#<top>:undeclared-context:dynamicPeer/);
+
+  writeFileSync(
+    join(dir, 'tests', 'seam.test.ts'),
+    [
+      `defineSeamTest('context#<top>:undeclared-context:otherSvc', () => {});`,
+      `defineSeamTest('context#<top>:undeclared-context:dynamicPeer', () => {});`,
+    ].join('\n') + '\n',
+  );
+  const rCovered = runSeamCli(['scan', '--check', '--implicit', '--root', dir]);
+  assert.equal(rCovered.code, 0, rCovered.stderr + rCovered.stdout);
+
+  // 4. 补齐显式 import 使 otherSvc 锚定到真实上游 .d.ts 后，otherSvc 移出隐含依赖，残留旧 defineSeamTest 被判已失效(1)
+  writeFileSync(
+    join(dir, 'src', 'a.ts'),
+    `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-other';
+export const inject = ['otherSvc'];
+export function start(ctx: Context) {
+  ctx.otherSvc.run();
+}
+`,
+  );
+  writeFileSync(
+    join(dir, 'src', 'b.ts'),
+    `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-other';
+export function stop(ctx: Context) {
+  ctx.otherSvc.stop();
+  // @ts-expect-error second undeclared prop
+  ctx.dynamicPeer.ping();
+}
+`,
+  );
+  assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 0);
+  const rStale = runSeamCli(['scan', '--check', '--implicit', '--root', dir]);
+  assert.equal(rStale.code, 1, rStale.stderr + rStale.stdout);
+  assert.match(rStale.stderr, /已失效/);
+  assert.match(rStale.stderr, /context#<top>:undeclared-context:otherSvc/);
+
+  writeFileSync(join(dir, 'tests', 'seam.test.ts'), `defineSeamTest('context#<top>:undeclared-context:dynamicPeer', () => {});\n`);
+  assert.equal(runSeamCli(['scan', '--check', '--implicit', '--root', dir]).code, 0);
+});
+
 test('缺 node_modules/@deepseek-ai 返回 2；纯 dsh 扩展插件输出 manifest 声明面提示并返回 0；CLI 参数边界', (t) => {
   // 形态 4A：完全无 DSH 声明的普通目录 → scan / scan --write / scan --check / verify 均返回 2，且 --write 绝不落盘空 coupling.json
   const nonPlugin = createPluginFixture(t, {

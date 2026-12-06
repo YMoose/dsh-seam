@@ -210,7 +210,7 @@ npm test
   - `contextProperties`：`declared`（扫描期在合并后的 `Context` 上已声明的属性，作为 `TS2339` 归因参照基线）与 `undeclared`（`Context` 未声明属性及其 `inject` 状态）；
   - `hooks`：`ctx.on()` / `ctx.once()` 事件名称与是否已在 `Events` 声明；
   - `fieldPaths`：按上游类型锚点或事件参数锚点组织的字段/方法访问路径，并标记未受空值保护的直接读取约束（`nonNull: true`）。
-- 隐含依赖扫描：识别六类闭合形态——源码中牵涉上游类型的 `as`/`<T>` 断言、`: any`、字面量联合拓宽为 `: string`/`: number`、索引签名或 `any` 上的无结构读取、`!` 非空断言，以及包内独立 `.d.ts` 中无真实上游锚定的本地自定义模块声明（以单个 `declare module` 声明为单位）。生成行号无关的唯一标识，供 `scan --check --implicit` 与用户定义测试中的 `defineSeamTest` 双向核对。
+- 隐含依赖扫描：识别七类闭合形态——源码中牵涉上游类型的 `as`/`<T>` 断言、`: any`、字面量联合拓宽为 `: string`/`: number`、索引签名或 `any` 上的无结构读取、`!` 非空断言，包内独立 `.d.ts` 中无真实上游锚定的本地自定义模块声明（以单个 `declare module` 声明为单位），以及 `Context` 未声明属性（按属性名合并为单条）。生成行号无关的唯一标识，供 `scan --check --implicit` 与用户定义测试中的 `defineSeamTest` 双向核对。
 
 ### 模块二：装配层检查、源码单独编译验证与 DSH 耦合面测试库（`verify` / `tests/seam/`）
 
@@ -238,7 +238,7 @@ npm test
 [docs/problem-scope.md](docs/problem-scope.md) 按检验载体与管辖边界将兼容性问题空间划分为装配层、`tsc` 编译层与 Cordis 运行层。在 `tsc` 编译层，插件接触到的上游类型按四类职责边界处理：
 
 - 有真实上游 `.d.ts` 锚定的显式依赖（源码显式 `import`、上游传递引用、对真实上游包的独立 `.d.ts` / 源码内联类型扩展与 `Context` 已声明属性）：直接由单独编译 `ts.Program`、非空参照基线核对与独立 `.d.ts` 检查 `ts.Program` 裁决；字段删改、参数或返回值不兼容、判别字面量删除、未受空值保护的直接读取字段变可空、声明合并冲突或独立 `.d.ts` 引用断裂一律判 `exit 1`。其中对真实上游包编写的 `declare module` 若新增了任何上游 `.d.ts` 均未定义的成员（仅本地声明的扩展成员），静态层仅校验合并冲突与内部真实上游引用，并在终端按 `模块#接口` 显式披露（不阻断、不纳入 `--implicit` 门禁）。
-- `Context` 未声明属性（未被当前编译单元加载的间接声明合并与跨插件动态注入服务）：单独编译遇到 `Context` 属性缺失诊断时，对照参照基线确认不属于 `Context` 已声明属性后，在终端逐条披露并放行（`exit 0`）；若属于 `Context` 已声明属性被上游删除，则准确拦截判 `exit 1`。
+- `Context` 未声明属性（未被当前编译单元加载的间接声明合并与跨插件动态注入服务）：单独编译遇到 `Context` 属性缺失诊断时，对照参照基线确认不属于 `Context` 已声明属性后，在终端逐条披露并放行（`exit 0`）；同时按属性名归并为隐含依赖，在测试套件模式（`scan --check --implicit`）下须补齐显式 `import` 或由 `defineSeamTest` 关联覆盖；若属于 `Context` 已声明属性被上游删除，则准确拦截判 `exit 1`。
 - 无真实上游 `.d.ts` 锚定的本地自定义模块声明（未在 `package.json` 声明且本地未安装、仅由包内独立 `.d.ts` 提供的 `@deepseek-ai/*` 模块声明）：`dts-check` 仍校验其内部对其他真实上游包的类型引用完整性，模块声明本身以单个 `declare module` 为单位归入隐含依赖，移交 Cordis 运行层。
 - 绕过静态类型检查的隐含依赖（牵涉上游的 `as`/`<T>`、`: any`、字面量拓宽为 `: string`/`: number`、无结构索引/any 属性读取与 `!` 非空断言）：`scan` 逐条点名暴露，默认 `scan --check` 提示放行（`exit 0`），测试套件模式下由 `scan --check --implicit` 与用户定义测试按标识双向对账，并由 `tests/seam/` 在测试运行期校验每条用例至少触发过一次插件挂载或事件派发。
 
@@ -257,7 +257,7 @@ npm test
 - 纯 JS / manifest 扩展形态（`dsh.client`、`dsh.client.inject`、`dsh.bundle.patch`）：`scan` 披露 manifest 声明面、`verify --upstream` 按目标版本探测 `dsh.client.inject` 引用包的存在性并输出提示（字段格式非法判 `exit 1`，未找到不阻断）；`dsh.bundle.patch` 组合包配置合并与前端 `dsh.client` 模块的实际装载与渲染归真实宿主启动检查。
 - 上游向联合类型新增枚举值：TypeScript 仅在删除既有字面量时报 `TS2367` / `TS2678`，新增枚举值默认不报错；需插件仓在升级时人工审阅或在业务代码中补充穷尽分支检查（如 `never` 断言）。
 - `.d.ts` 未变但运行时行为、事件触发时序、对象引用（`WeakMap` Identity）或包内静态资源与数据文件（如 `locale/*.json`、模板或数据集）改变：静态层无法感知，移交 Cordis 运行层由插件仓自身的运行时测试验证。
-- 绕过静态类型检查的写法与本地自定义模块声明：`scan` 逐条识别暴露，测试套件模式下由 `scan --check --implicit` 按标识核对关联，并由 `tests/seam/` 辅助插件仓自身测试运行验证。
+- 绕过静态类型检查的写法、本地自定义模块声明与 `Context` 未声明属性：`scan` 逐条识别暴露，测试套件模式下由 `scan --check --implicit` 按标识核对关联，并由 `tests/seam/` 辅助插件仓自身测试运行验证。
 
 ---
 
