@@ -96,10 +96,14 @@ export function apply(ctx: Context) {
   assert.deepEqual(snap.upstream.packages, ['@deepseek-ai/cordis', '@deepseek-ai/dsh-session']);
   assert.deepEqual(snap.injectedServices, ['runtimeOnly', 'sessions']);
 
-  // 源码内联 augmentation
-  assert.equal(snap.augmentations.length, 1);
-  assert.equal(snap.augmentations[0].interface, 'Context');
-  assert.deepEqual(snap.augmentations[0].members, [{ kind: 'property', name: 'inlineExt', optional: true }]);
+  // 源码与包内独立 .d.ts 的 declare module 接口扩展均纳入 augmentations
+  assert.equal(snap.augmentations.length, 2);
+  const inlineAug = snap.augmentations.find((a) => a.file === 'src/index.ts');
+  const dtsAug = snap.augmentations.find((a) => a.file === 'types/ext.d.ts');
+  assert.ok(inlineAug && inlineAug.interface === 'Context');
+  assert.deepEqual(inlineAug.members, [{ kind: 'property', name: 'inlineExt', optional: true }]);
+  assert.ok(dtsAug && dtsAug.interface === 'Context');
+  assert.deepEqual(dtsAug.members, [{ kind: 'property', name: 'customProp' }]);
 
   // Context 已声明 vs 未声明（间接声明合并隔离验证）
   assert.deepEqual(snap.contextProperties.declared, ['sessions']);

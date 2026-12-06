@@ -4,8 +4,10 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { UnverifiedError } from './errors.mjs';
-import { MODULE_RE, packageOfModule } from './sources.mjs';
+import { IDENT_RE, MODULE_RE, NAME_RE, isSafeName, packageOfModule } from './sources.mjs';
 import { TOOL_VERSION } from './version.mjs';
+
+export { IDENT_RE, NAME_RE, isSafeName };
 
 /**
  * @typedef {{ kind: 'type', module: string, name: string } | { kind: 'event', event: string, param: number }} Anchor
@@ -35,14 +37,10 @@ import { TOOL_VERSION } from './version.mjs';
 
 export const SCHEMA_VERSION = 2;
 export const COUPLING_FILE = 'coupling.json';
-export const IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-export const NAME_RE = /^[^\u0000-\u001f\r\n]{1,200}$/;
 const PACKAGE_RE = /^@deepseek-ai\/[a-z0-9][a-z0-9._-]*$/;
 const TYPEOF_NAMES = ['string', 'number', 'boolean', 'bigint', 'symbol', 'undefined'];
 const CORDIS = '@deepseek-ai/cordis';
 
-/** @param {string} s */
-export const isSafeName = (s) => typeof s === 'string' && NAME_RE.test(s);
 /** @param {unknown} v */
 export const isSafeLiteral = (v) =>
   (typeof v === 'string' && v.length <= 200 && !/[\u0000-\u001f]/.test(v)) ||
@@ -123,6 +121,35 @@ const pathSortKey = (p) => `${stepsKey(p.steps)}\0${p.nonNull ? 1 : 0}`;
 // ---------- 构建 ----------
 
 /**
+ * 规范化 `augmentations` 清单（按 module/interface/file 合并并去重排序成员）。
+ * @param {readonly { module: string, interface: string, members: readonly AugmentationMember[], file: string }[]} list
+ */
+function normalizeAugmentations(list) {
+  /** @type {Map<string, { module: string, interface: string, file: string, members: Map<string, AugmentationMember> }>} */
+  const augMap = new Map();
+  for (const a of list) {
+    const key = `${a.module}\0${a.interface}\0${a.file}`;
+    let entry = augMap.get(key);
+    if (!entry) {
+      entry = { module: a.module, interface: a.interface, file: a.file, members: new Map() };
+      augMap.set(key, entry);
+    }
+    for (const m of a.members) {
+      const mk = `${m.name}\0${m.kind}\0${m.optional ? 1 : 0}`;
+      entry.members.set(mk, m.optional ? { kind: m.kind, name: m.name, optional: /** @type {true} */ (true) } : { kind: m.kind, name: m.name });
+    }
+  }
+  return [...augMap.values()]
+    .map((a) => ({
+      module: a.module,
+      interface: a.interface,
+      members: [...a.members.values()].sort((x, y) => cmp(`${x.name}\0${x.kind}\0${x.optional ? 1 : 0}`, `${y.name}\0${y.kind}\0${y.optional ? 1 : 0}`)),
+      file: a.file,
+    }))
+    .sort((x, y) => cmp(`${x.module}\0${x.interface}\0${x.file}`, `${y.module}\0${y.interface}\0${y.file}`));
+}
+
+/**
  * @param {ScanResult} scan
  * @param {{ generatedAt?: string }} [options]
  * @returns {Snapshot}
@@ -173,21 +200,6 @@ export function buildSnapshot(scan, options = {}) {
     undeclared.set(u.name, set);
   }
 
-  /** @type {Map<string, { module: string, interface: string, file: string, members: Map<string, AugmentationMember> }>} */
-  const augMap = new Map();
-  for (const a of scan.augmentations) {
-    const key = `${a.module}\0${a.interface}\0${a.file}`;
-    let entry = augMap.get(key);
-    if (!entry) {
-      entry = { module: a.module, interface: a.interface, file: a.file, members: new Map() };
-      augMap.set(key, entry);
-    }
-    for (const m of a.members) {
-      const mk = `${m.name}\0${m.kind}\0${m.optional ? 1 : 0}`;
-      entry.members.set(mk, m.optional ? { kind: m.kind, name: m.name, optional: true } : { kind: m.kind, name: m.name });
-    }
-  }
-
   /** @type {Map<string, { module: string, interface: string, file: string, members: Set<string> }>} */
   const anchoredAugMap = new Map();
   for (const a of scan.anchoredAugmentations ?? []) {
@@ -214,14 +226,7 @@ export function buildSnapshot(scan, options = {}) {
     upstream: { packages: sortedUnique(scan.upstream.packages) },
     imports: sortedUnique(scan.imports),
     declarationFiles: sortedUnique(scan.declarationFiles),
-    augmentations: [...augMap.values()]
-      .map((a) => ({
-        module: a.module,
-        interface: a.interface,
-        members: [...a.members.values()].sort((x, y) => cmp(`${x.name}\0${x.kind}\0${x.optional ? 1 : 0}`, `${y.name}\0${y.kind}\0${y.optional ? 1 : 0}`)),
-        file: a.file,
-      }))
-      .sort((x, y) => cmp(`${x.module}\0${x.interface}\0${x.file}`, `${y.module}\0${y.interface}\0${y.file}`)),
+    augmentations: normalizeAugmentations(scan.augmentations),
     anchoredAugmentations,
     injectedServices: sortedUnique(scan.injectedServices),
     contextProperties: {
@@ -303,16 +308,7 @@ function normalizeLoaded(s) {
     upstream: { packages: sortedUnique(s.upstream.packages) },
     imports: sortedUnique(s.imports),
     declarationFiles: sortedUnique(s.declarationFiles),
-    augmentations: s.augmentations
-      .map((a) => ({
-        module: a.module,
-        interface: a.interface,
-        members: a.members
-          .map((m) => (m.optional ? { kind: m.kind, name: m.name, optional: /** @type {true} */ (true) } : { kind: m.kind, name: m.name }))
-          .sort((x, y) => cmp(`${x.name}\0${x.kind}\0${x.optional ? 1 : 0}`, `${y.name}\0${y.kind}\0${y.optional ? 1 : 0}`)),
-        file: a.file,
-      }))
-      .sort((x, y) => cmp(`${x.module}\0${x.interface}\0${x.file}`, `${y.module}\0${y.interface}\0${y.file}`)),
+    augmentations: normalizeAugmentations(s.augmentations),
     anchoredAugmentations,
     injectedServices: sortedUnique(s.injectedServices),
     contextProperties: {
@@ -644,6 +640,51 @@ export function validateSnapshot(raw) {
 /**
  * @typedef {{ section: string, added: string[], removed: string[] }} SectionDiff
  */
+
+/**
+ * 仅比对快照与纯源码 AST 提取的与上游版本无关的结构字段（`declarationFiles`、`imports`、`augmentations`），
+ * 供快照模式 `verify` 拦截源码结构漂移而不误伤「仅升级本地 node_modules、未改源码」的离线验证路径。
+ * @param {Snapshot} disk
+ * @param {{ declarationFiles: string[], imports: string[], augmentations: { module: string, interface: string, members: AugmentationMember[], file: string }[] }} structure
+ * @returns {SectionDiff[]}
+ */
+export function diffSourceStructure(disk, structure) {
+  const a = normalizeLoaded(disk);
+  const freshImports = sortedUnique(structure.imports);
+  const freshDeclFiles = sortedUnique(structure.declarationFiles);
+  const freshAugs = normalizeAugmentations(structure.augmentations);
+  /** @type {SectionDiff[]} */
+  const out = [];
+  /**
+   * @param {string} name
+   * @param {{ key: string, label: string }[]} before
+   * @param {{ key: string, label: string }[]} after
+   */
+  const section = (name, before, after) => {
+    const bk = new Set(before.map((x) => x.key));
+    const ak = new Set(after.map((x) => x.key));
+    const added = after.filter((x) => !bk.has(x.key)).map((x) => x.label);
+    const removed = before.filter((x) => !ak.has(x.key)).map((x) => x.label);
+    if (added.length || removed.length) out.push({ section: name, added, removed });
+  };
+  /** @param {string[]} list */
+  const plain = (list) => list.map((s) => ({ key: s, label: s }));
+  /** @param {readonly { module: string, interface: string, members: readonly AugmentationMember[], file: string }[]} list */
+  const augs = (list) =>
+    list.flatMap((g) =>
+      g.members
+        .map((m) => ({
+          key: JSON.stringify([g.module, g.interface, g.file, m]),
+          label: `${g.module} ${g.interface}.${m.name}${m.optional ? '?' : ''} (${m.kind}) @ ${g.file}`,
+        }))
+        .concat(g.members.length === 0 ? [{ key: JSON.stringify([g.module, g.interface, g.file]), label: `${g.module} ${g.interface} @ ${g.file}` }] : []),
+    );
+
+  section('declarationFiles', plain(a.declarationFiles), plain(freshDeclFiles));
+  section('imports', plain(a.imports), plain(freshImports));
+  section('augmentations', augs(a.augmentations), augs(freshAugs));
+  return out;
+}
 
 /**
  * 按区块列出新增与删除的条目（忽略 generatedAt 与 generator）。

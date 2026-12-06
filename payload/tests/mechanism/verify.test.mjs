@@ -659,6 +659,7 @@ test('verify 前置错误与退出码 2 边界：互斥参数、缺失 node_modu
     withCordis: false,
     upstreams: {},
     files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';\nexport function apply(ctx: Context) { void ctx; }\n`,
       'coupling.json': JSON.stringify({
         schemaVersion: 2,
         package: 'test-plugin',
@@ -1634,7 +1635,7 @@ export function read(s: Session, ev: SessionEventMap['model/selection']) {
   const vMigrated = runSeamCli(['verify', '--root', dir, '--types-root', migratedTypes]);
   assert.equal(vMigrated.code, 0, vMigrated.stderr + vMigrated.stdout);
 
-  // 1g. 作者删掉源码中的本地重声明（快照里还记着 anchored，但目标版本成员其实还在）→ 不误报 (0)
+  // 1g. 作者删掉源码中的本地重声明但未同步快照 → 1B 路径 X 前置拦截漂移 (2)；运行 scan --write 同步后通过 (0)
   writeFileSync(
     join(dir, 'src/index.ts'),
     `import type { Session, SessionEventMap } from '@deepseek-ai/dsh-session';
@@ -1648,8 +1649,13 @@ export function read(s: Session, ev: SessionEventMap['model/selection']) {
     '@deepseek-ai/dsh-session': { dts: sessionV1 },
     '@deepseek-ai/dsh-agent': { dts: agentV1 },
   });
-  const vRemovedLocal = runSeamCli(['verify', '--root', dir, '--types-root', unchangedTypes]);
-  assert.equal(vRemovedLocal.code, 0, vRemovedLocal.stderr + vRemovedLocal.stdout);
+  const vRemovedLocalStale = runSeamCli(['verify', '--root', dir, '--types-root', unchangedTypes]);
+  assert.equal(vRemovedLocalStale.code, 2, vRemovedLocalStale.stderr + vRemovedLocalStale.stdout);
+  assert.match(vRemovedLocalStale.stderr, /不同步.*augmentations/);
+
+  assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 0);
+  const vRemovedLocalSynced = runSeamCli(['verify', '--root', dir, '--types-root', unchangedTypes]);
+  assert.equal(vRemovedLocalSynced.code, 0, vRemovedLocalSynced.stderr + vRemovedLocalSynced.stdout);
 
   // 2. 多编译单元共享同一 .d.ts（Unit A 导入 dsh-agent 有上游锚定，Unit B 未导入 dsh-agent）：
   //    原版不误报 (0)，目标版本全包失去上游定义时准确阻断 (1)
@@ -2151,4 +2157,158 @@ export function apply(ctx: Context) {
   const rNoUpstream = runSeamCli(['verify', '--root', dir, '--types-root', brokenTypes]);
   assert.equal(rNoUpstream.code, 2, rNoUpstream.stderr + rNoUpstream.stdout);
   assert.match(rNoUpstream.stderr, /upstream/);
+});
+
+test('1B 路径 X：快照模式 verify 纯源码 AST 漂移守门（源码增删/挪动声明或删 import 判 exit 2，仅升级本地依赖不改源码照常以旧基线判 exit 1）', (t) => {
+  const sessionV1 = `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { id: string; title: string; }
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: { get(id: string): Session | undefined }; }
+}
+`;
+  const sessionV2DeletedTitle = `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { id: string; }
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: { get(id: string): Session | undefined }; }
+}
+`;
+  const v2Types = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': { dts: sessionV2DeletedTitle },
+  });
+
+  // 1. 核心离线升级路径：v1 建快照 → 仅升级本地 node_modules 到 v2（源码未改）→ 不误判漂移 exit 2，照常按旧基线报 [重声明锚定] exit 1
+  const upgradeDir = createPluginFixture(t, {
+    upstreams: { '@deepseek-ai/dsh-session': { dts: sessionV1 } },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type { Session } from '@deepseek-ai/dsh-session';
+declare module '@deepseek-ai/dsh-session' {
+  interface Session { title: string; }
+}
+export function apply(ctx: Context) {
+  const s: Session | undefined = ctx.sessions.get('1');
+  if (s) console.log(s.title);
+}
+`,
+    },
+  });
+  assert.equal(runSeamCli(['scan', '--write', '--root', upgradeDir]).code, 0);
+  writeFakeUpstream(upgradeDir, '@deepseek-ai/dsh-session', { dts: sessionV2DeletedTitle });
+  const rUpgrade = runSeamCli(['verify', '--root', upgradeDir]);
+  assert.equal(rUpgrade.code, 1, rUpgrade.stderr + rUpgrade.stdout);
+  assert.match(rUpgrade.stderr, /\[重声明锚定\]/);
+
+  // 2. 基线后新增 .ts declare module 但未重扫 → verify --types-root v2 判 exit 2（绝不漏放 exit 0）
+  const addAugDir = createPluginFixture(t, {
+    upstreams: { '@deepseek-ai/dsh-session': { dts: sessionV1 } },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type { Session } from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) {
+  const s: Session | undefined = ctx.sessions.get('1');
+  if (s) console.log(s.title);
+}
+`,
+    },
+  });
+  assert.equal(runSeamCli(['scan', '--write', '--root', addAugDir]).code, 0);
+  writeFileSync(
+    join(addAugDir, 'src', 'hack.ts'),
+    `import type {} from '@deepseek-ai/dsh-session';\ndeclare module '@deepseek-ai/dsh-session' {\n  interface Session { title: string; }\n}\n`,
+  );
+  const rAddAug = runSeamCli(['verify', '--root', addAugDir, '--types-root', v2Types]);
+  assert.equal(rAddAug.code, 2, rAddAug.stderr + rAddAug.stdout);
+  assert.match(rAddAug.stderr, /不同步.*augmentations/);
+
+  // 3. 基线后挪动 .ts declare module 到新文件但未重扫 → 判 exit 2
+  const moveAugDir = createPluginFixture(t, {
+    upstreams: { '@deepseek-ai/dsh-session': { dts: sessionV1 } },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type { Session } from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) {
+  const s: Session | undefined = ctx.sessions.get('1');
+  if (s) console.log(s.title);
+}
+`,
+      'src/aug.ts': `import type {} from '@deepseek-ai/dsh-session';
+declare module '@deepseek-ai/dsh-session' {
+  interface Session { title: string; }
+}
+`,
+    },
+  });
+  assert.equal(runSeamCli(['scan', '--write', '--root', moveAugDir]).code, 0);
+  rmSync(join(moveAugDir, 'src', 'aug.ts'));
+  writeFileSync(
+    join(moveAugDir, 'src', 'aug2.ts'),
+    `import type {} from '@deepseek-ai/dsh-session';\ndeclare module '@deepseek-ai/dsh-session' {\n  interface Session { title: string; }\n}\n`,
+  );
+  const rMoveAug = runSeamCli(['verify', '--root', moveAugDir, '--types-root', v2Types]);
+  assert.equal(rMoveAug.code, 2, rMoveAug.stderr + rMoveAug.stdout);
+  assert.match(rMoveAug.stderr, /不同步.*augmentations/);
+
+  // 4. 基线后在已存在的独立 .d.ts 内新增 declare module 成员但未重扫 → 判 exit 2
+  const editDtsDir = createPluginFixture(t, {
+    upstreams: { '@deepseek-ai/dsh-session': { dts: sessionV1 } },
+    files: {
+      'types/env.d.ts': `import type {} from '@deepseek-ai/dsh-session';\n`,
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type { Session } from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) {
+  const s: Session | undefined = ctx.sessions.get('1');
+  if (s) console.log(s.title);
+}
+`,
+    },
+  });
+  assert.equal(runSeamCli(['scan', '--write', '--root', editDtsDir]).code, 0);
+  writeFileSync(
+    join(editDtsDir, 'types', 'env.d.ts'),
+    `import type {} from '@deepseek-ai/dsh-session';\ndeclare module '@deepseek-ai/dsh-session' {\n  interface Session { title: string; }\n}\n`,
+  );
+  const rEditDts = runSeamCli(['verify', '--root', editDtsDir, '--types-root', v2Types]);
+  assert.equal(rEditDts.code, 2, rEditDts.stderr + rEditDts.stdout);
+  assert.match(rEditDts.stderr, /不同步.*augmentations/);
+
+  // 5. 基线后源码删掉提供锚定的 import 但未重扫 → 判 exit 2（绝不误报上游已删除 exit 1）
+  const dropImpDir = createPluginFixture(t, {
+    upstreams: {
+      '@deepseek-ai/dsh-session': { dts: `export interface SessionEventMap { 'base/ev': string; }\n` },
+      '@deepseek-ai/dsh-agent': {
+        dts: `import type {} from '@deepseek-ai/dsh-session';\ndeclare module '@deepseek-ai/dsh-session' {\n  interface SessionEventMap { 'model/selection': number; }\n}\n`,
+      },
+    },
+    files: {
+      'src/index.ts': `import type {} from '@deepseek-ai/dsh-session';
+import type {} from '@deepseek-ai/dsh-agent';
+declare module '@deepseek-ai/dsh-session' {
+  interface SessionEventMap { 'model/selection': number; }
+}
+export const ok = 1;
+`,
+    },
+  });
+  assert.equal(runSeamCli(['scan', '--write', '--root', dropImpDir]).code, 0);
+  writeFileSync(
+    join(dropImpDir, 'src', 'index.ts'),
+    `import type {} from '@deepseek-ai/dsh-session';\ndeclare module '@deepseek-ai/dsh-session' {\n  interface SessionEventMap { 'model/selection': number; }\n}\nexport const ok = 1;\n`,
+  );
+  const rDropImp = runSeamCli(['verify', '--root', dropImpDir]);
+  assert.equal(rDropImp.code, 2, rDropImp.stderr + rDropImp.stdout);
+  assert.match(rDropImp.stderr, /不同步.*imports/);
+
+  // 6. 基线后新增独立 .d.ts 但未重扫 → 判 exit 2
+  const addDtsDir = createPluginFixture(t, {
+    upstreams: { '@deepseek-ai/dsh-session': { dts: sessionV1 } },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';\nexport function apply(ctx: Context) { void ctx; }\n`,
+    },
+  });
+  assert.equal(runSeamCli(['scan', '--write', '--root', addDtsDir]).code, 0);
+  mkdirSync(join(addDtsDir, 'types'), { recursive: true });
+  writeFileSync(join(addDtsDir, 'types', 'extra.d.ts'), `export {};\n`);
+  const rAddDts = runSeamCli(['verify', '--root', addDtsDir]);
+  assert.equal(rAddDts.code, 2, rAddDts.stderr + rAddDts.stdout);
+  assert.match(rAddDts.stderr, /不同步.*declarationFiles/);
 });

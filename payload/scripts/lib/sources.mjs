@@ -25,6 +25,11 @@ import { upstreamDependencies } from './package-json.mjs';
  */
 
 export const MODULE_RE = /^@deepseek-ai\/[a-z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*$/;
+export const IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+export const NAME_RE = /^[^\u0000-\u001f\r\n]{1,200}$/;
+
+/** @param {string} s */
+export const isSafeName = (s) => typeof s === 'string' && NAME_RE.test(s);
 
 const TS_EXT = ['.ts', '.tsx', '.mts', '.cts'];
 const TEST_EXT = [...TS_EXT, '.js', '.jsx', '.mjs', '.cjs'];
@@ -443,6 +448,98 @@ export function collectImportedPackages(ts, files, excludedModules) {
 export function packageOfModule(spec) {
   const m = /^(@deepseek-ai\/[^/]+)/.exec(spec);
   return m ? m[1] : null;
+}
+
+/**
+ * 从单个 SourceFile AST 提取引用的真实 `@deepseek-ai/*` 模块说明符（不含本地自定义模块声明）。
+ * @param {TS} ts
+ * @param {import('typescript').SourceFile} sf
+ * @param {ReadonlySet<string>} [ambientModules]
+ * @returns {string[]}
+ */
+export function collectImportsFromSourceFile(ts, sf, ambientModules) {
+  const SK = ts.SyntaxKind;
+  /** @type {Set<string>} */
+  const out = new Set();
+  /** @param {import('typescript').Node} node */
+  const visit = (node) => {
+    /** @type {import('typescript').Expression | undefined} */
+    let spec;
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) spec = node.moduleSpecifier;
+    else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) spec = node.moduleReference.expression;
+    else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) spec = /** @type {import('typescript').Expression} */ (node.argument.literal);
+    else if (ts.isCallExpression(node) && node.expression.kind === SK.ImportKeyword) spec = node.arguments[0];
+    if (spec && ts.isStringLiteralLike(spec) && spec.text.startsWith('@deepseek-ai/') && MODULE_RE.test(spec.text)) {
+      if (!ambientModules?.has(spec.text)) out.add(spec.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return [...out].sort(cmp);
+}
+
+/**
+ * 从单个 SourceFile（.ts 或包内独立 .d.ts）AST 提取针对真实 `@deepseek-ai/*` 模块编写的 `declare module` 接口扩展。
+ * @param {TS} ts
+ * @param {import('typescript').SourceFile} sf
+ * @param {string} root
+ * @param {ReadonlySet<string>} [ambientModules]
+ * @returns {{ module: string, interface: string, members: { kind: 'property' | 'method', name: string, optional?: true }[], file: string }[]}
+ */
+export function collectAugmentationsFromSourceFile(ts, sf, root, ambientModules) {
+  /** @type {{ module: string, interface: string, members: { kind: 'property' | 'method', name: string, optional?: true }[], file: string }[]} */
+  const out = [];
+  const file = relPath(root, sf.fileName);
+  for (const stmt of sf.statements) {
+    if (!ts.isModuleDeclaration(stmt) || !ts.isStringLiteral(stmt.name)) continue;
+    const moduleName = stmt.name.text;
+    if (!MODULE_RE.test(moduleName) || ambientModules?.has(moduleName) || !stmt.body || !ts.isModuleBlock(stmt.body)) continue;
+    for (const decl of stmt.body.statements) {
+      if (!ts.isInterfaceDeclaration(decl) || !IDENT_RE.test(decl.name.text)) continue;
+      /** @type {{ kind: 'property' | 'method', name: string, optional?: true }[]} */
+      const list = [];
+      for (const m of decl.members) {
+        const n = m.name;
+        if (!n || !(ts.isIdentifier(n) || ts.isStringLiteralLike(n) || ts.isNumericLiteral(n)) || !isSafeName(n.text)) continue;
+        if (ts.isPropertySignature(m)) {
+          list.push(m.questionToken ? { kind: 'property', name: n.text, optional: true } : { kind: 'property', name: n.text });
+        } else if (ts.isMethodSignature(m)) {
+          list.push({ kind: 'method', name: n.text });
+        } else if (ts.isGetAccessorDeclaration(m) || ts.isSetAccessorDeclaration(m)) {
+          list.push({ kind: 'property', name: n.text });
+        }
+      }
+      out.push({ module: moduleName, interface: decl.name.text, members: list, file });
+    }
+  }
+  return out;
+}
+
+/**
+ * 仅基于纯源码 AST（不构造 Program、不读取 node_modules）提取与上游版本无关的源码结构清单，
+ * 供快照模式 `verify` 在前置阶段拦截相对 `coupling.json` 的结构漂移。
+ * @param {TS} ts
+ * @param {string} root
+ * @param {readonly string[]} files 全部编译单元的源码与独立 .d.ts 绝对路径
+ * @param {readonly string[]} declarationFiles 全部编译单元的独立 .d.ts 绝对路径
+ * @param {ReadonlySet<string>} [ambientModules]
+ * @returns {{ declarationFiles: string[], imports: string[], augmentations: { module: string, interface: string, members: { kind: 'property' | 'method', name: string, optional?: true }[], file: string }[] }}
+ */
+export function collectSourceStructure(ts, root, files, declarationFiles, ambientModules) {
+  /** @type {Set<string>} */
+  const imports = new Set();
+  /** @type {{ module: string, interface: string, members: { kind: 'property' | 'method', name: string, optional?: true }[], file: string }[]} */
+  const augmentations = [];
+  for (const file of files) {
+    const sf = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+    for (const m of collectImportsFromSourceFile(ts, sf, ambientModules)) imports.add(m);
+    for (const a of collectAugmentationsFromSourceFile(ts, sf, root, ambientModules)) augmentations.push(a);
+  }
+  return {
+    declarationFiles: [...new Set(declarationFiles.map((f) => relPath(root, f)))].sort(cmp),
+    imports: [...imports].sort(cmp),
+    augmentations,
+  };
 }
 
 /** @param {string} root @param {string} file */

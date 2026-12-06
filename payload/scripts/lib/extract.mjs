@@ -1,13 +1,13 @@
 // 耦合面提取：按编译单元在本地环境的 P / N 双世界中提取 tsc 编译层数据（显式耦合清单 + 参照基线）与隐含依赖。
 
-import { IDENT_RE, isSafeLiteral, isSafeName } from './coupling.mjs';
+import { isSafeLiteral, isSafeName } from './coupling.mjs';
 import { UnverifiedError } from './errors.mjs';
 import { detectImplicit, localContextInjectImplicitDeps, undeclaredContextImplicitDeps } from './implicit.mjs';
 import { findLocalUpstreamDir } from './locate.mjs';
 import { manifestName, upstreamDependencies } from './package-json.mjs';
 import { CORDIS, createPathModel, partitionLocalOnlyAugmentations, resolveScriptDeclaredUpstreamFiles } from './path-model.mjs';
 import {
-  MODULE_RE,
+  collectAugmentationsFromSourceFile,
   collectCompileUnits,
   collectDeclaredUpstreamModules,
   collectImportedPackages,
@@ -464,30 +464,6 @@ function analyzeUnit(ts, real, nullable, host, options, root, unitFiles, ambient
   /** @param {import('typescript').Node} node */
   const hasStatic = (node) => ts.canHaveModifiers(node) && (ts.getModifiers(node) ?? []).some((m) => m.kind === SK.StaticKeyword);
 
-  /** @param {import('typescript').SourceFile} sf */
-  function collectAugmentations(sf) {
-    for (const stmt of sf.statements) {
-      if (!ts.isModuleDeclaration(stmt) || !ts.isStringLiteral(stmt.name)) continue;
-      const moduleName = stmt.name.text;
-      if (!MODULE_RE.test(moduleName) || ambient.modules.has(moduleName) || !stmt.body || !ts.isModuleBlock(stmt.body)) continue;
-      for (const decl of stmt.body.statements) {
-        if (!ts.isInterfaceDeclaration(decl) || !IDENT_RE.test(decl.name.text)) continue;
-        /** @type {AugmentationMember[]} */
-        const list = [];
-        for (const m of decl.members) {
-          const n = m.name;
-          if (!n || !(ts.isIdentifier(n) || ts.isStringLiteralLike(n)) || !isSafeName(n.text)) continue;
-          if (ts.isPropertySignature(m)) {
-            list.push(m.questionToken ? { kind: 'property', name: n.text, optional: true } : { kind: 'property', name: n.text });
-          } else if (ts.isMethodSignature(m)) {
-            list.push({ kind: 'method', name: n.text });
-          }
-        }
-        augmentations.push({ module: moduleName, interface: decl.name.text, members: list, file: relPath(root, sf.fileName) });
-      }
-    }
-  }
-
   /** @param {import('typescript').Node} node */
   function visit(node) {
     if (ts.isCallExpression(node)) {
@@ -551,8 +527,12 @@ function analyzeUnit(ts, real, nullable, host, options, root, unitFiles, ambient
     ts.forEachChild(node, visit);
   }
 
+  for (const sf of files) {
+    for (const aug of collectAugmentationsFromSourceFile(ts, sf, root, ambient.modules)) {
+      augmentations.push(aug);
+    }
+  }
   for (const sf of codeFiles) {
-    collectAugmentations(sf);
     visit(sf);
   }
 

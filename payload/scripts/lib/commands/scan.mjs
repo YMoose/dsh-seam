@@ -258,7 +258,7 @@ export function runScanOnTarget(target, opts) {
   log.info(`包：${snap.package}（配置：${formatTsconfigLabel(scan.activeTsconfigs)}；TypeScript ${scan.typescript.version} / ${scan.typescript.source}）`);
   printTsFallbackNotice(scan.typescript);
   log.info(`显式导入：${snap.imports.length} 个${snap.imports.length ? `（${snap.imports.join(', ')}）` : ''}`);
-  log.info(`独立声明文件：${snap.declarationFiles.length} 个；内联扩展：${snap.augmentations.length} 处`);
+  log.info(`独立声明文件：${snap.declarationFiles.length} 个；接口扩展：${snap.augmentations.length} 处`);
   log.info(`依赖服务（inject）：${snap.injectedServices.length} 个${snap.injectedServices.length ? `（${snap.injectedServices.join(', ')}）` : ''}`);
   log.info(`Context 属性：已声明 ${snap.contextProperties.declared.length} 个，未声明 ${snap.contextProperties.undeclared.length} 个`);
   log.info(`事件监听（hooks）：${snap.hooks.length} 处（已声明 ${snap.hooks.filter((h) => h.declared).length} 处）`);

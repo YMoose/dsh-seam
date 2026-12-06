@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { flag, stringArrayOption, stringOption } from '../args.mjs';
 import { runAssemblyChecks } from '../assembly.mjs';
-import { COUPLING_FILE, buildSnapshot, loadSnapshot, requiredPackages } from '../coupling.mjs';
+import { COUPLING_FILE, buildSnapshot, diffSourceStructure, loadSnapshot, requiredPackages } from '../coupling.mjs';
 import { runDtsCheck } from '../dts-check.mjs';
 import { createUpstreamCache, prepareEnvironment, resolveHostVersion } from '../env.mjs';
 import { EXIT_OK, EXIT_VIOLATION, UnverifiedError } from '../errors.mjs';
@@ -16,7 +16,13 @@ import { log } from '../log.mjs';
 import { manifestAdvisory } from '../package-json.mjs';
 import { formatLocalOnlyAugmentationGroup, groupLocalOnlyAugmentations, partitionLocalOnlyAugmentations } from '../path-model.mjs';
 import { discoverWorkspacePlugins, runRecursiveOnPlugins } from '../recursive.mjs';
-import { collectCompileUnits, collectDeclaredUpstreamModules, collectImportedPackages, collectLocalAmbientModules } from '../sources.mjs';
+import {
+  collectCompileUnits,
+  collectDeclaredUpstreamModules,
+  collectImportedPackages,
+  collectLocalAmbientModules,
+  collectSourceStructure,
+} from '../sources.mjs';
 import { loadTypeScript, typescriptFallbackNotice } from '../ts-loader.mjs';
 import { verifyCompileUnits } from '../verify-source.mjs';
 
@@ -179,6 +185,23 @@ export async function runVerifyOnTarget(target, opts) {
     allDeclFiles.length > 0
       ? collectLocalAmbientModules(ts, target.root, allDeclFiles, target.manifest, snapshot.upstream.packages)
       : { decls: [], modules: new Set() };
+
+  // 快照模式下基于纯源码 AST 核对 declarationFiles / imports / augmentations 未相对 coupling.json 发生结构漂移
+  // （不依赖本地 node_modules 类型，因此仅升级本地依赖而不改源码时不会误判漂移）
+  if (dataMode === 'snapshot') {
+    const structure = collectSourceStructure(ts, target.root, plan.allFiles, plan.allDeclarationFiles, ambient.modules);
+    const drift = diffSourceStructure(snapshot, structure);
+    if (drift.length > 0) {
+      const sections = drift.map((d) => d.section).join('、');
+      const details = drift
+        .flatMap((d) => [...d.added.map((x) => `+ [${d.section}] ${x}`), ...d.removed.map((x) => `- [${d.section}] ${x}`)])
+        .join('\n  ');
+      throw new UnverifiedError(`${COUPLING_FILE} 与当前源码结构不同步（${sections}）：\n  ${details}`, {
+        hint: `请先运行 scan --write 更新 ${COUPLING_FILE}`,
+      });
+    }
+  }
+
   const extraDeclPackages = allDeclFiles.length > 0 ? collectImportedPackages(ts, allDeclFiles, ambient.modules) : [];
   const packages = requiredPackages(snapshot, extraDeclPackages);
 
