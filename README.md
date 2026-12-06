@@ -152,7 +152,7 @@ npx github:YMoose/dsh-seam#v0.1.0 verify --repo .
 
 - `coupling.json` 耦合面快照（工具 `scan --write` 生成）：静态验证的参照基线，也是测试库在运行期读取 `injectedServices` 的耦合面数据。
 - 验证脚本（`scripts/`）与 DSH 耦合面测试库（`tests/seam/`）（工具 `sync` 同步）：验证脚本负责静态快照校验、源码单独编译验证与隐含依赖覆盖核对；测试库专注于 Cordis 运行层，仅依赖 `@deepseek-ai/cordis` 与 Node.js 内置模块，优先适配 Vitest、兼容 `node:test`，在测试运行期提供 `mountPlugin`、`createMockService`、事件派发校验原语（`emit` / `parallel` / `serial` / `bail` / `waterfall`）与 `runSeamTests`。
-- 用户定义测试（如 `tests/seam.test.ts`，插件开发者自建维护）：使用 `defineSeamTest(id, fn)` 关联源码隐含依赖的唯一标识并编写运行时测试，通过 `runSeamTests({ plugin, tests, stubs })` 接入测试框架，由测试库执行真实 `new Context()` 插件挂载与真实交互校验（拦截零交互空函数 `() => {}` 假通过）。
+- 用户定义测试（如 `tests/seam.test.ts`，插件开发者自建维护）：使用 `defineSeamTest(id, fn)` 关联源码隐含依赖的唯一标识并编写运行时测试，通过 `runSeamTests({ plugin, tests, stubs })` 接入测试框架，由测试库执行真实 `new Context()` 插件挂载与真实交互校验（拦截零交互空函数 `() => {}` 假通过）。当前 `runSeamTests` 聚焦于经由 `mountPlugin` 与事件派发验证的 Cordis 挂载型用例；浏览器端 UI 渲染（如 `@deepseek-ai/dsh-client-test-runtime` 与 React 组件测试）及无需挂载插件的独立纯函数，暂由插件仓自身的 DSH 与 React 测试直接覆盖。
 
 接入步骤：
 
