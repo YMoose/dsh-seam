@@ -6,10 +6,10 @@ DeepSeek Harness（DSH）Cordis 插件上游兼容性检查工具——在插件
 
 ```sh
 # 零配置快速检查（不向仓库写入任何文件，直接验证当前仓库与已安装 DSH 依赖的兼容性）
-npx github:YMoose/dsh-seam#v0.1.0 verify --repo .
+npx github:YMoose/dsh-seam#v0.2.0 verify --repo .
 
 # 不修改本地 package.json 与 node_modules，提前跨版本预演目标 DSH 版本的兼容性
-npx github:YMoose/dsh-seam#v0.1.0 verify --repo . --upstream next
+npx github:YMoose/dsh-seam#v0.2.0 verify --repo . --upstream next
 ```
 
 典型输出：
@@ -97,7 +97,7 @@ usage: dsh-seam <command> [options]
 检查严格度与接入深度成正比（[design.md §3](docs/design.md#3-渐进式接入)），插件可按阶段平滑升级：
 
 - 操作单位与 workspace 发现：`scan` / `verify` 以单个 DSH 插件 npm 包根目录为基本单位（通过 `package.json` 依赖段声明 `@deepseek-ai/*`、或包含 `dsh` / 非空 `engines.dsh` 字段识别），支持向上查找 workspace 根目录的 `node_modules/@deepseek-ai`；monorepo 根目录使用 `--recursive` 逐包检查。未定位到合法插件包或 `--recursive` 命中 0 个插件子包时返回 `exit 2`。
-- 版本固定约定：以下示例统一使用 `#v0.1.0`。在对应正式 tag 发布前，请替换为具体提交哈希 `#<commit-sha>` 或本地路径 `node /path/to/dsh-seam/cli.mjs`。CI 中请固定 `#<ref>`，不要跟随浮动分支。
+- 版本固定约定：以下示例统一使用 `#v0.2.0`。在对应正式 tag 发布前，请替换为具体提交哈希 `#<commit-sha>` 或本地路径 `node /path/to/dsh-seam/cli.mjs`。CI 中请固定 `#<ref>`，不要跟随浮动分支。
 - 环境要求：Node.js ≥ 24.9；优先加载插件包自身安装的 `typescript`，未安装或遇到尚未暴露经典 Compiler API 的 `typescript@7.0.x` 时，自动回退至工具侧 5.x/6.x 编译器内核（已在 6.0.3 上验证）。测试套件模式还要求测试位于 `tests/`，且插件仓具备既有的 Vitest 或 `node:test` 测试管线。
 
 ### 3.1 三种接入模式对比
@@ -112,13 +112,13 @@ usage: dsh-seam <command> [options]
 
 ```sh
 # 1. 在内存中提取参照基线并针对当前 node_modules 执行单独编译与非空核对
-npx github:YMoose/dsh-seam#v0.1.0 verify --repo .
+npx github:YMoose/dsh-seam#v0.2.0 verify --repo .
 
 # 2. 跨版本预演目标上游版本（不改动本地依赖）
-npx github:YMoose/dsh-seam#v0.1.0 verify --repo . --upstream next
+npx github:YMoose/dsh-seam#v0.2.0 verify --repo . --upstream next
 
 # 3. 查看耦合面摘要与隐含依赖列表（若需隔离测试/脚本，可指定生产 tsconfig）
-npx github:YMoose/dsh-seam#v0.1.0 scan --root . --tsconfig tsconfig.build.json
+npx github:YMoose/dsh-seam#v0.2.0 scan --root . --tsconfig tsconfig.build.json
 ```
 
 ### 3.3 单文件契约模式
@@ -128,9 +128,9 @@ npx github:YMoose/dsh-seam#v0.1.0 scan --root . --tsconfig tsconfig.build.json
 1. 生成并提交 `coupling.json`（若需指定生产 `tsconfig`，写入时传一次 `--tsconfig` 即可持久记录）：
 
 ```sh
-npx github:YMoose/dsh-seam#v0.1.0 scan --root . --write
+npx github:YMoose/dsh-seam#v0.2.0 scan --root . --write
 # 如需隔离测试/脚本或同时检查多份配置，例如：
-# npx github:YMoose/dsh-seam#v0.1.0 scan --root . --write --tsconfig tsconfig.build.json
+# npx github:YMoose/dsh-seam#v0.2.0 scan --root . --write --tsconfig tsconfig.build.json
 git add coupling.json
 ```
 
@@ -138,10 +138,10 @@ git add coupling.json
 
 ```sh
 # 检查 1：防止修改插件源码后忘记同步更新 coupling.json
-npx github:YMoose/dsh-seam#v0.1.0 scan --root . --check
+npx github:YMoose/dsh-seam#v0.2.0 scan --root . --check
 
 # 检查 2：按 coupling.json 参照基线执行装配层检查、源码单独编译、非空核对与独立 .d.ts 检查
-npx github:YMoose/dsh-seam#v0.1.0 verify --repo .
+npx github:YMoose/dsh-seam#v0.2.0 verify --repo .
 ```
 
 > 默认 `scan --check` 仅校验 `coupling.json` 与源码是否同步，隐含依赖只在终端逐条提示、不阻断 CI（`exit 0`）；开启隐含依赖标识对账门禁需追加 `--implicit`（见 §3.4）。
@@ -158,7 +158,7 @@ npx github:YMoose/dsh-seam#v0.1.0 verify --repo .
 
 ```sh
 # 1. 同步验证脚本与 DSH 耦合面测试库
-npx github:YMoose/dsh-seam#v0.1.0 sync
+npx github:YMoose/dsh-seam#v0.2.0 sync
 
 # 2. 生成或更新 coupling.json（编写 tests/seam.test.ts 关联 scan 列出的隐含依赖）
 node scripts/dsh-seam.mjs scan --write
