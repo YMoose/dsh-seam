@@ -108,6 +108,26 @@ function printNotices(snap, scan, manifest) {
 }
 
 /**
+ * 供 `scan --write` 读取已有快照用于幂等比对与沿用显式 `tsconfig`：
+ * 仅允许旧版或结构不完整的快照（`UnverifiedError`）被原地迁移重写，其余非预期内部异常直接向上抛出。
+ * @param {string} root
+ * @param {(raw: unknown) => import('../coupling.mjs').Snapshot} [validate]
+ * @returns {import('../coupling.mjs').Snapshot | null}
+ */
+export function readExistingSnapshotForWrite(root, validate = validateSnapshot) {
+  const raw = readRawSnapshot(root);
+  if (raw === null) return null;
+  checkSchemaVersion(raw, { allowLegacy: true });
+  try {
+    return validate(raw);
+  } catch (err) {
+    if (!(err instanceof UnverifiedError)) throw err;
+    // 旧版（schemaVersion < 当前版本）或字段不完整的文件允许被 --write 原地迁移重写
+    return null;
+  }
+}
+
+/**
  * 在单个已定位的插件包上执行 scan。
  * @param {import('../locate.mjs').PluginTarget} target
  * @param {{ write: boolean, check: boolean, implicit: boolean, json?: boolean, tsconfigs?: string[] }} opts
@@ -124,16 +144,7 @@ export function runScanOnTarget(target, opts) {
   }
 
   if (opts.write) {
-    const raw = readRawSnapshot(target.root);
-    if (raw !== null) checkSchemaVersion(raw, { allowLegacy: true });
-    let existing = null;
-    if (raw !== null) {
-      try {
-        existing = validateSnapshot(raw);
-      } catch {
-        // 旧版（schemaVersion < 当前版本）或字段不完整的文件允许被 --write 原地迁移重写
-      }
-    }
+    const existing = readExistingSnapshotForWrite(target.root);
     const explicitTsconfigs = opts.tsconfigs ?? existing?.tsconfig ?? null;
     const scan = scanPlugin(target, { explicitTsconfigs });
     const fresh = buildSnapshot(scan);

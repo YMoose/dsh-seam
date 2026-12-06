@@ -4,7 +4,9 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { readExistingSnapshotForWrite } from '../../scripts/lib/commands/scan.mjs';
 import { SCHEMA_VERSION, buildSnapshot } from '../../scripts/lib/coupling.mjs';
+import { UnverifiedError } from '../../scripts/lib/errors.mjs';
 import { scanPlugin } from '../../scripts/lib/extract.mjs';
 import { locatePlugin } from '../../scripts/lib/locate.mjs';
 import { ROOT_CLI, createPluginFixture, runSeamCli } from './helpers.mjs';
@@ -690,4 +692,30 @@ export function apply(ctx: Context) {
   const rDtsScan = runSeamCli(['scan', '--root', brokenDts]);
   assert.equal(rDtsScan.code, 2, rDtsScan.stderr + rDtsScan.stdout);
   assert.match(rDtsScan.stderr, /语法错误.*src\/broken\.d\.ts/);
+});
+
+test('scan --write 读取已有快照时仅捕获 UnverifiedError（允许旧版/缺字段迁移），非预期内部异常直接向上抛出', (t) => {
+  const dir = createPluginFixture(t, {
+    files: {
+      'src/index.ts': `export const ok = 1;\n`,
+      'coupling.json': JSON.stringify({ schemaVersion: 1, legacy: true }),
+    },
+  });
+
+  // 1. 旧版或结构不完整快照（抛出 UnverifiedError）→ 返回 null 交由 --write 原地迁移
+  assert.equal(readExistingSnapshotForWrite(dir), null);
+
+  // 2. 高版本快照 → 在进入 validateSnapshot 前由 checkSchemaVersion 拒绝（抛出 UnverifiedError）
+  writeFileSync(join(dir, 'coupling.json'), JSON.stringify({ schemaVersion: SCHEMA_VERSION + 1 }));
+  assert.throws(() => readExistingSnapshotForWrite(dir), UnverifiedError);
+
+  // 3. 校验器内部抛出非 UnverifiedError（如 TypeError）→ 严禁被裸 catch 吞掉，必须直接向上抛出
+  writeFileSync(join(dir, 'coupling.json'), JSON.stringify({ schemaVersion: SCHEMA_VERSION }));
+  assert.throws(
+    () =>
+      readExistingSnapshotForWrite(dir, () => {
+        throw new TypeError('simulated internal validate bug');
+      }),
+    (err) => err instanceof TypeError && /simulated internal validate bug/.test(err.message),
+  );
 });
