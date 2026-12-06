@@ -266,7 +266,6 @@ npm test
 
 - 问题空间与职责边界：[docs/problem-scope.md](docs/problem-scope.md)
 - 核心设计与验证机制：[docs/design.md](docs/design.md)
-- 文档与沟通写作用词标准：[docs/writing-standard.md](docs/writing-standard.md)
 - 开发契约与工程红线：[AGENTS.md](AGENTS.md)
 
 本仓库日常自检命令（要求 Node.js ≥ 24.9）：
