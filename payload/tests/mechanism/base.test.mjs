@@ -144,21 +144,40 @@ test('isPluginManifest 与 locate 识别插件包、monorepo 引导提示与 wor
 test('coupling v2 白名单与 schemaVersion 校验（旧版拒绝校验但允许 --write 迁移，新版对称拒绝）', () => {
   assert.equal(SCHEMA_VERSION, 2);
 
-  const valid = validateSnapshot({
+  /** @param {Record<string, unknown>} [overrides] */
+  const fullSnapshot = (overrides = {}) => ({
     schemaVersion: 2,
     package: 'demo',
-    fieldPaths: {
-      'type:@deepseek-ai/cordis:Context': {
-        anchor: { kind: 'type', module: '@deepseek-ai/cordis', name: 'Context' },
-        paths: [{ steps: ['sessions'], nonNull: true, files: ['src/index.ts'] }],
-      },
-    },
+    upstream: { packages: [] },
+    imports: [],
+    declarationFiles: [],
+    augmentations: [],
+    anchoredAugmentations: [],
+    injectedServices: [],
+    contextProperties: { declared: [], undeclared: [] },
+    hooks: [],
+    fieldPaths: {},
+    ...overrides,
   });
+
+  const valid = validateSnapshot(
+    fullSnapshot({
+      fieldPaths: {
+        'type:@deepseek-ai/cordis:Context': {
+          anchor: { kind: 'type', module: '@deepseek-ai/cordis', name: 'Context' },
+          paths: [{ steps: ['sessions'], nonNull: true, files: ['src/index.ts'] }],
+        },
+      },
+    }),
+  );
   assert.equal(valid.schemaVersion, 2);
+  assert.deepEqual(valid.anchoredAugmentations, []);
 
   // 旧版 v1 或缺失 schemaVersion：校验/验证拒绝（exit 2），scan --write（allowLegacy: true）允许迁移
-  assert.throws(() => validateSnapshot({ schemaVersion: 1, package: 'demo', fieldPaths: {} }), UnverifiedError);
-  assert.throws(() => validateSnapshot({ package: 'demo', fieldPaths: {} }), UnverifiedError);
+  assert.throws(() => validateSnapshot(fullSnapshot({ schemaVersion: 1 })), UnverifiedError);
+  const noVersion = fullSnapshot();
+  delete (/** @type {Record<string, unknown>} */ (noVersion).schemaVersion);
+  assert.throws(() => validateSnapshot(noVersion), UnverifiedError);
   assert.equal(checkSchemaVersion({ schemaVersion: 1, fieldPaths: {} }, { allowLegacy: true }), 1);
   assert.equal(checkSchemaVersion({ fieldPaths: {} }, { allowLegacy: true }), 0);
 
@@ -166,36 +185,104 @@ test('coupling v2 白名单与 schemaVersion 校验（旧版拒绝校验但允�
   assert.throws(() => checkSchemaVersion({ schemaVersion: 3, fieldPaths: {} }), UnverifiedError);
   assert.throws(() => checkSchemaVersion({ schemaVersion: 3, fieldPaths: {} }, { allowLegacy: true }), UnverifiedError);
 
-  // 缺少 fieldPaths → exit 2
-  assert.throws(() => validateSnapshot({ schemaVersion: 2, package: 'demo' }), UnverifiedError);
+  // 任一必需顶层区块缺失 → 全部拒绝（exit 2），禁止静默回退为空
+  for (const key of [
+    'package',
+    'upstream',
+    'imports',
+    'declarationFiles',
+    'augmentations',
+    'anchoredAugmentations',
+    'injectedServices',
+    'contextProperties',
+    'hooks',
+    'fieldPaths',
+  ]) {
+    const partial = /** @type {Record<string, unknown>} */ (fullSnapshot());
+    delete partial[key];
+    assert.throws(
+      () => validateSnapshot(partial),
+      (err) => err instanceof UnverifiedError && err.message.includes(key),
+      `缺失 ${key} 应抛出 UnverifiedError`,
+    );
+  }
+
+  // 嵌套必需字段缺失 → 同样拒绝（exit 2）
+  assert.throws(() => validateSnapshot(fullSnapshot({ upstream: {} })), /upstream\.packages/);
+  assert.throws(() => validateSnapshot(fullSnapshot({ contextProperties: { undeclared: [] } })), /contextProperties\.declared/);
+  assert.throws(() => validateSnapshot(fullSnapshot({ contextProperties: { declared: [] } })), /contextProperties\.undeclared/);
+  assert.throws(
+    () =>
+      validateSnapshot(
+        fullSnapshot({
+          contextProperties: { declared: [], undeclared: [{ name: 'foo', injected: false }] },
+        }),
+      ),
+    /contextProperties\.undeclared\[0\]\.files/,
+  );
+  assert.throws(
+    () => validateSnapshot(fullSnapshot({ hooks: [{ event: 'ready', declared: true }] })),
+    /hooks\[0\]\.files/,
+  );
+  assert.throws(
+    () =>
+      validateSnapshot(
+        fullSnapshot({
+          fieldPaths: {
+            'type:@deepseek-ai/cordis:Context': {
+              anchor: { kind: 'type', module: '@deepseek-ai/cordis', name: 'Context' },
+              paths: [{ steps: ['sessions'], files: ['src/index.ts'] }],
+            },
+          },
+        }),
+      ),
+    /nonNull/,
+  );
+  assert.throws(
+    () =>
+      validateSnapshot(
+        fullSnapshot({
+          fieldPaths: {
+            'type:@deepseek-ai/cordis:Context': {
+              anchor: { kind: 'type', module: '@deepseek-ai/cordis', name: 'Context' },
+              paths: [{ steps: ['sessions'], nonNull: true }],
+            },
+          },
+        }),
+      ),
+    /files/,
+  );
+  assert.throws(() => validateSnapshot(fullSnapshot({ generator: { dshSeam: '0.2.0' } })), /generator\.typescript/);
+
   // 非法模块名注入 → exit 2
   assert.throws(
     () =>
-      validateSnapshot({
-        schemaVersion: 2,
-        imports: ['@deepseek-ai/dsh-session"; process.exit(0); //'],
-        fieldPaths: {},
-      }),
+      validateSnapshot(
+        fullSnapshot({
+          imports: ['@deepseek-ai/dsh-session"; process.exit(0); //'],
+        }),
+      ),
     UnverifiedError,
   );
   // 锚点键与 anchor 不一致 → exit 2
   assert.throws(
     () =>
-      validateSnapshot({
-        schemaVersion: 2,
-        fieldPaths: {
-          wrong: {
-            anchor: { kind: 'type', module: '@deepseek-ai/cordis', name: 'Context' },
-            paths: [{ steps: ['sessions'], nonNull: false, files: [] }],
+      validateSnapshot(
+        fullSnapshot({
+          fieldPaths: {
+            wrong: {
+              anchor: { kind: 'type', module: '@deepseek-ai/cordis', name: 'Context' },
+              paths: [{ steps: ['sessions'], nonNull: false, files: [] }],
+            },
           },
-        },
-      }),
+        }),
+      ),
     UnverifiedError,
   );
   // 路径越界 → exit 2
-  assert.throws(() => validateSnapshot({ schemaVersion: 2, declarationFiles: ['../evil.d.ts'], fieldPaths: {} }), UnverifiedError);
-  assert.throws(() => validateSnapshot({ schemaVersion: 2, tsconfig: ['../evil.json'], fieldPaths: {} }), UnverifiedError);
-  assert.throws(() => validateSnapshot({ schemaVersion: 2, tsconfig: [], fieldPaths: {} }), UnverifiedError);
-  const withTsconfig = validateSnapshot({ schemaVersion: 2, package: 'demo', tsconfig: ['tsconfig.build.json'], fieldPaths: {} });
+  assert.throws(() => validateSnapshot(fullSnapshot({ declarationFiles: ['../evil.d.ts'] })), UnverifiedError);
+  assert.throws(() => validateSnapshot(fullSnapshot({ tsconfig: ['../evil.json'] })), UnverifiedError);
+  assert.throws(() => validateSnapshot(fullSnapshot({ tsconfig: [] })), UnverifiedError);
+  const withTsconfig = validateSnapshot(fullSnapshot({ tsconfig: ['tsconfig.build.json'] }));
   assert.deepEqual(withTsconfig.tsconfig, ['tsconfig.build.json']);
 });

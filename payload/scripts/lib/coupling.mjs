@@ -26,7 +26,7 @@ import { TOOL_VERSION } from './version.mjs';
  * @property {string[]} imports
  * @property {string[]} declarationFiles
  * @property {{ module: string, interface: string, members: AugmentationMember[], file: string }[]} augmentations
- * @property {AnchoredAugmentation[]} [anchoredAugmentations]
+ * @property {AnchoredAugmentation[]} anchoredAugmentations
  * @property {string[]} injectedServices
  * @property {{ declared: string[], undeclared: { name: string, injected: boolean, files: string[] }[] }} contextProperties
  * @property {{ event: string, declared: boolean, files: string[] }[]} hooks
@@ -222,7 +222,7 @@ export function buildSnapshot(scan, options = {}) {
         file: a.file,
       }))
       .sort((x, y) => cmp(`${x.module}\0${x.interface}\0${x.file}`, `${y.module}\0${y.interface}\0${y.file}`)),
-    ...(anchoredAugmentations.length > 0 ? { anchoredAugmentations } : {}),
+    anchoredAugmentations,
     injectedServices: sortedUnique(scan.injectedServices),
     contextProperties: {
       declared: sortedUnique(scan.declaredContextProperties),
@@ -278,7 +278,7 @@ function normalizeLoaded(s) {
   }
   /** @type {AnchoredAugmentation[]} */
   const anchoredAugmentations = [];
-  if (s.anchoredAugmentations && s.anchoredAugmentations.length > 0) {
+  if (s.anchoredAugmentations.length > 0) {
     /** @type {Map<string, { module: string, interface: string, file: string, members: Set<string> }>} */
     const map = new Map();
     for (const a of s.anchoredAugmentations) {
@@ -313,7 +313,7 @@ function normalizeLoaded(s) {
         file: a.file,
       }))
       .sort((x, y) => cmp(`${x.module}\0${x.interface}\0${x.file}`, `${y.module}\0${y.interface}\0${y.file}`)),
-    ...(anchoredAugmentations.length > 0 ? { anchoredAugmentations } : {}),
+    anchoredAugmentations,
     injectedServices: sortedUnique(s.injectedServices),
     contextProperties: {
       declared: sortedUnique(s.contextProperties.declared),
@@ -345,7 +345,7 @@ export function requiredPackages(snapshot, extraPackages = []) {
     const p = packageOfModule(a.module);
     if (p) pkgs.add(p);
   }
-  for (const a of snapshot.anchoredAugmentations ?? []) {
+  for (const a of snapshot.anchoredAugmentations) {
     const p = packageOfModule(a.module);
     if (p) pkgs.add(p);
   }
@@ -442,31 +442,32 @@ export function validateSnapshot(raw) {
   const o = /** @type {Record<string, unknown>} */ (raw);
   /** @param {string} where @param {string} msg @returns {never} */
   const fail = (where, msg) => {
-    throw new UnverifiedError(`${COUPLING_FILE} 校验失败：${where}：${msg}`, { hint: '请修复该文件，或删除后运行 scan --write 重新生成' });
+    throw new UnverifiedError(`${COUPLING_FILE} 校验失败：${where}：${msg}`, { hint: '请修复该文件，或重新运行 scan --write' });
   };
   /** @param {unknown} v @param {string} where */
   const obj = (v, where) => {
+    if (v === undefined) fail(where, '缺少必需对象');
     if (!v || typeof v !== 'object' || Array.isArray(v)) fail(where, '必须是对象');
     return /** @type {Record<string, unknown>} */ (v);
   };
   /** @param {unknown} v @param {string} where */
   const arr = (v, where) => {
+    if (v === undefined) fail(where, '缺少必需数组');
     if (!Array.isArray(v)) fail(where, '必须是数组');
     return /** @type {unknown[]} */ (v);
   };
   /** @param {unknown} v @param {string} where @param {(s: string) => boolean} ok @returns {string[]} */
-  const strings = (v, where, ok) => {
-    if (v === undefined) return [];
-    return arr(v, where).map((s, i) => {
+  const strings = (v, where, ok) =>
+    arr(v, where).map((s, i) => {
       if (typeof s !== 'string' || !ok(s)) fail(`${where}[${i}]`, `非法取值 ${JSON.stringify(s)}`);
       return /** @type {string} */ (s);
     });
-  };
   /** @param {string} s */
   const safePath = (s) =>
     s.length > 0 && s.length <= 500 && !isAbsolute(s) && !s.startsWith('/') && !s.includes('\\') && !s.split('/').includes('..') && !/[\u0000-\u001f]/.test(s);
   /** @param {unknown} v @param {string} where */
   const bool = (v, where) => {
+    if (v === undefined) fail(where, '缺少必需布尔值');
     if (typeof v !== 'boolean') fail(where, '必须是布尔值');
     return /** @type {boolean} */ (v);
   };
@@ -548,14 +549,16 @@ export function validateSnapshot(raw) {
       const po = obj(p, pw);
       const steps = arr(po.steps, `${pw}.steps`).map((s, j) => step(s, `${pw}.steps[${j}]`));
       if (steps.length === 0) fail(`${pw}.steps`, '不能为空');
-      const nonNull = po.nonNull === undefined ? false : bool(po.nonNull, `${pw}.nonNull`);
+      const nonNull = bool(po.nonNull, `${pw}.nonNull`);
       return { steps, nonNull, files: strings(po.files, `${pw}.files`, safePath) };
     });
     fieldPaths[key] = { anchor: a, paths };
   }
 
-  const upstreamRaw = o.upstream === undefined ? {} : obj(o.upstream, 'upstream');
-  const cpRaw = o.contextProperties === undefined ? {} : obj(o.contextProperties, 'contextProperties');
+  if (o.package === undefined) fail('package', '缺少必需字符串');
+  if (typeof o.package !== 'string') fail('package', '必须是字符串');
+  const upstreamRaw = obj(o.upstream, 'upstream');
+  const cpRaw = obj(o.contextProperties, 'contextProperties');
 
   /** @type {string[] | undefined} */
   let tsconfig;
@@ -565,32 +568,28 @@ export function validateSnapshot(raw) {
     tsconfig = list;
   }
 
-  /** @type {AnchoredAugmentation[] | undefined} */
-  let anchoredAugmentations;
-  if (o.anchoredAugmentations !== undefined) {
-    anchoredAugmentations = arr(o.anchoredAugmentations, 'anchoredAugmentations').map((v, i) => {
-      const w = `anchoredAugmentations[${i}]`;
-      const a = obj(v, w);
-      if (typeof a.module !== 'string' || !MODULE_RE.test(a.module)) fail(`${w}.module`, '非法模块名');
-      if (typeof a.interface !== 'string' || !IDENT_RE.test(a.interface)) fail(`${w}.interface`, '非法接口名');
-      if (typeof a.file !== 'string' || !safePath(a.file)) fail(`${w}.file`, '非法文件路径');
-      const members = strings(a.members, `${w}.members`, isSafeName);
-      if (members.length === 0) fail(`${w}.members`, '不能为空');
-      return { module: /** @type {string} */ (a.module), interface: /** @type {string} */ (a.interface), members, file: /** @type {string} */ (a.file) };
-    });
-  }
+  const anchoredAugmentations = arr(o.anchoredAugmentations, 'anchoredAugmentations').map((v, i) => {
+    const w = `anchoredAugmentations[${i}]`;
+    const a = obj(v, w);
+    if (typeof a.module !== 'string' || !MODULE_RE.test(a.module)) fail(`${w}.module`, '非法模块名');
+    if (typeof a.interface !== 'string' || !IDENT_RE.test(a.interface)) fail(`${w}.interface`, '非法接口名');
+    if (typeof a.file !== 'string' || !safePath(a.file)) fail(`${w}.file`, '非法文件路径');
+    const members = strings(a.members, `${w}.members`, isSafeName);
+    if (members.length === 0) fail(`${w}.members`, '不能为空');
+    return { module: /** @type {string} */ (a.module), interface: /** @type {string} */ (a.interface), members, file: /** @type {string} */ (a.file) };
+  });
 
   /** @type {Snapshot} */
   const snapshot = {
     schemaVersion: version,
-    package: o.package === undefined ? '' : typeof o.package === 'string' ? o.package : fail('package', '必须是字符串'),
+    package: o.package,
     ...(tsconfig ? { tsconfig } : {}),
     upstream: {
       packages: strings(upstreamRaw.packages, 'upstream.packages', (s) => PACKAGE_RE.test(s)),
     },
     imports: strings(o.imports, 'imports', (s) => MODULE_RE.test(s)),
     declarationFiles: strings(o.declarationFiles, 'declarationFiles', (s) => safePath(s) && /\.d\.(ts|mts|cts)$/.test(s)),
-    augmentations: (o.augmentations === undefined ? [] : arr(o.augmentations, 'augmentations')).map((v, i) => {
+    augmentations: arr(o.augmentations, 'augmentations').map((v, i) => {
       const w = `augmentations[${i}]`;
       const a = obj(v, w);
       if (typeof a.module !== 'string' || !MODULE_RE.test(a.module)) fail(`${w}.module`, '非法模块名');
@@ -608,18 +607,18 @@ export function validateSnapshot(raw) {
       });
       return { module: /** @type {string} */ (a.module), interface: /** @type {string} */ (a.interface), members, file: /** @type {string} */ (a.file) };
     }),
-    ...(anchoredAugmentations && anchoredAugmentations.length > 0 ? { anchoredAugmentations } : {}),
+    anchoredAugmentations,
     injectedServices: strings(o.injectedServices, 'injectedServices', isSafeName),
     contextProperties: {
       declared: strings(cpRaw.declared, 'contextProperties.declared', isSafeName),
-      undeclared: (cpRaw.undeclared === undefined ? [] : arr(cpRaw.undeclared, 'contextProperties.undeclared')).map((v, i) => {
+      undeclared: arr(cpRaw.undeclared, 'contextProperties.undeclared').map((v, i) => {
         const w = `contextProperties.undeclared[${i}]`;
         const u = obj(v, w);
         if (typeof u.name !== 'string' || !isSafeName(u.name)) fail(`${w}.name`, '非法属性名');
         return { name: /** @type {string} */ (u.name), injected: bool(u.injected, `${w}.injected`), files: strings(u.files, `${w}.files`, safePath) };
       }),
     },
-    hooks: (o.hooks === undefined ? [] : arr(o.hooks, 'hooks')).map((v, i) => {
+    hooks: arr(o.hooks, 'hooks').map((v, i) => {
       const w = `hooks[${i}]`;
       const h = obj(v, w);
       if (typeof h.event !== 'string' || !NAME_RE.test(h.event)) fail(`${w}.event`, '非法事件名');
@@ -629,7 +628,9 @@ export function validateSnapshot(raw) {
   };
   if (o.generator !== undefined) {
     const g = obj(o.generator, 'generator');
-    snapshot.generator = { dshSeam: String(g.dshSeam ?? ''), typescript: String(g.typescript ?? '') };
+    if (typeof g.dshSeam !== 'string') fail('generator.dshSeam', '必须是字符串');
+    if (typeof g.typescript !== 'string') fail('generator.typescript', '必须是字符串');
+    snapshot.generator = { dshSeam: g.dshSeam, typescript: g.typescript };
   }
   if (o.generatedAt !== undefined) {
     if (typeof o.generatedAt !== 'string') fail('generatedAt', '必须是字符串');
@@ -690,7 +691,7 @@ export function diffSnapshots(disk, fresh) {
   section('augmentations', augs(a), augs(b));
   /** @param {Snapshot} s */
   const anchoredAugs = (s) =>
-    (s.anchoredAugmentations ?? []).flatMap((g) =>
+    s.anchoredAugmentations.flatMap((g) =>
       g.members.map((m) => ({
         key: JSON.stringify([g.module, g.interface, g.file, m]),
         label: `${g.module}#${g.interface}.${m} @ ${g.file}`,

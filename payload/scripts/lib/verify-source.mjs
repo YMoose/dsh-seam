@@ -281,7 +281,7 @@ export function verifyCompileUnits(params) {
   const nonNullKeys = collectNonNullBaselineKeys(snapshot);
   /** @type {Set<string>} */
   const baselineAnchoredKeys = new Set();
-  for (const g of snapshot.anchoredAugmentations ?? []) {
+  for (const g of snapshot.anchoredAugmentations) {
     for (const m of g.members) baselineAnchoredKeys.add(`${g.file}\0${g.module}\0${g.interface}\0${m}`);
   }
 

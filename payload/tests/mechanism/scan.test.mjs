@@ -90,6 +90,7 @@ export function apply(ctx: Context) {
   const snap = buildSnapshot(scan);
 
   assert.equal(snap.schemaVersion, SCHEMA_VERSION);
+  assert.deepEqual(snap.anchoredAugmentations, []);
   assert.deepEqual(snap.imports, ['@deepseek-ai/cordis', '@deepseek-ai/dsh-session']);
   assert.deepEqual(snap.declarationFiles, ['types/ext.d.ts']);
   assert.deepEqual(snap.upstream.packages, ['@deepseek-ai/cordis', '@deepseek-ai/dsh-session']);
@@ -315,7 +316,20 @@ export function apply(ctx: Context) {
   assert.equal(runSeamCli(['scan', '--check', '--root', dir]).code, 2);
   const migrated = runSeamCli(['scan', '--write', '--root', dir]);
   assert.equal(migrated.code, 0, migrated.stderr);
-  assert.equal(JSON.parse(readFileSync(join(dir, 'coupling.json'), 'utf8')).schemaVersion, 2);
+  const migratedJson = JSON.parse(readFileSync(join(dir, 'coupling.json'), 'utf8'));
+  assert.equal(migratedJson.schemaVersion, 2);
+  assert.deepEqual(migratedJson.anchoredAugmentations, []);
+
+  // 磁盘存在缺 anchoredAugmentations 或缺区块的残缺 v2 快照 → scan --check 拒绝(2)，scan --write 原地修复(0)
+  const missingAnchored = { ...migratedJson };
+  delete missingAnchored.anchoredAugmentations;
+  writeFileSync(join(dir, 'coupling.json'), JSON.stringify(missingAnchored));
+  const cMissingAnchored = runSeamCli(['scan', '--check', '--root', dir]);
+  assert.equal(cMissingAnchored.code, 2);
+  assert.match(cMissingAnchored.stderr, /anchoredAugmentations/);
+  const repaired = runSeamCli(['scan', '--write', '--root', dir]);
+  assert.equal(repaired.code, 0, repaired.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'coupling.json'), 'utf8')).anchoredAugmentations, []);
 
   // 磁盘存在更高 schemaVersion (>2) → scan --write 与 scan --check 对称返回 2
   writeFileSync(join(dir, 'coupling.json'), JSON.stringify({ schemaVersion: 99, fieldPaths: {} }));

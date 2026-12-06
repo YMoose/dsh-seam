@@ -2,7 +2,7 @@
 // 单文件契约模式、--types-root、0/0 合法插件（exit 0 + 显式提示）与前置 exit 2 边界。
 
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
@@ -619,6 +619,7 @@ test('verify 前置错误与退出码 2 边界：互斥参数、缺失 node_modu
       imports: ['@deepseek-ai/cordis'],
       declarationFiles: ['types/gone.d.ts'],
       augmentations: [],
+      anchoredAugmentations: [],
       injectedServices: [],
       contextProperties: { declared: [], undeclared: [] },
       hooks: [],
@@ -665,6 +666,7 @@ test('verify 前置错误与退出码 2 边界：互斥参数、缺失 node_modu
         imports: ['@deepseek-ai/cordis'],
         declarationFiles: [],
         augmentations: [],
+        anchoredAugmentations: [],
         injectedServices: [],
         contextProperties: { declared: [], undeclared: [] },
         hooks: [],
@@ -1003,6 +1005,7 @@ test('verify 快照模式不再隐式重扫本地，且非预期工具内部异�
           imports: [],
           declarationFiles: [],
           augmentations: [],
+          anchoredAugmentations: [],
           injectedServices: [],
           contextProperties: { declared: [], undeclared: [] },
           hooks: [],
@@ -2085,4 +2088,67 @@ test('dts-check 与 verify-source 对全局/选项诊断退出码保持一致（
   const pureDts = runSeamCli(['verify', '--root', dir]);
   assert.equal(pureDts.code, 1, pureDts.stderr + pureDts.stdout);
   assert.match(pureDts.stderr, /\[独立 \.d\.ts\] TS5101.*@ tsconfig\.json(?:\r?\n|$)/);
+});
+
+test('残缺 coupling.json 必须前置拒绝(exit 2)，不得静默放行上游删字段或绕过 N1 重声明锚定', (t) => {
+  const sessionV1 = `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { id: string; title: string; }
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: { get(id: string): Session | undefined }; }
+}
+`;
+  const dir = createPluginFixture(t, {
+    upstreams: {
+      '@deepseek-ai/dsh-session': { dts: sessionV1 },
+    },
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type { Session } from '@deepseek-ai/dsh-session';
+declare module '@deepseek-ai/dsh-session' {
+  interface Session { title: string; }
+}
+export function apply(ctx: Context) {
+  const s: Session | undefined = ctx.sessions.get('1');
+  if (s) console.log(s.title);
+}
+`,
+    },
+  });
+  assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 0);
+  const fullSnap = JSON.parse(readFileSync(join(dir, 'coupling.json'), 'utf8'));
+
+  // 目标版本删除 Context.sessions 与 Session.title
+  const brokenTypes = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': { dts: `export interface Session { id: string; }\n` },
+  });
+
+  // 1. 仅保留 schemaVersion 与 fieldPaths 的残缺快照 → exit 2（绝不得把被删的 sessions 归为未声明属性后放行）
+  writeFileSync(join(dir, 'coupling.json'), JSON.stringify({ schemaVersion: 2, fieldPaths: {} }));
+  const rMinimal = runSeamCli(['verify', '--root', dir, '--types-root', brokenTypes]);
+  assert.equal(rMinimal.code, 2, rMinimal.stderr + rMinimal.stdout);
+  assert.match(rMinimal.stderr, /coupling\.json 校验失败/);
+
+  // 2. 仅删除 contextProperties → exit 2
+  const noCp = { ...fullSnap };
+  delete noCp.contextProperties;
+  writeFileSync(join(dir, 'coupling.json'), JSON.stringify(noCp));
+  const rNoCp = runSeamCli(['verify', '--root', dir, '--types-root', brokenTypes]);
+  assert.equal(rNoCp.code, 2, rNoCp.stderr + rNoCp.stdout);
+  assert.match(rNoCp.stderr, /contextProperties/);
+
+  // 3. 仅删除 anchoredAugmentations → exit 2（绝不得静默绕过 N1 重声明锚定）
+  const noAnchored = { ...fullSnap };
+  delete noAnchored.anchoredAugmentations;
+  writeFileSync(join(dir, 'coupling.json'), JSON.stringify(noAnchored));
+  const rNoAnchored = runSeamCli(['verify', '--root', dir, '--types-root', brokenTypes]);
+  assert.equal(rNoAnchored.code, 2, rNoAnchored.stderr + rNoAnchored.stdout);
+  assert.match(rNoAnchored.stderr, /anchoredAugmentations/);
+
+  // 4. 仅删除 upstream → exit 2
+  const noUpstream = { ...fullSnap };
+  delete noUpstream.upstream;
+  writeFileSync(join(dir, 'coupling.json'), JSON.stringify(noUpstream));
+  const rNoUpstream = runSeamCli(['verify', '--root', dir, '--types-root', brokenTypes]);
+  assert.equal(rNoUpstream.code, 2, rNoUpstream.stderr + rNoUpstream.stdout);
+  assert.match(rNoUpstream.stderr, /upstream/);
 });
