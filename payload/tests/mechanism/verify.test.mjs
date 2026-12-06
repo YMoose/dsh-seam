@@ -7,6 +7,10 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
 import { runVerifyOnTarget } from '../../scripts/lib/commands/verify.mjs';
+import { runDtsCheck } from '../../scripts/lib/dts-check.mjs';
+import { prepareEnvironment } from '../../scripts/lib/env.mjs';
+import { readManifest } from '../../scripts/lib/package-json.mjs';
+import { loadTypeScript } from '../../scripts/lib/ts-loader.mjs';
 import {
   DEFAULT_SESSION_DTS,
   ROOT_CLI,
@@ -1348,4 +1352,137 @@ test('方案 9B：包内 script 模式独立 .d.ts 与未在 package.json 声明
   assert.doesNotMatch(scanAug.stdout, /:ambient:/);
   const verifyAug = runSeamCli(['verify', '--root', moduleAugDir]);
   assert.equal(verifyAug.code, 0, verifyAug.stderr + verifyAug.stdout);
+});
+
+test('方案 10B：dts-check 未配置 tsconfig#types 时不覆写 options.types，显式配置 types / typeRoots 时按环境过滤并透传', async (t) => {
+  const dir = createPluginFixture(t, {
+    files: {
+      'node_modules/@types/custom-env/package.json': JSON.stringify({ name: '@types/custom-env', version: '1.0.0', types: 'index.d.ts' }),
+      'node_modules/@types/custom-env/index.d.ts': `declare namespace CustomEnv {\n  interface Handle {\n    id: string;\n  }\n}\n`,
+      // 外部 @types 包内部存在类型错误，关闭 skipLibCheck 时仍须按路径过滤、不得误报插件
+      'node_modules/@types/custom-env/broken.d.ts': `export const brokenExternal: NeverDefinedExternalType;\n`,
+      'custom-types/custom-root-env/index.d.ts': `declare namespace CustomRootEnv {\n  interface Token {\n    value: string;\n  }\n}\n`,
+      'src/ext.d.ts': `export {};\ndeclare module '@deepseek-ai/dsh-session' {\n  interface Session {\n    envHandle?: CustomEnv.Handle;\n  }\n}\n`,
+      'src/root-ext.d.ts': `export {};\ndeclare module '@deepseek-ai/dsh-session' {\n  interface Session {\n    rootToken?: CustomRootEnv.Token;\n  }\n}\n`,
+      'src/index.ts': `import type { Session } from '@deepseek-ai/dsh-session';\nexport function read(s: Session) { return s.id; }\n`,
+    },
+  });
+
+  const { ts } = loadTypeScript(dir);
+  const manifest = readManifest(dir);
+  const env = await prepareEnvironment({ root: dir, manifest, packages: ['@deepseek-ai/dsh-session'] });
+  t.after(() => env.dispose());
+
+  /** @type {import('typescript').CompilerOptions[]} */
+  const captured = [];
+  const spyTs = /** @type {typeof import('typescript')} */ (
+    new Proxy(ts, {
+      get(target, prop, receiver) {
+        if (prop === 'createProgram') {
+          return (/** @type {import('typescript').CreateProgramOptions} */ createOpts) => {
+            captured.push(createOpts.options);
+            return target.createProgram(createOpts);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    })
+  );
+  const lastCaptured = () => {
+    const opts = captured.at(-1);
+    assert.ok(opts);
+    return opts;
+  };
+
+  // 1. pluginOptions.types === undefined → 不应覆写 options.types，交由实际加载的 TS 内核默认行为处理（TS 5.x 自动发现、TS 6.x 默认 []）
+  runDtsCheck(spyTs, env, dir, dir, ['@deepseek-ai/dsh-session'], [join(dir, 'src/ext.d.ts')], {});
+  const optsDefault = lastCaptured();
+  assert.equal(Object.hasOwn(optsDefault, 'types'), false);
+  assert.equal(optsDefault.types, undefined);
+
+  // 2. 显式配置 pluginOptions.types：仅保留环境中存在的条目（避免 TS2688），且过滤 @types/* 内部诊断
+  const resExplicit = runDtsCheck(spyTs, env, dir, dir, ['@deepseek-ai/dsh-session'], [join(dir, 'src/ext.d.ts')], {
+    types: ['custom-env', 'missing-type-pkg'],
+  });
+  assert.deepEqual(lastCaptured().types, ['custom-env']);
+  assert.deepEqual(resExplicit.violations, []);
+
+  // 3. 显式配置 pluginOptions.types: [] → 透传 []，独立 .d.ts 引用未加载的全局命名空间应报 TS2503
+  const resEmpty = runDtsCheck(spyTs, env, dir, dir, ['@deepseek-ai/dsh-session'], [join(dir, 'src/ext.d.ts')], {
+    types: [],
+  });
+  assert.deepEqual(lastCaptured().types, []);
+  assert.ok(resEmpty.violations.some((v) => v.code === 2503));
+
+  // 4. 显式配置 pluginOptions.typeRoots + types：透传 typeRoots，且 types 仅在 typeRoots 内校验存在性（不误保留 node_modules/@types 中的条目导致 TS2688）
+  const customTypesDir = join(dir, 'custom-types');
+  const resTypeRoots = runDtsCheck(spyTs, env, dir, dir, ['@deepseek-ai/dsh-session'], [join(dir, 'src/root-ext.d.ts')], {
+    typeRoots: [customTypesDir],
+    types: ['custom-root-env', 'custom-env'],
+  });
+  const optsTypeRoots = lastCaptured();
+  assert.deepEqual(optsTypeRoots.typeRoots, [customTypesDir]);
+  assert.deepEqual(optsTypeRoots.types, ['custom-root-env']);
+  assert.deepEqual(resTypeRoots.violations, []);
+
+  // 5. CLI 端到端验证：tsconfig 显式声明 types / typeRoots 放行(0)，types: [] 拦截(1)
+  const cliDir = createPluginFixture(t, {
+    files: {
+      'node_modules/@types/custom-env/package.json': JSON.stringify({ name: '@types/custom-env', version: '1.0.0', types: 'index.d.ts' }),
+      'node_modules/@types/custom-env/index.d.ts': `declare namespace CustomEnv {\n  interface Handle {\n    id: string;\n  }\n}\n`,
+      'custom-types/custom-root-env/index.d.ts': `declare namespace CustomRootEnv {\n  interface Token {\n    value: string;\n  }\n}\n`,
+      'src/ext.d.ts': `export {};\ndeclare module '@deepseek-ai/dsh-session' {\n  interface Session {\n    envHandle?: CustomEnv.Handle;\n  }\n}\n`,
+      'src/index.ts': `import type { Session } from '@deepseek-ai/dsh-session';\nexport function read(s: Session) { return s.id; }\n`,
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'NodeNext',
+          moduleResolution: 'NodeNext',
+          strict: true,
+          types: ['custom-env'],
+        },
+        include: ['src/**/*'],
+      }),
+    },
+  });
+  const vExplicit = runSeamCli(['verify', '--root', cliDir]);
+  assert.equal(vExplicit.code, 0, vExplicit.stderr + vExplicit.stdout);
+
+  writeFileSync(
+    join(cliDir, 'src/ext.d.ts'),
+    `export {};\ndeclare module '@deepseek-ai/dsh-session' {\n  interface Session {\n    rootToken?: CustomRootEnv.Token;\n  }\n}\n`,
+  );
+  writeFileSync(
+    join(cliDir, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: {
+        target: 'ES2022',
+        module: 'NodeNext',
+        moduleResolution: 'NodeNext',
+        strict: true,
+        typeRoots: ['./custom-types'],
+        types: ['custom-root-env'],
+      },
+      include: ['src/**/*'],
+    }),
+  );
+  const vTypeRoots = runSeamCli(['verify', '--root', cliDir]);
+  assert.equal(vTypeRoots.code, 0, vTypeRoots.stderr + vTypeRoots.stdout);
+
+  writeFileSync(
+    join(cliDir, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: {
+        target: 'ES2022',
+        module: 'NodeNext',
+        moduleResolution: 'NodeNext',
+        strict: true,
+        types: [],
+      },
+      include: ['src/**/*'],
+    }),
+  );
+  const vEmpty = runSeamCli(['verify', '--root', cliDir]);
+  assert.equal(vEmpty.code, 1, vEmpty.stderr + vEmpty.stdout);
+  assert.match(vEmpty.stderr, /TS2503/);
 });

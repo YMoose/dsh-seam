@@ -16,14 +16,30 @@ const CORDIS = '@deepseek-ai/cordis';
 const DTS_ENTRY_BASENAME = '__dsh_seam_dts_entry__.mts';
 
 /**
+ * 判断某个 typeRoot 目录下是否存在有效的类型包目录（含 package.json 或 index.d.ts）。
+ * @param {string} rootDir
+ * @param {string} name
+ */
+function hasTypeInRoot(rootDir, name) {
+  const dir = join(rootDir, name);
+  return existsSync(join(dir, 'package.json')) || existsSync(join(dir, 'index.d.ts'));
+}
+
+/**
  * 过滤插件 tsconfig 中显式声明的 `types` 列表，仅保留目标环境中实际存在的类型包，避免 TS2688 全局报错。
+ * 若显式配置了 `typeRoots`，仅在 `typeRoots` 内查找（与 TypeScript 语义一致）。
  * @param {string} configDir
  * @param {string} envRoot
- * @param {string[] | undefined} configured
+ * @param {readonly string[]} configured
+ * @param {readonly string[] | undefined} typeRoots
  * @returns {string[]}
  */
-function availableTypes(configDir, envRoot, configured) {
-  if (!configured || configured.length === 0) return [];
+function availableTypes(configDir, envRoot, configured, typeRoots) {
+  if (configured.length === 0) return [];
+  if (typeRoots !== undefined) {
+    const roots = typeRoots.map((r) => resolve(configDir, r));
+    return configured.filter((name) => roots.some((dir) => hasTypeInRoot(dir, name)));
+  }
   return configured.filter(
     (name) =>
       findPackageDir(configDir, `@types/${name}`) !== null ||
@@ -81,8 +97,11 @@ export function runDtsCheck(ts, env, pluginRoot, configDir, imports, declaration
     strict: pluginOptions.strict ?? true,
     skipLibCheck: false,
     noEmit: true,
-    types: availableTypes(configDir, env.envRoot, pluginOptions.types),
   };
+  if (pluginOptions.types !== undefined) {
+    options.types = availableTypes(configDir, env.envRoot, pluginOptions.types, pluginOptions.typeRoots);
+  }
+  if (pluginOptions.typeRoots !== undefined) options.typeRoots = pluginOptions.typeRoots;
   if (pluginOptions.lib) options.lib = pluginOptions.lib;
   if (pluginOptions.jsx !== undefined) options.jsx = pluginOptions.jsx;
   if (pluginOptions.baseUrl) options.baseUrl = pluginOptions.baseUrl;
