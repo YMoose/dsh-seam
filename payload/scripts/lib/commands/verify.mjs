@@ -13,9 +13,10 @@ import { scanPlugin } from '../extract.mjs';
 import { locatePlugin, resolveRootDir } from '../locate.mjs';
 import { log } from '../log.mjs';
 import { manifestAdvisory } from '../package-json.mjs';
+import { formatLocalOnlyAugmentationGroup, groupLocalOnlyAugmentations } from '../path-model.mjs';
 import { discoverWorkspacePlugins, runRecursiveOnPlugins } from '../recursive.mjs';
 import { collectCompileUnits, collectImportedPackages, collectLocalAmbientModules } from '../sources.mjs';
-import { loadTypeScript } from '../ts-loader.mjs';
+import { loadTypeScript, typescriptFallbackNotice } from '../ts-loader.mjs';
 import { verifyCompileUnits } from '../verify-source.mjs';
 
 /** @type {import('../args.mjs').CommandSpec} */
@@ -82,15 +83,24 @@ function mergedUndeclaredContextProps(snap, runtimeDisclosed) {
  * @param {import('../coupling.mjs').Snapshot} snap
  * @param {import('../extract.mjs').ScanResult | null} scan
  * @param {import('../verify-source.mjs').DisclosedContextProp[]} runtimeDisclosed
+ * @param {readonly import('../path-model.mjs').LocalOnlyAugmentationSite[]} localOnlyAugmentations
  * @param {import('../package-json.mjs').Manifest} manifest
  */
-function printNonBlockingNotices(snap, scan, runtimeDisclosed, manifest) {
+function printNonBlockingNotices(snap, scan, runtimeDisclosed, localOnlyAugmentations, manifest) {
   const { clientInject, bundlePatch } = manifestAdvisory(manifest);
   if (clientInject.length > 0 || bundlePatch !== undefined) {
     log.notice('manifest 声明面（运行期耦合，静态类型契约不覆盖）：');
     if (clientInject.length > 0) log.detail(`dsh.client.inject: ${clientInject.join(', ')}`, 1);
     if (bundlePatch !== undefined) {
       log.detail(`dsh.bundle.patch: ${typeof bundlePatch === 'string' ? bundlePatch : JSON.stringify(bundlePatch)}`, 1);
+    }
+  }
+  const { totalMembers, groups } = groupLocalOnlyAugmentations(localOnlyAugmentations);
+  if (totalMembers > 0) {
+    const injectedSet = new Set(snap.injectedServices);
+    log.notice(`发现 ${totalMembers} 个仅本地声明的上游接口扩展成员（无上游 .d.ts 定义，静态层仅校验合并冲突与内部引用，不担保外部真实形状）：`);
+    for (const g of groups) {
+      log.detail(formatLocalOnlyAugmentationGroup(g, injectedSet), 1);
     }
   }
   const undeclared = mergedUndeclaredContextProps(snap, runtimeDisclosed);
@@ -125,7 +135,7 @@ function printNonBlockingNotices(snap, scan, runtimeDisclosed, manifest) {
 export async function runVerifyOnTarget(target, opts) {
   // 1. 先校验已有 coupling.json（在环境检查之前完成输入/Schema 校验）
   const disk = loadSnapshot(target.root);
-  const { ts, source: tsSource } = loadTypeScript(target.root);
+  const { ts, source: tsSource, fallbackReason, pluginVersion } = loadTypeScript(target.root);
   const explicitTsconfigs = opts.tsconfigs ?? disk?.tsconfig ?? null;
   const plan = collectCompileUnits(ts, target.root, explicitTsconfigs);
 
@@ -178,6 +188,8 @@ export async function runVerifyOnTarget(target, opts) {
     log.info(
       `包：${snapshot.package}（数据：${dataMode === 'snapshot' ? COUPLING_FILE : '内存扫描'}；配置：${formatUnitsLabel(plan.units)}；环境：${env.label}；TypeScript ${ts.version} / ${tsSource}）`,
     );
+    const tsFallback = typescriptFallbackNotice({ version: ts.version, source: tsSource, fallbackReason, pluginVersion });
+    if (tsFallback) log.notice(tsFallback);
     for (const notice of env.notices) log.notice(notice);
 
     const assembly = await runAssemblyChecks({ root: target.root, manifest: target.manifest, env });
@@ -191,6 +203,7 @@ export async function runVerifyOnTarget(target, opts) {
       compileViolations: [],
       nonNullViolations: [],
       undeclaredContextProps: [],
+      localOnlyAugmentations: [],
       unitImports: new Map(),
     };
     /** @type {import('../dts-check.mjs').DtsViolation[]} */
@@ -272,7 +285,7 @@ export async function runVerifyOnTarget(target, opts) {
     if (dtsCheckedFiles.size > 0) {
       log.ok(`独立 .d.ts 检查通过（${dtsCheckedFiles.size} 个文件）`);
     }
-    printNonBlockingNotices(snapshot, memoryScan, sourceResult.undeclaredContextProps, target.manifest);
+    printNonBlockingNotices(snapshot, memoryScan, sourceResult.undeclaredContextProps, sourceResult.localOnlyAugmentations, target.manifest);
     return EXIT_OK;
   } finally {
     await env.dispose();

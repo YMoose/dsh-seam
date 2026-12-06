@@ -2,8 +2,9 @@
 // 供 extract.mjs（扫描期提取耦合面与参照基线）与 verify-source.mjs（验证期核对 nonNull 基线与 Context TS2339 归因）共用，
 // 从结构上保证扫描与验证生成的路径键完全一致。
 
+import { dirname } from 'node:path';
 import { IDENT_RE, NAME_RE, isSafeLiteral, isSafeName } from './coupling.mjs';
-import { MODULE_RE } from './sources.mjs';
+import { MODULE_RE, relPath } from './sources.mjs';
 
 /** @typedef {typeof import('typescript')} TS */
 /** @typedef {import('./coupling.mjs').Anchor} Anchor */
@@ -11,8 +12,58 @@ import { MODULE_RE } from './sources.mjs';
 /** @typedef {import('./coupling.mjs').Step} Step */
 /** @typedef {(type: import('typescript').Type) => { module: string, name: string } | null} TypeNamer */
 /** @typedef {{ anchor: Anchor, steps: Step[], final: boolean, from?: import('typescript').Node }} PathResult */
+/** @typedef {{ module: string, interface: string, member: string, file: string }} LocalOnlyAugmentationSite */
+/** @typedef {{ module: string, interface: string, members: string[], files: string[] }} LocalOnlyAugmentationGroup */
 
 export const CORDIS = '@deepseek-ai/cordis';
+
+/**
+ * 将按位置收集的仅本地声明上游接口扩展成员按「模块#接口」去重归组并排序。
+ * @param {readonly LocalOnlyAugmentationSite[]} sites
+ * @returns {{ totalMembers: number, groups: LocalOnlyAugmentationGroup[] }}
+ */
+export function groupLocalOnlyAugmentations(sites) {
+  /** @type {Map<string, { module: string, interface: string, members: Set<string>, files: Set<string> }>} */
+  const map = new Map();
+  for (const s of sites) {
+    const key = `${s.module}#${s.interface}`;
+    let g = map.get(key);
+    if (!g) {
+      g = { module: s.module, interface: s.interface, members: new Set(), files: new Set() };
+      map.set(key, g);
+    }
+    g.members.add(s.member);
+    g.files.add(s.file);
+  }
+  /** @param {string} a @param {string} b */
+  const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  const groups = [...map.entries()]
+    .sort(([a], [b]) => cmp(a, b))
+    .map(([, g]) => ({
+      module: g.module,
+      interface: g.interface,
+      members: [...g.members].sort(cmp),
+      files: [...g.files].sort(cmp),
+    }));
+  let totalMembers = 0;
+  for (const g of groups) totalMembers += g.members.length;
+  return { totalMembers, groups };
+}
+
+/**
+ * 格式化单组「模块#接口」仅本地声明扩展成员的终端披露明细行。
+ * @param {LocalOnlyAugmentationGroup} group
+ * @param {ReadonlySet<string>} injectedSet
+ * @returns {string}
+ */
+export function formatLocalOnlyAugmentationGroup(group, injectedSet) {
+  const isCordisContext = group.module === CORDIS && group.interface === 'Context';
+  const members = group.members.map((m) => {
+    if (!isCordisContext) return m;
+    return injectedSet.has(m) ? `${m}（inject 已声明）` : `${m}（未在 inject 声明）`;
+  });
+  return `${group.module}#${group.interface}: ${members.join(', ')} @ ${group.files.join(', ')}`;
+}
 
 /**
  * 在已有 Program 上解析上游模块导出符号、Context / Events 类型、AST 路径推导与空值宽容位置判定。
@@ -724,6 +775,95 @@ export function createPathModel(api) {
     return pathOf(p)?.from === node;
   }
 
+  /**
+   * 通过模块解析器直接定位真实上游模块文件符号（绕过 script 模式 .d.ts 中本地 declare module 的遮蔽）。
+   * @param {string} spec
+   * @param {import('typescript').SourceFile} from
+   */
+  function resolveRealModuleSymbol(spec, from) {
+    /** @type {import('typescript').ResolvedModuleFull | undefined} */
+    let resolved;
+    if (typeof host.resolveModuleNameLiterals === 'function') {
+      const lit = ts.factory.createStringLiteral(spec);
+      resolved = host.resolveModuleNameLiterals([lit], from.fileName, undefined, options, from, undefined)[0]?.resolvedModule;
+    } else {
+      resolved = ts.resolveModuleName(spec, from.fileName, options, host, undefined, undefined, ts.ModuleKind.ESNext).resolvedModule;
+    }
+    if (!resolved) return undefined;
+    const sf = program.getSourceFile(resolved.resolvedFileName);
+    if (!sf) return undefined;
+    return checker.getSymbolAtLocation(sf) ?? /** @type {{ symbol?: import('typescript').Symbol }} */ (/** @type {unknown} */ (sf)).symbol;
+  }
+
+  /** @param {import('typescript').Declaration} d */
+  const isUpstreamDeclaration = (d) => d.getSourceFile().fileName.replace(/\\/g, '/').includes('/node_modules/@deepseek-ai/');
+
+  /**
+   * 收集编译单元内所有插件源码（含 .ts 与包内独立 .d.ts，不含已归入隐含依赖的本地自定义模块声明）
+   * 针对真实 `@deepseek-ai/*` 包编写的 `declare module` 接口成员中，在已加载 `node_modules/@deepseek-ai/` `.d.ts` 中均无定义的成员。
+   * @param {string} root
+   * @returns {LocalOnlyAugmentationSite[]}
+   */
+  function collectLocalOnlyAugmentations(root) {
+    /** @type {LocalOnlyAugmentationSite[]} */
+    const out = [];
+    /** @type {Map<string, import('typescript').Symbol | undefined>} */
+    const realModCache = new Map();
+    /** @param {string} spec @param {import('typescript').SourceFile} from */
+    const getRealModSym = (spec, from) => {
+      const key = `${spec}\0${dirname(from.fileName)}`;
+      if (!realModCache.has(key)) realModCache.set(key, resolveRealModuleSymbol(spec, from));
+      return realModCache.get(key);
+    };
+
+    for (const sf of files) {
+      const rel = relPath(root, sf.fileName);
+      for (const stmt of sf.statements) {
+        if (!ts.isModuleDeclaration(stmt) || !ts.isStringLiteral(stmt.name)) continue;
+        const moduleName = stmt.name.text;
+        if (!MODULE_RE.test(moduleName) || ambientModules.has(moduleName) || !stmt.body || !ts.isModuleBlock(stmt.body)) continue;
+        const realModSym = getRealModSym(moduleName, sf);
+        for (const decl of stmt.body.statements) {
+          if (!ts.isInterfaceDeclaration(decl) || !IDENT_RE.test(decl.name.text)) continue;
+          /** @type {import('typescript').Type[]} */
+          const candidateTypes = [];
+          const declSym = checker.getSymbolAtLocation(decl.name);
+          if (declSym) candidateTypes.push(checker.getDeclaredTypeOfSymbol(declSym));
+          if (realModSym) {
+            const expSym = checker.getExportsOfModule(realModSym).find((e) => e.name === decl.name.text);
+            if (expSym) {
+              const target = expSym.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(expSym) : expSym;
+              const expType = checker.getDeclaredTypeOfSymbol(target);
+              if (!candidateTypes.includes(expType)) candidateTypes.push(expType);
+            }
+          }
+          for (const m of decl.members) {
+            if (
+              !ts.isPropertySignature(m) &&
+              !ts.isMethodSignature(m) &&
+              !ts.isGetAccessorDeclaration(m) &&
+              !ts.isSetAccessorDeclaration(m)
+            ) {
+              continue;
+            }
+            const n = m.name;
+            if (!n || !(ts.isIdentifier(n) || ts.isStringLiteralLike(n) || ts.isNumericLiteral(n))) continue;
+            const memberName = n.text;
+            if (!isSafeName(memberName)) continue;
+            const hasUpstream = candidateTypes.some((ifaceType) => {
+              const propSym = checker.getPropertyOfType(ifaceType, memberName);
+              return (propSym?.declarations ?? []).some(isUpstreamDeclaration);
+            });
+            if (!hasUpstream) {
+              out.push({ module: moduleName, interface: decl.name.text, member: memberName, file: rel });
+            }
+          }
+        }
+      }
+    }
+    return out;
+  }
+
   return {
     checker,
     imports,
@@ -748,6 +888,7 @@ export function createPathModel(api) {
     isCandidate,
     isHookCallee,
     isExtendedByParent,
+    collectLocalOnlyAugmentations,
     EQUALITY,
   };
 }

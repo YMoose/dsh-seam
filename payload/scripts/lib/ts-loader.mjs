@@ -5,7 +5,11 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { UnverifiedError } from './errors.mjs';
 
-/** @typedef {typeof import('typescript')} TS */
+/**
+ * @typedef {typeof import('typescript')} TS
+ * @typedef {'not-installed' | 'unsupported-version'} TsFallbackReason
+ * @typedef {{ ts: TS, source: 'plugin' | 'tool', fallbackReason: TsFallbackReason | null, pluginVersion: string | null }} LoadedTypeScript
+ */
 
 /**
  * @param {unknown} mod
@@ -19,41 +23,68 @@ function hasClassicApi(mod) {
 
 /**
  * @param {string} from 用于 createRequire 的基准文件
- * @returns {TS | null}
+ * @returns {{ ts: TS | null, reason: TsFallbackReason | null, pluginVersion: string | null }}
  */
-function tryLoad(from) {
+function tryLoadDetailed(from) {
   try {
     const req = createRequire(from);
     const mod = req('typescript');
-    return hasClassicApi(mod) ? mod : null;
+    if (hasClassicApi(mod)) return { ts: mod, reason: null, pluginVersion: mod.version };
+    const pluginVersion =
+      mod && typeof mod === 'object' && typeof /** @type {Record<string, unknown>} */ (mod).version === 'string'
+        ? /** @type {string} */ (/** @type {Record<string, unknown>} */ (mod).version)
+        : null;
+    return { ts: null, reason: 'unsupported-version', pluginVersion };
   } catch {
-    return null;
+    return { ts: null, reason: 'not-installed', pluginVersion: null };
   }
 }
 
-/** @type {Map<string, { ts: TS, source: 'plugin' | 'tool' }>} */
+/** @type {Map<string, LoadedTypeScript>} */
 const cache = new Map();
 
 /**
  * @param {string} pluginRoot
- * @returns {{ ts: TS, source: 'plugin' | 'tool' }}
+ * @returns {LoadedTypeScript}
  */
 export function loadTypeScript(pluginRoot) {
   const hit = cache.get(pluginRoot);
   if (hit) return hit;
-  const fromPlugin = tryLoad(join(pluginRoot, 'package.json'));
-  /** @type {{ ts: TS, source: 'plugin' | 'tool' } | undefined} */
+  const fromPlugin = tryLoadDetailed(join(pluginRoot, 'package.json'));
+  /** @type {LoadedTypeScript | undefined} */
   let result;
-  if (fromPlugin) result = { ts: fromPlugin, source: 'plugin' };
-  else {
-    const fromTool = tryLoad(import.meta.url);
-    if (fromTool) result = { ts: fromTool, source: 'tool' };
+  if (fromPlugin.ts) {
+    result = { ts: fromPlugin.ts, source: 'plugin', fallbackReason: null, pluginVersion: fromPlugin.pluginVersion };
+  } else {
+    const fromTool = tryLoadDetailed(import.meta.url);
+    if (fromTool.ts) {
+      result = {
+        ts: fromTool.ts,
+        source: 'tool',
+        fallbackReason: fromPlugin.reason,
+        pluginVersion: fromPlugin.pluginVersion,
+      };
+    }
   }
   if (!result) {
-    throw new UnverifiedError('插件仓与工具侧均没有暴露经典 Compiler API 的 typescript 内核（需要 5.x / 6.x）', {
-      hint: '请在插件仓安装 typescript 5.x 或 6.x 作为 devDependency',
+    throw new UnverifiedError('插件包与工具侧均没有暴露经典 Compiler API 的 typescript 内核（需要 5.x / 6.x）', {
+      hint: '请在插件包安装 typescript 5.x 或 6.x 作为 devDependency',
     });
   }
   cache.set(pluginRoot, result);
   return result;
+}
+
+/**
+ * 编译器内核发生回退至工具侧时生成可读终端提示；使用插件自身内核时返回 null。
+ * @param {{ version: string, source: 'plugin' | 'tool', fallbackReason?: TsFallbackReason | null, pluginVersion?: string | null }} info
+ * @returns {string | null}
+ */
+export function typescriptFallbackNotice(info) {
+  if (info.source !== 'tool') return null;
+  if (info.fallbackReason === 'unsupported-version') {
+    const ver = info.pluginVersion ? `（${info.pluginVersion}）` : '';
+    return `插件包自带的 TypeScript${ver} 未暴露经典 Compiler API，已自动回退至工具侧 TypeScript ${info.version}（tool）`;
+  }
+  return `插件包未安装 TypeScript，已自动回退至工具侧 TypeScript ${info.version}（tool）`;
 }

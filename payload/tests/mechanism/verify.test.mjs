@@ -1101,3 +1101,129 @@ export function apply(ctx: Context) {
   assert.equal(failIndexed.code, 1, failIndexed.stderr + failIndexed.stdout);
   assert.match(failIndexed.stderr, /TS18048/);
 });
+
+test('H1 方案 B：仅本地声明的上游接口扩展成员按 模块#接口 终端披露（覆盖 .ts 内联、独立 .d.ts 与 script 模式 .d.ts，不阻断且不进 --implicit 门禁）', (t) => {
+  const dir = createPluginFixture(t, {
+    files: {
+      'src/cordis-augment.d.ts': `import '@deepseek-ai/cordis';
+import type { Session, SessionService } from '@deepseek-ai/dsh-session';
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    sessions: SessionService;
+    tools: { register(def: unknown): () => void };
+    credentials?: { resolve(ref: string): Promise<string | undefined> };
+  }
+  interface Events {
+    'session/event'(session: Session, event: { kind: string }): void;
+    'loader/volatile-update'(paths: readonly (readonly string[])[]): void;
+  }
+}
+`,
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type { Session } from '@deepseek-ai/dsh-session';
+
+declare module '@deepseek-ai/dsh-session' {
+  interface Session {
+    id: string;
+    customTag?: string;
+  }
+}
+
+export const inject = ['tools'];
+
+export function apply(ctx: Context, s: Session) {
+  ctx.tools.register({});
+  void ctx.credentials?.resolve('k');
+  ctx.on('loader/volatile-update', () => {});
+  void s.customTag;
+}
+`,
+    },
+  });
+
+  // 1. scan 摘要：准确披露 4 个仅本地声明成员（Context 标注 inject 状态），不误报已有上游定义的 sessions / session/event / id
+  const scanSummary = runSeamCli(['scan', '--root', dir]);
+  assert.equal(scanSummary.code, 0, scanSummary.stderr + scanSummary.stdout);
+  assert.match(scanSummary.stdout, /发现 4 个仅本地声明的上游接口扩展成员/);
+  assert.match(
+    scanSummary.stdout,
+    /@deepseek-ai\/cordis#Context: credentials（未在 inject 声明）, tools（inject 已声明） @ src\/cordis-augment\.d\.ts/,
+  );
+  assert.match(scanSummary.stdout, /@deepseek-ai\/cordis#Events: loader\/volatile-update @ src\/cordis-augment\.d\.ts/);
+  assert.match(scanSummary.stdout, /@deepseek-ai\/dsh-session#Session: customTag @ src\/index\.ts/);
+  assert.doesNotMatch(scanSummary.stdout, /@deepseek-ai\/cordis#Context:.*\bsessions\b/);
+  assert.doesNotMatch(scanSummary.stdout, /@deepseek-ai\/cordis#Events:.*session\/event/);
+  assert.doesNotMatch(scanSummary.stdout, /@deepseek-ai\/dsh-session#Session:.*\bid\b/);
+
+  // 2. scan --json 保持纯 JSON 输出且不改 coupling.json schema
+  const scanJson = runSeamCli(['scan', '--json', '--root', dir]);
+  assert.equal(scanJson.code, 0, scanJson.stderr);
+  const snap = JSON.parse(scanJson.stdout);
+  assert.equal(snap.schemaVersion, 2);
+
+  // 3. scan --write + scan --check --implicit：仅本地声明扩展成员不纳入 --implicit 阻断门禁
+  assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 0);
+  mkdirSync(join(dir, 'tests'), { recursive: true });
+  writeFileSync(join(dir, 'tests', 'seam.test.ts'), `runSeamTests({ plugin: {}, tests: [] });\n`);
+  const checkImplicit = runSeamCli(['scan', '--check', '--implicit', '--root', dir]);
+  assert.equal(checkImplicit.code, 0, checkImplicit.stderr + checkImplicit.stdout);
+  assert.match(checkImplicit.stdout, /发现 4 个仅本地声明的上游接口扩展成员/);
+
+  // 4. 快照模式 offline verify：exit 0 并披露相同清单
+  const vSnap = runSeamCli(['verify', '--root', dir]);
+  assert.equal(vSnap.code, 0, vSnap.stderr + vSnap.stdout);
+  assert.match(vSnap.stdout, /发现 4 个仅本地声明的上游接口扩展成员/);
+  assert.match(
+    vSnap.stdout,
+    /@deepseek-ai\/cordis#Context: credentials（未在 inject 声明）, tools（inject 已声明） @ src\/cordis-augment\.d\.ts/,
+  );
+
+  // 5. --types-root 目标上游新增 Events['loader/volatile-update'] 后，该成员实时获得上游锚定、不再列入仅本地声明披露
+  const anchoredEventTypes = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: `${DEFAULT_SESSION_DTS}
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    'loader/volatile-update'(paths: readonly (readonly string[])[]): void;
+  }
+}
+`,
+    },
+  });
+  const vAnchored = runSeamCli(['verify', '--root', dir, '--types-root', anchoredEventTypes]);
+  assert.equal(vAnchored.code, 0, vAnchored.stderr + vAnchored.stdout);
+  assert.match(vAnchored.stdout, /发现 3 个仅本地声明的上游接口扩展成员/);
+  assert.doesNotMatch(vAnchored.stdout, /@deepseek-ai\/cordis#Events:.*loader\/volatile-update/);
+
+  // 6. 目标上游新增同名但类型冲突的 Session.customTag: number → tsc 仍阻断报 TS2717 (exit 1)
+  const conflictTypes = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: DEFAULT_SESSION_DTS.replace('export interface Session {', 'export interface Session {\n  customTag?: number;'),
+    },
+  });
+  const vConflict = runSeamCli(['verify', '--root', dir, '--types-root', conflictTypes]);
+  assert.equal(vConflict.code, 1, vConflict.stderr + vConflict.stdout);
+  assert.match(vConflict.stderr, /TS2717/);
+
+  // 7. script 模式独立 .d.ts（无顶层 import/export）扩展已安装真实上游包：仍能识别真实上游已有成员 id，不误报
+  const scriptAugDir = createPluginFixture(t, {
+    files: {
+      'src/script-aug.d.ts': `declare module '@deepseek-ai/dsh-session' {
+  interface Session {
+    id: string;
+    scriptLocalFlag?: boolean;
+  }
+}
+`,
+      'src/index.ts': `import type { Session } from '@deepseek-ai/dsh-session';
+export function read(s: Session) { return s.id; }
+`,
+    },
+  });
+  const vScriptAug = runSeamCli(['verify', '--root', scriptAugDir]);
+  assert.equal(vScriptAug.code, 0, vScriptAug.stderr + vScriptAug.stdout);
+  assert.match(vScriptAug.stdout, /发现 1 个仅本地声明的上游接口扩展成员/);
+  assert.match(vScriptAug.stdout, /@deepseek-ai\/dsh-session#Session: scriptLocalFlag @ src\/script-aug\.d\.ts/);
+  assert.doesNotMatch(vScriptAug.stdout, /@deepseek-ai\/dsh-session#Session:.*\bid\b/);
+});

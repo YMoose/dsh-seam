@@ -22,6 +22,7 @@ import { isDeclarationFile, relPath } from './sources.mjs';
  * @property {CompileViolation[]} compileViolations
  * @property {NonNullViolation[]} nonNullViolations
  * @property {DisclosedContextProp[]} undeclaredContextProps
+ * @property {import('./path-model.mjs').LocalOnlyAugmentationSite[]} localOnlyAugmentations
  * @property {Map<string, string[]>} unitImports 每个编译单元（key 为 unit.tsconfigPath ?? '<default>'）的显式 @deepseek-ai/* 导入列表
  */
 
@@ -280,6 +281,10 @@ export function verifyCompileUnits(params) {
   const nonNullSeen = new Set();
   /** @type {Map<string, Set<string>>} */
   const disclosedUndeclared = new Map();
+  /** @type {import('./path-model.mjs').LocalOnlyAugmentationSite[]} */
+  const localOnlyAugmentations = [];
+  /** @type {Set<string>} */
+  const localOnlySeen = new Set();
   /** @type {Set<string>} */
   const compiledFileSet = new Set();
   /** @type {Map<string, string[]>} */
@@ -330,6 +335,13 @@ export function verifyCompileUnits(params) {
       ambientModules,
     });
     unitImports.set(unitKey, model.imports);
+    for (const item of model.collectLocalOnlyAugmentations(root)) {
+      const key = `${item.module}\0${item.interface}\0${item.member}\0${item.file}`;
+      if (!localOnlySeen.has(key)) {
+        localOnlySeen.add(key);
+        localOnlyAugmentations.push(item);
+      }
+    }
 
     if (codeFiles.length === 0) continue;
     unitCount++;
@@ -420,6 +432,7 @@ export function verifyCompileUnits(params) {
     compileViolations,
     nonNullViolations,
     undeclaredContextProps,
+    localOnlyAugmentations,
     unitImports,
   };
 }

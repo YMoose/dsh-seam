@@ -564,6 +564,55 @@ export function apply(ctx: Context) {
   assert.equal(runSeamCli(['scan', '--root', dir]).code, 2);
 });
 
+test('#11 编译器回退披露：插件未安装 typescript 或仅含 7.0.x 存根时，scan / scan --write / scan --check / verify 均输出回退提示且 --json 保持纯 JSON', (t) => {
+  // 1. 插件自带 TS 7.0.x 存根 → 明确提示未暴露经典 Compiler API 并回退至工具侧
+  const ts7Dir = createPluginFixture(t, {
+    files: {
+      'node_modules/typescript/package.json': JSON.stringify({ name: 'typescript', version: '7.0.0-dev', main: 'index.js' }),
+      'node_modules/typescript/index.js': 'module.exports = { version: "7.0.0-dev" };\n',
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) {
+  const s = ctx.sessions.get('1');
+  if (s) console.log(s.id);
+}
+`,
+    },
+  });
+  for (const args of [
+    ['scan', '--root', ts7Dir],
+    ['scan', '--write', '--root', ts7Dir],
+    ['scan', '--check', '--root', ts7Dir],
+    ['verify', '--root', ts7Dir],
+  ]) {
+    const r = runSeamCli(args);
+    assert.equal(r.code, 0, `${args.join(' ')}: ${r.stderr}\n${r.stdout}`);
+    assert.match(r.stdout, /7\.0\.0-dev.*回退至工具侧 TypeScript/, `${args.join(' ')}: ${r.stdout}`);
+  }
+  const ts7Json = runSeamCli(['scan', '--json', '--root', ts7Dir]);
+  assert.equal(ts7Json.code, 0, ts7Json.stderr);
+  assert.equal(JSON.parse(ts7Json.stdout).schemaVersion, 2);
+
+  // 2. 插件未安装 typescript（fixture 位于临时目录，向上无 node_modules/typescript）→ 提示未安装并回退至工具侧
+  const noTsDir = createPluginFixture(t, {
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+export function apply(ctx: Context) {
+  const s = ctx.sessions.get('1');
+  if (s) console.log(s.id);
+}
+`,
+    },
+  });
+  const rNoTsWrite = runSeamCli(['scan', '--write', '--root', noTsDir]);
+  assert.equal(rNoTsWrite.code, 0, rNoTsWrite.stderr + rNoTsWrite.stdout);
+  assert.match(rNoTsWrite.stdout, /未安装 TypeScript.*回退至工具侧 TypeScript/);
+  const rNoTsVerify = runSeamCli(['verify', '--root', noTsDir]);
+  assert.equal(rNoTsVerify.code, 0, rNoTsVerify.stderr + rNoTsVerify.stdout);
+  assert.match(rNoTsVerify.stdout, /未安装 TypeScript.*回退至工具侧 TypeScript/);
+});
+
 test('自引用与深层嵌套本地类型：本地自引用 JsonValue、递归数组、递归泛型与 15 层嵌套数组扫描与单独编译均安全收敛', (t) => {
   const dir = createPluginFixture(t, {
     upstreams: {

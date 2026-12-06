@@ -34,12 +34,13 @@ import { createWorldPrograms } from './worlds.mjs';
  * @typedef {object} ScanResult
  * @property {string} root
  * @property {string} packageName
- * @property {{ version: string, source: 'plugin' | 'tool' }} typescript
+ * @property {{ version: string, source: 'plugin' | 'tool', fallbackReason: import('./ts-loader.mjs').TsFallbackReason | null, pluginVersion: string | null }} typescript
  * @property {string[] | null} tsconfigs 显式指定的相对 tsconfig 路径列表（仅 --tsconfig 或沿用 coupling.json#tsconfig 时非空）
  * @property {(string | null)[]} activeTsconfigs 本次实际编译的 tsconfig 相对路径列表（供终端摘要展示）
  * @property {string[]} imports
  * @property {string[]} declarationFiles
  * @property {Augmentation[]} augmentations
+ * @property {import('./path-model.mjs').LocalOnlyAugmentationSite[]} localOnlyAugmentations
  * @property {string[]} injectedServices
  * @property {string[]} declaredContextProperties
  * @property {PropertySite[]} undeclaredContextProperties
@@ -63,7 +64,7 @@ const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
  */
 export function scanPlugin(target, scanOpts = {}) {
   const { root, manifest } = target;
-  const { ts, source } = loadTypeScript(root);
+  const { ts, source, fallbackReason, pluginVersion } = loadTypeScript(root);
   const plan = collectCompileUnits(ts, root, scanOpts.explicitTsconfigs ?? null);
   const manifestUp = [...upstreamDependencies(manifest).keys()].sort(cmp);
   const ambient = collectLocalAmbientModules(ts, root, plan.allDeclarationFiles, manifest);
@@ -78,6 +79,10 @@ export function scanPlugin(target, scanOpts = {}) {
   const imports = new Set();
   /** @type {Augmentation[]} */
   const augmentations = [];
+  /** @type {import('./path-model.mjs').LocalOnlyAugmentationSite[]} */
+  const localOnlyAugmentations = [];
+  /** @type {Set<string>} */
+  const localOnlySeen = new Set();
   /** @type {Set<string>} */
   const injectedServices = new Set();
   /** @type {Set<string>} */
@@ -111,6 +116,13 @@ export function scanPlugin(target, scanOpts = {}) {
     const r = analyzeUnit(ts, real, nullable, host, options, root, unit.files, unitAmbient);
     for (const m of r.imports) imports.add(m);
     for (const a of r.augmentations) augmentations.push(a);
+    for (const l of r.localOnlyAugmentations) {
+      const key = `${l.module}\0${l.interface}\0${l.member}\0${l.file}`;
+      if (!localOnlySeen.has(key)) {
+        localOnlySeen.add(key);
+        localOnlyAugmentations.push(l);
+      }
+    }
     for (const svc of r.injectedServices) injectedServices.add(svc);
     for (const prop of r.declaredContextProperties) declaredContextProperties.add(prop);
     for (const u of r.undeclaredContextProperties) {
@@ -147,12 +159,13 @@ export function scanPlugin(target, scanOpts = {}) {
   return {
     root,
     packageName: manifestName(manifest),
-    typescript: { version: ts.version, source },
+    typescript: { version: ts.version, source, fallbackReason, pluginVersion },
     tsconfigs: plan.explicitTsconfigs,
     activeTsconfigs: plan.units.map((u) => u.tsconfigRel),
     imports: [...imports].sort(cmp),
     declarationFiles: plan.allDeclarationFiles.map((f) => relPath(root, f)),
     augmentations,
+    localOnlyAugmentations,
     injectedServices: [...injectedServices].sort(cmp),
     declaredContextProperties: [...declaredContextProperties].sort(cmp),
     undeclaredContextProperties,
@@ -519,9 +532,12 @@ function analyzeUnit(ts, real, nullable, host, options, root, unitFiles, ambient
   }
   if (hooks.length > 0 || declaredProps.size > 0 || undeclared.length > 0) packages.add(CORDIS);
 
+  const localOnlyAugmentations = model.collectLocalOnlyAugmentations(root);
+
   return {
     imports,
     augmentations,
+    localOnlyAugmentations,
     injectedServices: [...injected].sort(cmp),
     declaredContextProperties: [...declaredProps].sort(cmp),
     undeclaredContextProperties: undeclared,

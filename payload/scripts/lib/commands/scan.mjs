@@ -20,8 +20,9 @@ import { collectSeamTestIds } from '../implicit.mjs';
 import { locatePlugin, resolveRootDir } from '../locate.mjs';
 import { log } from '../log.mjs';
 import { manifestAdvisory } from '../package-json.mjs';
+import { formatLocalOnlyAugmentationGroup, groupLocalOnlyAugmentations } from '../path-model.mjs';
 import { discoverWorkspacePlugins, runRecursiveOnPlugins } from '../recursive.mjs';
-import { loadTypeScript } from '../ts-loader.mjs';
+import { loadTypeScript, typescriptFallbackNotice } from '../ts-loader.mjs';
 
 /** @type {import('../args.mjs').CommandSpec} */
 export const SCAN_SPEC = {
@@ -79,12 +80,37 @@ function printManifestAdvisory(manifest) {
 }
 
 /**
+ * 披露仅本地声明的上游接口扩展成员（无任何上游 .d.ts 定义，不阻断也不纳入 --implicit 门禁）。
+ * @param {readonly import('../path-model.mjs').LocalOnlyAugmentationSite[]} sites
+ * @param {readonly string[]} injectedServices
+ */
+function printLocalOnlyAugmentations(sites, injectedServices) {
+  const { totalMembers, groups } = groupLocalOnlyAugmentations(sites);
+  if (totalMembers === 0) return;
+  const injectedSet = new Set(injectedServices);
+  log.notice(`发现 ${totalMembers} 个仅本地声明的上游接口扩展成员（无上游 .d.ts 定义，静态层仅校验合并冲突与内部引用，不担保外部真实形状）：`);
+  for (const g of groups) {
+    log.detail(formatLocalOnlyAugmentationGroup(g, injectedSet), 1);
+  }
+}
+
+/**
+ * 发生编译器内核回退至工具侧时在终端输出明确提示。
+ * @param {import('../extract.mjs').ScanResult['typescript']} tsInfo
+ */
+function printTsFallbackNotice(tsInfo) {
+  const notice = typescriptFallbackNotice(tsInfo);
+  if (notice) log.notice(notice);
+}
+
+/**
  * @param {import('../coupling.mjs').Snapshot} snap
  * @param {import('../extract.mjs').ScanResult} scan
  * @param {import('../package-json.mjs').Manifest} manifest
  */
 function printNotices(snap, scan, manifest) {
   printManifestAdvisory(manifest);
+  printLocalOnlyAugmentations(scan.localOnlyAugmentations, snap.injectedServices);
   if (snap.contextProperties.undeclared.length > 0) {
     log.notice(`发现 ${snap.contextProperties.undeclared.length} 个 Context 未声明属性（不作类型阻断）：`);
     for (const u of snap.contextProperties.undeclared) {
@@ -148,14 +174,17 @@ export function runScanOnTarget(target, opts) {
     const explicitTsconfigs = opts.tsconfigs ?? existing?.tsconfig ?? null;
     const scan = scanPlugin(target, { explicitTsconfigs });
     const fresh = buildSnapshot(scan);
+    printTsFallbackNotice(scan.typescript);
     if (existing && sameContent(existing, fresh)) {
-      log.ok(`${COUPLING_FILE} 已是最新（未修改）`);
+      log.ok(`${COUPLING_FILE} 已是最新（未修改；TypeScript ${scan.typescript.version} / ${scan.typescript.source}）`);
       printNotices(fresh, scan, target.manifest);
       return EXIT_OK;
     }
     writeFileSync(join(target.root, COUPLING_FILE), serializeSnapshot(fresh), 'utf8');
     const st = snapshotStats(fresh);
-    log.ok(`已写入 ${COUPLING_FILE}（配置：${formatTsconfigLabel(scan.activeTsconfigs)}；imports: ${fresh.imports.length}，hooks: ${fresh.hooks.length}，paths: ${st.paths}，nonNull: ${st.nonNull}）`);
+    log.ok(
+      `已写入 ${COUPLING_FILE}（配置：${formatTsconfigLabel(scan.activeTsconfigs)}；TypeScript ${scan.typescript.version} / ${scan.typescript.source}；imports: ${fresh.imports.length}，hooks: ${fresh.hooks.length}，paths: ${st.paths}，nonNull: ${st.nonNull}）`,
+    );
     printNotices(fresh, scan, target.manifest);
     return EXIT_OK;
   }
@@ -170,6 +199,7 @@ export function runScanOnTarget(target, opts) {
     const explicitTsconfigs = opts.tsconfigs ?? disk.tsconfig ?? null;
     const scan = scanPlugin(target, { explicitTsconfigs });
     const fresh = buildSnapshot(scan);
+    printTsFallbackNotice(scan.typescript);
     const diffs = diffSnapshots(disk, fresh);
     let code = EXIT_OK;
     if (diffs.length > 0) {
@@ -181,8 +211,9 @@ export function runScanOnTarget(target, opts) {
         for (const r of d.removed) log.violationDetail(`- ${r}`, 2);
       }
     } else {
-      log.ok(`${COUPLING_FILE} 与源码同步`);
+      log.ok(`${COUPLING_FILE} 与源码同步（TypeScript ${scan.typescript.version} / ${scan.typescript.source}）`);
     }
+    printLocalOnlyAugmentations(scan.localOnlyAugmentations, fresh.injectedServices);
 
     if (!opts.implicit) {
       if (scan.implicit.length > 0) {
@@ -225,6 +256,7 @@ export function runScanOnTarget(target, opts) {
   const snap = buildSnapshot(scan);
   const st = snapshotStats(snap);
   log.info(`包：${snap.package}（配置：${formatTsconfigLabel(scan.activeTsconfigs)}；TypeScript ${scan.typescript.version} / ${scan.typescript.source}）`);
+  printTsFallbackNotice(scan.typescript);
   log.info(`显式导入：${snap.imports.length} 个${snap.imports.length ? `（${snap.imports.join(', ')}）` : ''}`);
   log.info(`独立声明文件：${snap.declarationFiles.length} 个；内联扩展：${snap.augmentations.length} 处`);
   log.info(`依赖服务（inject）：${snap.injectedServices.length} 个${snap.injectedServices.length ? `（${snap.injectedServices.join(', ')}）` : ''}`);
