@@ -347,6 +347,10 @@ function prepareTypesRoot(opts) {
 
     /** @type {EnvPackage[]} */
     const list = [];
+    /** @type {Set<string>} */
+    const visitedDsh = new Set();
+    /** @type {{ name: string, dir: string }[]} */
+    const dshQueue = [];
     for (const name of packages) {
       const dir = join(nm, ...name.split('/'));
       if (!existsSync(join(dir, 'package.json'))) {
@@ -361,6 +365,36 @@ function prepareTypesRoot(opts) {
       }
       const source = isDshPackage(name) || fromTypesRoot.has(name) ? 'types-root' : 'local';
       list.push({ name, version: readPackageVersion(dir), source });
+      if (isDshPackage(name) && !visitedDsh.has(name)) {
+        visitedDsh.add(name);
+        dshQueue.push({ name, dir });
+      }
+    }
+
+    // 校验目标上游包自身 dependencies 中声明的 @deepseek-ai/dsh-* 间接依赖在 --types-root 中齐全，
+    // 避免目录缺包时把环境不完整误判为上游删字段（exit 1）
+    while (dshQueue.length > 0) {
+      const cur = /** @type {{ name: string, dir: string }} */ (dshQueue.shift());
+      const pkgManifest = readPackageManifest(cur.dir);
+      const deps = pkgManifest?.dependencies;
+      if (!deps || typeof deps !== 'object' || Array.isArray(deps)) continue;
+      for (const [depName, spec] of Object.entries(deps)) {
+        if (!isDshPackage(depName) || typeof spec !== 'string' || visitedDsh.has(depName)) continue;
+        const topDir = join(nm, ...depName.split('/'));
+        const nestedDir = join(cur.dir, 'node_modules', ...depName.split('/'));
+        const depDir = existsSync(join(topDir, 'package.json'))
+          ? topDir
+          : existsSync(join(nestedDir, 'package.json'))
+            ? nestedDir
+            : null;
+        if (!depDir) {
+          throw new UnverifiedError(`--types-root 中缺少目标上游包 ${cur.name} 的间接依赖：${depName}`, {
+            hint: `请确认 ${typesNm} 包含目标版本完整的 @deepseek-ai/dsh-* 依赖树`,
+          });
+        }
+        visitedDsh.add(depName);
+        dshQueue.push({ name: depName, dir: depDir });
+      }
     }
 
     const hostDir = join(nm, ...HOST_PACKAGE.split('/'));

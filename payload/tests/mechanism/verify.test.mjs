@@ -2378,3 +2378,70 @@ export function read(s: Session) {
   const rFp = runSeamCli(['verify', '--root', fpDir, '--types-root', hoistedTypes]);
   assert.equal(rFp.code, 0, rFp.stderr + rFp.stdout);
 });
+
+test('P3-1：--types-root 缺少目标上游包自身 dependencies 声明的 @deepseek-ai/dsh-* 间接依赖时判 exit 2（绝不误报 N1 exit 1），目标版本真实移除该依赖后仍准确判 exit 1', (t) => {
+  const extV1 = `import type {} from '@deepseek-ai/dsh-session';
+declare module '@deepseek-ai/dsh-session' {
+  interface SessionEventMap { 'ext/ev': { ok: boolean }; }
+}
+`;
+  const sessionV1 = `import type {} from '@deepseek-ai/dsh-ext';
+export interface SessionEventMap { 'base/ev': string; }
+`;
+  const dir = createPluginFixture(t, {
+    upstreams: {
+      '@deepseek-ai/dsh-session': {
+        dts: sessionV1,
+        manifest: { dependencies: { '@deepseek-ai/dsh-ext': '0.2.2-rc.5' } },
+      },
+      '@deepseek-ai/dsh-ext': { dts: extV1 },
+    },
+    files: {
+      'src/index.ts': `import type { SessionEventMap } from '@deepseek-ai/dsh-session';
+declare module '@deepseek-ai/dsh-session' {
+  interface SessionEventMap { 'ext/ev': { ok: boolean }; }
+}
+export function read(ev: SessionEventMap['ext/ev']) {
+  return ev.ok;
+}
+`,
+    },
+  });
+  assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 0);
+  const snap = JSON.parse(readFileSync(join(dir, 'coupling.json'), 'utf8'));
+  assert.deepEqual(snap.anchoredAugmentations, [
+    { module: '@deepseek-ai/dsh-session', interface: 'SessionEventMap', members: ['ext/ev'], file: 'src/index.ts' },
+  ]);
+
+  // 1. 不完整的 --types-root：dsh-session 仍声明依赖 dsh-ext，但目录里漏装了 dsh-ext → 必须判 exit 2，而非误报 [重声明锚定] exit 1
+  const incompleteTypes = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: sessionV1,
+      manifest: { dependencies: { '@deepseek-ai/dsh-ext': '0.2.2-rc.5' } },
+    },
+  });
+  const rIncomplete = runSeamCli(['verify', '--root', dir, '--types-root', incompleteTypes]);
+  assert.equal(rIncomplete.code, 2, rIncomplete.stderr + rIncomplete.stdout);
+  assert.match(rIncomplete.stderr, /间接依赖.*@deepseek-ai\/dsh-ext/);
+
+  // 2. 目标版本真实移除 dsh-ext 依赖且删掉 ext/ev → 完整环境，必须准确判 N1 exit 1
+  const removedTypes = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: `export interface SessionEventMap { 'base/ev': string; }\n`,
+    },
+  });
+  const rRemoved = runSeamCli(['verify', '--root', dir, '--types-root', removedTypes]);
+  assert.equal(rRemoved.code, 1, rRemoved.stderr + rRemoved.stdout);
+  assert.match(rRemoved.stderr, /\[重声明锚定\].*ext\/ev/);
+
+  // 3. 完整的 --types-root（包含 dsh-session 与 dsh-ext）→ 0
+  const completeTypes = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: sessionV1,
+      manifest: { dependencies: { '@deepseek-ai/dsh-ext': '0.2.2-rc.5' } },
+    },
+    '@deepseek-ai/dsh-ext': { dts: extV1 },
+  });
+  const rComplete = runSeamCli(['verify', '--root', dir, '--types-root', completeTypes]);
+  assert.equal(rComplete.code, 0, rComplete.stderr + rComplete.stdout);
+});
