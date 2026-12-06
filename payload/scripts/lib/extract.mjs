@@ -40,6 +40,7 @@ import { createWorldPrograms } from './worlds.mjs';
  * @property {string[]} imports
  * @property {string[]} declarationFiles
  * @property {Augmentation[]} augmentations
+ * @property {import('./path-model.mjs').AugmentationMemberSite[]} anchoredAugmentations
  * @property {import('./path-model.mjs').LocalOnlyAugmentationSite[]} localOnlyAugmentations
  * @property {string[]} injectedServices
  * @property {string[]} declaredContextProperties
@@ -79,8 +80,14 @@ export function scanPlugin(target, scanOpts = {}) {
   const imports = new Set();
   /** @type {Augmentation[]} */
   const augmentations = [];
+  /** @type {import('./path-model.mjs').AugmentationMemberSite[]} */
+  const anchoredAugmentations = [];
+  /** @type {Set<string>} */
+  const anchoredAugSeen = new Set();
+  /** @type {Set<string>} */
+  const anchoredMemberKeys = new Set();
   /** @type {import('./path-model.mjs').LocalOnlyAugmentationSite[]} */
-  const localOnlyAugmentations = [];
+  const rawLocalOnlyAugmentations = [];
   /** @type {Set<string>} */
   const localOnlySeen = new Set();
   /** @type {Set<string>} */
@@ -116,11 +123,20 @@ export function scanPlugin(target, scanOpts = {}) {
     const r = analyzeUnit(ts, real, nullable, host, options, root, unit.files, unitAmbient);
     for (const m of r.imports) imports.add(m);
     for (const a of r.augmentations) augmentations.push(a);
+    for (const a of r.anchoredAugmentations) {
+      const mk = `${a.module}\0${a.interface}\0${a.member}`;
+      anchoredMemberKeys.add(mk);
+      const key = `${mk}\0${a.file}\0${a.line}`;
+      if (!anchoredAugSeen.has(key)) {
+        anchoredAugSeen.add(key);
+        anchoredAugmentations.push(a);
+      }
+    }
     for (const l of r.localOnlyAugmentations) {
       const key = `${l.module}\0${l.interface}\0${l.member}\0${l.file}`;
       if (!localOnlySeen.has(key)) {
         localOnlySeen.add(key);
-        localOnlyAugmentations.push(l);
+        rawLocalOnlyAugmentations.push(l);
       }
     }
     for (const svc of r.injectedServices) injectedServices.add(svc);
@@ -161,6 +177,11 @@ export function scanPlugin(target, scanOpts = {}) {
     implicitByKey.set(`undeclared-context\0${imp.id}`, imp);
   }
 
+  // 多编译单元共享 .d.ts 时按全包聚合：只要任一单元存在上游声明锚定，即不再归入仅本地声明
+  const localOnlyAugmentations = rawLocalOnlyAugmentations.filter(
+    (l) => !anchoredMemberKeys.has(`${l.module}\0${l.interface}\0${l.member}`),
+  );
+
   return {
     root,
     packageName: manifestName(manifest),
@@ -170,6 +191,7 @@ export function scanPlugin(target, scanOpts = {}) {
     imports: [...imports].sort(cmp),
     declarationFiles: plan.allDeclarationFiles.map((f) => relPath(root, f)),
     augmentations,
+    anchoredAugmentations,
     localOnlyAugmentations,
     injectedServices: [...injectedServices].sort(cmp),
     declaredContextProperties: [...declaredContextProperties].sort(cmp),
@@ -537,12 +559,17 @@ function analyzeUnit(ts, real, nullable, host, options, root, unitFiles, ambient
   }
   if (hooks.length > 0 || declaredProps.size > 0 || undeclared.length > 0) packages.add(CORDIS);
 
-  const localOnlyAugmentations = model.collectLocalOnlyAugmentations(root);
+  const augMembers = model.collectAugmentationMembers(root);
+  for (const a of augMembers.anchored) {
+    const p = packageOfModule(a.module);
+    if (p) packages.add(p);
+  }
 
   return {
     imports,
     augmentations,
-    localOnlyAugmentations,
+    anchoredAugmentations: augMembers.anchored,
+    localOnlyAugmentations: augMembers.localOnly,
     injectedServices: [...injected].sort(cmp),
     declaredContextProperties: [...declaredProps].sort(cmp),
     undeclaredContextProperties: undeclared,

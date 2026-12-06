@@ -13,6 +13,7 @@ import { isDeclarationFile, relPath } from './sources.mjs';
 /** @typedef {typeof import('typescript')} TS */
 /** @typedef {{ file: string, line: number, code: number, message: string, tsconfig: string | null }} CompileViolation */
 /** @typedef {{ label: string, targetType: string, file: string, line: number }} NonNullViolation */
+/** @typedef {{ module: string, interface: string, member: string, file: string, line: number }} LostAnchorViolation */
 /** @typedef {{ name: string, files: string[] }} DisclosedContextProp */
 /**
  * @typedef {object} SourceVerifyResult
@@ -21,6 +22,7 @@ import { isDeclarationFile, relPath } from './sources.mjs';
  * @property {number} nonNullBaselineCount 参照基线中的 nonNull 约束条目数
  * @property {CompileViolation[]} compileViolations
  * @property {NonNullViolation[]} nonNullViolations
+ * @property {LostAnchorViolation[]} lostAugmentationAnchorViolations
  * @property {DisclosedContextProp[]} undeclaredContextProps
  * @property {import('./path-model.mjs').LocalOnlyAugmentationSite[]} localOnlyAugmentations
  * @property {Map<string, string[]>} unitImports 每个编译单元（key 为 unit.tsconfigPath ?? '<default>'）的显式 @deepseek-ai/* 导入列表
@@ -270,6 +272,11 @@ export function verifyCompileUnits(params) {
   const { ts, tsSource = 'plugin', env, root, units, snapshot, ambientModules, reusablePrograms } = params;
   const declaredContextProps = new Set(snapshot.contextProperties.declared);
   const nonNullKeys = collectNonNullBaselineKeys(snapshot);
+  /** @type {Set<string>} */
+  const baselineAnchoredKeys = new Set();
+  for (const g of snapshot.anchoredAugmentations ?? []) {
+    for (const m of g.members) baselineAnchoredKeys.add(`${g.module}\0${g.interface}\0${m}`);
+  }
 
   /** @type {CompileViolation[]} */
   const compileViolations = [];
@@ -279,8 +286,16 @@ export function verifyCompileUnits(params) {
   const nonNullViolations = [];
   /** @type {Set<string>} */
   const nonNullSeen = new Set();
+  /** @type {LostAnchorViolation[]} */
+  const lostAugmentationAnchorViolations = [];
+  /** @type {Set<string>} */
+  const lostAnchorSeen = new Set();
   /** @type {Map<string, Set<string>>} */
   const disclosedUndeclared = new Map();
+  /** @type {Set<string>} */
+  const targetAnchoredKeys = new Set();
+  /** @type {import('./path-model.mjs').LocalOnlyAugmentationSite[]} */
+  const rawLocalOnlyAugmentations = [];
   /** @type {import('./path-model.mjs').LocalOnlyAugmentationSite[]} */
   const localOnlyAugmentations = [];
   /** @type {Set<string>} */
@@ -335,12 +350,12 @@ export function verifyCompileUnits(params) {
       ambientModules,
     });
     unitImports.set(unitKey, model.imports);
-    for (const item of model.collectLocalOnlyAugmentations(root)) {
-      const key = `${item.module}\0${item.interface}\0${item.member}\0${item.file}`;
-      if (!localOnlySeen.has(key)) {
-        localOnlySeen.add(key);
-        localOnlyAugmentations.push(item);
-      }
+    const augMembers = model.collectAugmentationMembers(root);
+    for (const item of augMembers.anchored) {
+      targetAnchoredKeys.add(`${item.module}\0${item.interface}\0${item.member}`);
+    }
+    for (const item of augMembers.localOnly) {
+      rawLocalOnlyAugmentations.push(item);
     }
 
     if (codeFiles.length === 0) continue;
@@ -420,6 +435,26 @@ export function verifyCompileUnits(params) {
     }
   }
 
+  // 跨编译单元聚合本地 declare module 扩展成员：
+  // 只要目标版本任一编译单元仍存在上游声明锚定就不报丢失；若全包失去上游定义且参照基线记录过上游锚定，则判上游删字段（exit 1）
+  for (const item of rawLocalOnlyAugmentations) {
+    const memberKey = `${item.module}\0${item.interface}\0${item.member}`;
+    if (targetAnchoredKeys.has(memberKey)) continue;
+    if (baselineAnchoredKeys.has(memberKey)) {
+      const lossKey = `${memberKey}\0${item.file}\0${item.line}`;
+      if (!lostAnchorSeen.has(lossKey)) {
+        lostAnchorSeen.add(lossKey);
+        lostAugmentationAnchorViolations.push(item);
+      }
+      continue;
+    }
+    const localKey = `${memberKey}\0${item.file}`;
+    if (!localOnlySeen.has(localKey)) {
+      localOnlySeen.add(localKey);
+      localOnlyAugmentations.push(item);
+    }
+  }
+
   /** @type {DisclosedContextProp[]} */
   const undeclaredContextProps = [...disclosedUndeclared.entries()]
     .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
@@ -431,6 +466,7 @@ export function verifyCompileUnits(params) {
     nonNullBaselineCount: nonNullKeys.size,
     compileViolations,
     nonNullViolations,
+    lostAugmentationAnchorViolations,
     undeclaredContextProps,
     localOnlyAugmentations,
     unitImports,

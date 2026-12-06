@@ -1486,3 +1486,210 @@ test('方案 10B：dts-check 未配置 tsconfig#types 时不覆写 options.types
   assert.equal(vEmpty.code, 1, vEmpty.stderr + vEmpty.stdout);
   assert.match(vEmpty.stderr, /TS2503/);
 });
+
+test('N1：插件本地 declare module 重声明上游已有成员（内联 .ts / 独立 .d.ts / 跨子包合并）在目标版本被上游删除时必拦(1)，多单元共享与跨子包迁移不误报(0)', (t) => {
+  const sessionV1 = `import type { Context } from '@deepseek-ai/cordis';
+export interface Session {
+  id: string;
+  title: string;
+}
+export interface SessionEventMap {
+  'session/base': { id: string };
+}
+export interface SessionService {
+  get(id: string): Session | undefined;
+}
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    sessions: SessionService;
+  }
+}
+`;
+  const agentV1 = `import type {} from '@deepseek-ai/dsh-session';
+export interface ModelSelectionPayload {
+  model: string;
+}
+declare module '@deepseek-ai/dsh-session' {
+  interface SessionEventMap {
+    'model/selection': ModelSelectionPayload;
+  }
+}
+`;
+
+  // 1. 内联 .ts + 独立 .d.ts 重声明上游已有成员（含跨子包传递合并的 SessionEventMap['model/selection']）
+  const dir = createPluginFixture(t, {
+    manifest: {
+      name: 'n1-redecl-plugin',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: {
+        '@deepseek-ai/dsh-session': '0.2.2-rc.5',
+        '@deepseek-ai/dsh-agent': '0.2.2-rc.5',
+      },
+    },
+    upstreams: {
+      '@deepseek-ai/dsh-session': { dts: sessionV1 },
+      '@deepseek-ai/dsh-agent': { dts: agentV1 },
+    },
+    files: {
+      'src/redecl.d.ts': `export {};
+declare module '@deepseek-ai/dsh-session' {
+  interface Session {
+    id: string;
+    pluginOnlyFlag?: boolean;
+  }
+}
+`,
+      'src/index.ts': `import type { Session, SessionEventMap } from '@deepseek-ai/dsh-session';
+import type { ModelSelectionPayload } from '@deepseek-ai/dsh-agent';
+
+declare module '@deepseek-ai/dsh-session' {
+  interface Session {
+    title: string;
+  }
+  interface SessionEventMap {
+    'model/selection': ModelSelectionPayload;
+  }
+}
+
+export function read(s: Session, ev: SessionEventMap['model/selection']) {
+  return s.id + s.title + ev.model;
+}
+`,
+    },
+  });
+
+  // 1a. scan --json 仅将有上游声明锚定的成员写入 anchoredAugmentations（不含纯本地 pluginOnlyFlag）
+  const scanJson = runSeamCli(['scan', '--json', '--root', dir]);
+  assert.equal(scanJson.code, 0, scanJson.stderr);
+  const snap = JSON.parse(scanJson.stdout);
+  assert.deepEqual(snap.anchoredAugmentations, [
+    { module: '@deepseek-ai/dsh-session', interface: 'Session', members: ['id', 'title'] },
+    { module: '@deepseek-ai/dsh-session', interface: 'SessionEventMap', members: ['model/selection'] },
+  ]);
+
+  // 1b. 本地未删字段 → 零配置 verify 通过 (0) 且仅披露 pluginOnlyFlag
+  const vLocal = runSeamCli(['verify', '--root', dir]);
+  assert.equal(vLocal.code, 0, vLocal.stderr + vLocal.stdout);
+  assert.match(vLocal.stdout, /发现 1 个仅本地声明的上游接口扩展成员/);
+  assert.match(vLocal.stdout, /pluginOnlyFlag/);
+
+  // 1c. 目标版本删除内联重声明的 Session.title（即使插件本地声明仍在、原生 tsc 不报错）→ 零配置与快照 verify 均阻断 (1)
+  const deletedInlineTypes = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': { dts: sessionV1.replace('  title: string;\n', '') },
+    '@deepseek-ai/dsh-agent': { dts: agentV1 },
+  });
+  const vDelInlineZero = runSeamCli(['verify', '--root', dir, '--types-root', deletedInlineTypes]);
+  assert.equal(vDelInlineZero.code, 1, vDelInlineZero.stderr + vDelInlineZero.stdout);
+  assert.match(vDelInlineZero.stderr, /@deepseek-ai\/dsh-session#Session\.title/);
+  assert.match(vDelInlineZero.stderr, /src\/index\.ts:/);
+
+  assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 0);
+  const vDelInlineSnap = runSeamCli(['verify', '--root', dir, '--types-root', deletedInlineTypes]);
+  assert.equal(vDelInlineSnap.code, 1, vDelInlineSnap.stderr + vDelInlineSnap.stdout);
+  assert.match(vDelInlineSnap.stderr, /@deepseek-ai\/dsh-session#Session\.title/);
+
+  // 1d. 目标版本删除独立 .d.ts 重声明的 Session.id → 快照 verify 阻断 (1)
+  const deletedDtsTypes = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': { dts: sessionV1.replace('  id: string;\n', '') },
+    '@deepseek-ai/dsh-agent': { dts: agentV1 },
+  });
+  const vDelDts = runSeamCli(['verify', '--root', dir, '--types-root', deletedDtsTypes]);
+  assert.equal(vDelDts.code, 1, vDelDts.stderr + vDelDts.stdout);
+  assert.match(vDelDts.stderr, /@deepseek-ai\/dsh-session#Session\.id/);
+  assert.match(vDelDts.stderr, /src\/redecl\.d\.ts:/);
+
+  // 1e. 目标版本删除跨子包合并的 SessionEventMap['model/selection'] → 阻断 (1)
+  const deletedCrossTypes = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': { dts: sessionV1 },
+    '@deepseek-ai/dsh-agent': { dts: `export interface ModelSelectionPayload { model: string; }\n` },
+  });
+  const vDelCross = runSeamCli(['verify', '--root', dir, '--types-root', deletedCrossTypes]);
+  assert.equal(vDelCross.code, 1, vDelCross.stderr + vDelCross.stdout);
+  assert.match(vDelCross.stderr, /@deepseek-ai\/dsh-session#SessionEventMap\.model\/selection/);
+
+  // 1f. 上游把 SessionEventMap['model/selection'] 从 dsh-agent 迁移到 dsh-session 自身 → 仍在上游 @deepseek-ai/* 内，不误报 (0)
+  const migratedTypes = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': {
+      dts: sessionV1.replace(
+        `'session/base': { id: string };`,
+        `'session/base': { id: string };\n  'model/selection': { model: string };`,
+      ),
+    },
+    '@deepseek-ai/dsh-agent': { dts: `export interface ModelSelectionPayload { model: string; }\n` },
+  });
+  const vMigrated = runSeamCli(['verify', '--root', dir, '--types-root', migratedTypes]);
+  assert.equal(vMigrated.code, 0, vMigrated.stderr + vMigrated.stdout);
+
+  // 1g. 作者删掉源码中的本地重声明（快照里还记着 anchored，但目标版本成员其实还在）→ 不误报 (0)
+  writeFileSync(
+    join(dir, 'src/index.ts'),
+    `import type { Session, SessionEventMap } from '@deepseek-ai/dsh-session';
+import type {} from '@deepseek-ai/dsh-agent';
+export function read(s: Session, ev: SessionEventMap['model/selection']) {
+  return s.id + s.title + ev.model;
+}
+`,
+  );
+  const unchangedTypes = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': { dts: sessionV1 },
+    '@deepseek-ai/dsh-agent': { dts: agentV1 },
+  });
+  const vRemovedLocal = runSeamCli(['verify', '--root', dir, '--types-root', unchangedTypes]);
+  assert.equal(vRemovedLocal.code, 0, vRemovedLocal.stderr + vRemovedLocal.stdout);
+
+  // 2. 多编译单元共享同一 .d.ts（Unit A 导入 dsh-agent 有上游锚定，Unit B 未导入 dsh-agent）：
+  //    原版不误报 (0)，目标版本全包失去上游定义时准确阻断 (1)
+  const multiDir = createPluginFixture(t, {
+    manifest: {
+      name: 'n1-multi-unit-plugin',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: {
+        '@deepseek-ai/dsh-session': '0.2.2-rc.5',
+        '@deepseek-ai/dsh-agent': '0.2.2-rc.5',
+      },
+    },
+    upstreams: {
+      '@deepseek-ai/dsh-session': { dts: sessionV1 },
+      '@deepseek-ai/dsh-agent': { dts: agentV1 },
+    },
+    files: {
+      'tsconfig.json': JSON.stringify({
+        files: [],
+        references: [{ path: './tsconfig.a.json' }, { path: './tsconfig.b.json' }],
+      }),
+      'tsconfig.a.json': JSON.stringify({
+        compilerOptions: { target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true },
+        include: ['src/shared.d.ts', 'src/a.ts'],
+      }),
+      'tsconfig.b.json': JSON.stringify({
+        compilerOptions: { target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true },
+        include: ['src/shared.d.ts', 'src/b.ts'],
+      }),
+      'src/shared.d.ts': `export {};
+declare module '@deepseek-ai/dsh-session' {
+  interface SessionEventMap {
+    'model/selection': { model: string };
+  }
+}
+`,
+      'src/a.ts': `import type { SessionEventMap } from '@deepseek-ai/dsh-session';
+import type {} from '@deepseek-ai/dsh-agent';
+export function readA(ev: SessionEventMap['model/selection']) { return ev.model; }
+`,
+      'src/b.ts': `import type { Session } from '@deepseek-ai/dsh-session';
+export function readB(s: Session) { return s.id; }
+`,
+    },
+  });
+  const vMultiOk = runSeamCli(['verify', '--root', multiDir]);
+  assert.equal(vMultiOk.code, 0, vMultiOk.stderr + vMultiOk.stdout);
+  assert.doesNotMatch(vMultiOk.stdout, /model\/selection/);
+
+  const vMultiDeleted = runSeamCli(['verify', '--root', multiDir, '--types-root', deletedCrossTypes]);
+  assert.equal(vMultiDeleted.code, 1, vMultiDeleted.stderr + vMultiDeleted.stdout);
+  assert.match(vMultiDeleted.stderr, /@deepseek-ai\/dsh-session#SessionEventMap\.model\/selection/);
+});

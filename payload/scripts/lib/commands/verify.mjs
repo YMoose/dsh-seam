@@ -204,6 +204,7 @@ export async function runVerifyOnTarget(target, opts) {
       nonNullBaselineCount: 0,
       compileViolations: [],
       nonNullViolations: [],
+      lostAugmentationAnchorViolations: [],
       undeclaredContextProps: [],
       localOnlyAugmentations: [],
       unitImports: new Map(),
@@ -248,6 +249,7 @@ export async function runVerifyOnTarget(target, opts) {
       env.missingUpstreamPackages.length +
       sourceResult.compileViolations.length +
       sourceResult.nonNullViolations.length +
+      sourceResult.lostAugmentationAnchorViolations.length +
       dtsViolations.length;
 
     if (totalViolations > 0) {
@@ -263,6 +265,11 @@ export async function runVerifyOnTarget(target, opts) {
       }
       for (const v of sourceResult.nonNullViolations) {
         log.violation(`[非空约束] ${v.label} 在目标版本变为可空（${v.targetType}） @ ${v.file}:${v.line}`);
+      }
+      for (const v of sourceResult.lostAugmentationAnchorViolations) {
+        log.violation(
+          `[重声明锚定] 上游已删除插件本地重声明的成员 ${v.module}#${v.interface}.${v.member}（参照基线存在上游定义，目标版本仅剩本地声明） @ ${v.file}:${v.line}`,
+        );
       }
       for (const v of dtsViolations) {
         log.violation(`[独立 .d.ts] TS${v.code}: ${v.message} @ ${v.file}:${v.line}`);

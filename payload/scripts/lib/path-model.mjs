@@ -12,7 +12,8 @@ import { MODULE_RE, relPath } from './sources.mjs';
 /** @typedef {import('./coupling.mjs').Step} Step */
 /** @typedef {(type: import('typescript').Type) => { module: string, name: string } | null} TypeNamer */
 /** @typedef {{ anchor: Anchor, steps: Step[], final: boolean, from?: import('typescript').Node }} PathResult */
-/** @typedef {{ module: string, interface: string, member: string, file: string }} LocalOnlyAugmentationSite */
+/** @typedef {{ module: string, interface: string, member: string, file: string, line: number }} AugmentationMemberSite */
+/** @typedef {AugmentationMemberSite} LocalOnlyAugmentationSite */
 /** @typedef {{ module: string, interface: string, members: string[], files: string[] }} LocalOnlyAugmentationGroup */
 
 export const CORDIS = '@deepseek-ai/cordis';
@@ -800,13 +801,17 @@ export function createPathModel(api) {
 
   /**
    * 收集编译单元内所有插件源码（含 .ts 与包内独立 .d.ts，不含已归入隐含依赖的本地自定义模块声明）
-   * 针对真实 `@deepseek-ai/*` 包编写的 `declare module` 接口成员中，在已加载 `node_modules/@deepseek-ai/` `.d.ts` 中均无定义的成员。
+   * 针对真实 `@deepseek-ai/*` 包编写的 `declare module` 接口成员，按是否存在 `node_modules/@deepseek-ai/` 上游声明分为：
+   * - `anchored`：存在上游声明锚定的成员（用于基线记录与目标版本上游删字段拦截）；
+   * - `localOnly`：在已加载 `node_modules/@deepseek-ai/` `.d.ts` 中均无定义的仅本地声明成员。
    * @param {string} root
-   * @returns {LocalOnlyAugmentationSite[]}
+   * @returns {{ anchored: AugmentationMemberSite[], localOnly: AugmentationMemberSite[] }}
    */
-  function collectLocalOnlyAugmentations(root) {
-    /** @type {LocalOnlyAugmentationSite[]} */
-    const out = [];
+  function collectAugmentationMembers(root) {
+    /** @type {AugmentationMemberSite[]} */
+    const anchored = [];
+    /** @type {AugmentationMemberSite[]} */
+    const localOnly = [];
     /** @type {Map<string, import('typescript').Symbol | undefined>} */
     const realModCache = new Map();
     /** @param {string} spec @param {import('typescript').SourceFile} from */
@@ -850,18 +855,28 @@ export function createPathModel(api) {
             if (!n || !(ts.isIdentifier(n) || ts.isStringLiteralLike(n) || ts.isNumericLiteral(n))) continue;
             const memberName = n.text;
             if (!isSafeName(memberName)) continue;
+            const line = sf.getLineAndCharacterOfPosition(m.getStart(sf)).line + 1;
+            const site = { module: moduleName, interface: decl.name.text, member: memberName, file: rel, line };
             const hasUpstream = candidateTypes.some((ifaceType) => {
               const propSym = checker.getPropertyOfType(ifaceType, memberName);
               return (propSym?.declarations ?? []).some(isUpstreamDeclaration);
             });
-            if (!hasUpstream) {
-              out.push({ module: moduleName, interface: decl.name.text, member: memberName, file: rel });
-            }
+            if (hasUpstream) anchored.push(site);
+            else localOnly.push(site);
           }
         }
       }
     }
-    return out;
+    return { anchored, localOnly };
+  }
+
+  /**
+   * 仅返回无上游声明锚定的仅本地声明成员（兼容调用方）。
+   * @param {string} root
+   * @returns {LocalOnlyAugmentationSite[]}
+   */
+  function collectLocalOnlyAugmentations(root) {
+    return collectAugmentationMembers(root).localOnly;
   }
 
   return {
@@ -888,6 +903,7 @@ export function createPathModel(api) {
     isCandidate,
     isHookCallee,
     isExtendedByParent,
+    collectAugmentationMembers,
     collectLocalOnlyAugmentations,
     EQUALITY,
   };
