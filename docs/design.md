@@ -122,7 +122,7 @@ digraph ConclusionSpace {
    - 获取 `tsc` 编译层数据：
       - 源码扫描（`scan` 命令，或无 `coupling.json` 的零配置模式 `verify`）：对各编译单元在本地环境分别构建 `ts.Program`，结合 AST 遍历与 `TypeChecker` 类型分析，提取 `tsc` 编译层数据与隐含依赖，同时记录快照格式版本与生成工具版本。
          - 空值保护：仅追踪同函数内的不可变局部别名链并检查其最终使用位置，任一使用位置未受空值保护即记为非空读取约束，带显式类型注解的局部绑定直接按注解判定，跨函数/闭包、可变重赋值及容器存取不再继续追踪，在越界处按已使用记为非空读取约束。
-         - 模块来源：仅将对应真实上游包（在 `node_modules` 实际存在或在 `package.json` 依赖段声明）的 `@deepseek-ai/*` 引用提取为静态耦合面与目标上游包集合。若模块未在 `package.json` 依赖段声明、本地未安装且仅由仓内独立 `.d.ts` 的 `declare module` 本地自定义提供，则不提取其静态调用路径与上游包依赖，改为以单个 `declare module` 声明为单位提取为隐含依赖（不按源码中对该模块的各处调用重复拆条）。
+         - 模块来源：仅将对应真实上游包（在 `node_modules` 实际存在或在 `package.json` 依赖段声明）的 `@deepseek-ai/*` 引用提取为静态耦合面与目标上游包集合。若模块未在 `package.json` 依赖段声明、本地未安装且仅由仓内独立 `.d.ts`（无顶层 `import`/`export` 的环境声明文件）中的 `declare module` 本地自定义提供，则不提取其静态调用路径与上游包依赖，改为以单个 `declare module` 声明为单位提取为隐含依赖（不按源码中对该模块的各处调用重复拆条）。该本地自定义模块声明仅识别仓内独立 `.d.ts`，不纳入普通 `.ts` 脚本文件中的 `declare module`。
       - 读取 `coupling.json` 耦合面快照（存在 `coupling.json` 的 `verify` 命令）：直接读取插件包根目录的 `coupling.json` 耦合面快照作为参照基线与目标 `@deepseek-ai/*` 依赖包清单，不再在本地重复提取参照基线。
 
 **未能完成验证（`exit 2`）的触发条件**
@@ -149,7 +149,8 @@ digraph ConclusionSpace {
    - 加载/回退编译器内核：为保证类型收窄语义及 `.d.ts` 语法兼容性与插件实际构建环境一致，单仓检查优先加载插件包自身安装的 `typescript`，插件包未安装或遇到尚未暴露经典 Compiler API 的 `typescript@7.0.x`（Go 原生重写版，`7.0.x` 根导出仅为 4 行版本存根）时，自动回退至工具侧与宿主水位对齐的 5.x/6.x 编译器内核。
 
 **未能完成验证（`exit 2`）的触发条件**
-   - 未找到目标 `@deepseek-ai/*` 依赖环境：插件存在静态类型耦合或声明了 `@deepseek-ai/*` 依赖，但本地（含父级 workspace）未安装 `node_modules/@deepseek-ai`，且未通过 `--types-root` 或 `--upstream` 指定外部类型目录
+   - 本地未安装 `node_modules/@deepseek-ai`：离线验证（未传入 `--types-root` 或 `--upstream`）时，插件源码引用了 `@deepseek-ai/*` 或 `package.json` 声明了 `@deepseek-ai/*` 依赖，但本地（含父级 workspace）不存在 `node_modules/@deepseek-ai` 目录
+   - 本地缺少所需的 `@deepseek-ai/*` 上游依赖包：离线验证（未传入 `--types-root` 或 `--upstream`）时，本地 `node_modules` 缺少源码 `import`、`declare module` 或 `coupling.json` 耦合面快照中记录的某个 `@deepseek-ai/*` 包（若该模块为无真实上游 npm 包的宿主运行期注入模块，须将对应 `declare module` 放入仓内独立 `.d.ts` 文件）
    - 本地 `node_modules` 与插件 `package.json` 声明不同步：离线验证时，本地 `node_modules` 中实际安装的 `@deepseek-ai/dsh-*` 版本不满足插件 `package.json` 自身声明的版本要求（本地依赖未更新，提示重新安装依赖后再验证）
    - `--types-root` 目录内 `@deepseek-ai/dsh-*` 版本不一致：跨版本验证传入的 `--types-root` 目录中包含多个不同版本的 `@deepseek-ai/dsh` / `@deepseek-ai/dsh-*`
    - 宿主机无法启动 `npm` / `tar` / `git` 子进程（`ENOENT` / exit 127），npm 包仓库（npm registry）网络超时或非 `E404` 故障

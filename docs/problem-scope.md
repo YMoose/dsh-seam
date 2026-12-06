@@ -116,7 +116,7 @@ import type {} from '@deepseek-ai/dsh-tools'
     - 源码内联声明扩展：直接编写在 `.ts` 业务源码文件内部的 `declare module`，随业务源码文件一并参与编译。
   - 按目标上游包是否存在（影响是否存在真实上游 `.d.ts` 可供声明合并与静态类型校验）：
     - 有真实上游 `.d.ts` 锚定的类型扩展：针对在 `node_modules` 实际存在或在 `package.json` 依赖段有声明的真实上游包编写 `declare module`，与真实上游 `.d.ts` 发生声明合并。
-    - 无真实上游 `.d.ts` 锚定的本地自定义模块声明：为未在 `package.json` 依赖段声明且本地 `node_modules` 未安装的宿主运行期注入模块（如前端平台模块表提供的客户端模块）编写的模块类型声明；在 TypeScript 中虽属合法写法，但无真实上游 `.d.ts` 锚定，仅作为本地类型桩使用。
+    - 无真实上游 `.d.ts` 锚定的本地自定义模块声明：插件在仓内独立 `.d.ts` 中编写 `declare module`，为宿主运行期注入模块（如前端平台模块表提供的客户端模块）补写类型桩。这类目标模块既未在 `package.json` 依赖段声明，也未在本地 `node_modules` 安装，在 TypeScript 中属合法写法，但编译期不存在真实上游 `.d.ts` 可供比对。
 - **未显式导入的间接声明合并**：当前编译单元未显式 `import` 提供方，类型扩展来自其他子包、其他 `tsconfig` 或间接依赖，仅在整仓编译时借助全局声明合并间接可见。
 - **跨插件动态注入服务**：源码访问其他插件在运行时动态挂载到 `Context` 上的服务 `ctx.someService`（通常配合 `export const inject = ['someService']`），本仓既无对应包的显式 `import`，编译期通常也没有对应的 `.d.ts` 定义。
 

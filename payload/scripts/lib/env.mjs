@@ -279,7 +279,7 @@ function prepareLocal(opts) {
   const declared = upstreamDependencies(manifest).size > 0;
   if ((packages.length > 0 || declared) && !findLocalUpstreamDir(root)) {
     throw new UnverifiedError('未找到目标 @deepseek-ai/* 依赖环境（本地及父级 workspace 均没有 node_modules/@deepseek-ai）', {
-      hint: '请先安装依赖，或通过 --types-root <dir> / --upstream <ver> 指定目标类型环境',
+      hint: '请先安装依赖，或通过 --types-root <dir> / --upstream <ver> 指定目标版本；若为无真实上游 npm 包的宿主运行期注入模块，请将对应的 declare module 放入仓内独立 .d.ts 文件',
     });
   }
   /** @type {EnvPackage[]} */
@@ -287,7 +287,9 @@ function prepareLocal(opts) {
   for (const name of packages) {
     const dir = findPackageDir(root, name);
     if (!dir) {
-      throw new UnverifiedError(`本地未安装耦合面引用的上游包：${name}`, { hint: '请先安装依赖后再验证' });
+      throw new UnverifiedError(`本地未安装耦合面引用的上游包：${name}`, {
+        hint: '请先安装依赖后再验证；若该模块为无真实上游 npm 包的宿主运行期注入模块，请将对应的 declare module 放入仓内独立 .d.ts 文件',
+      });
     }
     list.push({ name, version: readPackageVersion(dir), source: 'local' });
   }

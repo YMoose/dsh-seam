@@ -795,6 +795,32 @@ export function apply(ctx: Context, s: Session) {
   const rAmbOnly = runSeamCli(['verify', '--root', ambientOnlyDir]);
   assert.equal(rAmbOnly.code, 0, rAmbOnly.stderr + rAmbOnly.stdout);
   assert.match(rAmbOnly.stdout, /ambient:declare module "@deepseek-ai\/dsh-tools"/);
+
+  // 8. L2A-2：无顶层 import/export 的 .ts 脚本文件中的 declare module 不纳入本地自定义模块声明，
+  // 离线 verify 报 exit 2 并给出可操作提示（无论仓内是否已有其他 node_modules/@deepseek-ai 包）
+  const scriptTsAmbientDir = createPluginFixture(t, {
+    files: {
+      'src/shims.ts': `declare module '@deepseek-ai/dsh-ghost-mod' { export function ping(): void; }\n`,
+      'src/index.ts': `import { ping } from '@deepseek-ai/dsh-ghost-mod';\nexport function run() { ping(); }\n`,
+    },
+  });
+  const rScriptTs = runSeamCli(['verify', '--root', scriptTsAmbientDir]);
+  assert.equal(rScriptTs.code, 2, rScriptTs.stderr + rScriptTs.stdout);
+  assert.match(rScriptTs.stderr, /@deepseek-ai\/dsh-ghost-mod/);
+  assert.match(rScriptTs.stderr, /独立 \.d\.ts/);
+
+  const scriptTsNoNmDir = createPluginFixture(t, {
+    withCordis: false,
+    upstreams: {},
+    manifest: { name: 'script-ts-no-nm', version: '1.0.0', dsh: {} },
+    files: {
+      'src/shims.ts': `declare module '@deepseek-ai/dsh-ghost-mod' { export function ping(): void; }\n`,
+      'src/index.ts': `import { ping } from '@deepseek-ai/dsh-ghost-mod';\nexport function run() { ping(); }\n`,
+    },
+  });
+  const rScriptTsNoNm = runSeamCli(['verify', '--root', scriptTsNoNmDir]);
+  assert.equal(rScriptTsNoNm.code, 2, rScriptTsNoNm.stderr + rScriptTsNoNm.stdout);
+  assert.match(rScriptTsNoNm.stderr, /独立 \.d\.ts/);
 });
 
 test('回归锚点：仅通过内联 declare module 耦合的上游包在 verify --upstream 下仍被拉取并检出冲突', (t) => {

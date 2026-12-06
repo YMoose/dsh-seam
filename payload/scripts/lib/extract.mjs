@@ -70,7 +70,7 @@ export function scanPlugin(target, scanOpts = {}) {
   const hasProdUpstreamImport = plan.allFiles.some((f) => collectImportedPackages(ts, [f], ambient.modules).length > 0);
   if ((manifestUp.length > 0 || hasProdUpstreamImport) && !findLocalUpstreamDir(root)) {
     throw new UnverifiedError('未找到本地 @deepseek-ai/* 依赖目录（node_modules/@deepseek-ai）', {
-      hint: '请先在插件仓或工作区根目录安装依赖后再扫描',
+      hint: '请先在插件仓或工作区根目录安装依赖后再扫描；若仅引用无真实上游 npm 包的宿主运行期注入模块，请将对应的 declare module 放入仓内独立 .d.ts 文件',
     });
   }
 
