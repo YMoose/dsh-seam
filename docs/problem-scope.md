@@ -69,7 +69,7 @@
 
 本层与后续的 Cordis 运行层以「能否在编译期靠上游 `.d.ts` 判定」为界：
 1. 有真实上游 `.d.ts` 支撑的显式类型契约留在本层校验；
-2. 遇到本层无法静态验证的，只负责找出这些位置，交由 Cordis 运行层通过实际运行验证；
+2. 无法静态验证的接触面中，归入隐含依赖的交由 Cordis 运行层，其余按情况披露；
 3. 类型签名未变、只在运行时暴露的问题（如返回值内容变化、事件触发顺序改变或对象引用改变），则完全属于 Cordis 运行层。
 
 在本层内部，立足被测插件包自身源码，直接基于插件源码完成两件事：
@@ -119,7 +119,9 @@ import type {} from '@deepseek-ai/dsh-tools'
 在这一前提下，源码接触到的上游类型按当前编译单元内静态类型声明与约束的完备程度，由强到弱分为四类：
 
 1. 有真实上游 `.d.ts` 锚定的类型 —— `tsc` 编译层直接裁决
-   - 涵盖源码显式 `import`（含 `import type {}` 触发的上游 `declare module`）、已导入上游 `.d.ts` 的传递引用、`tsconfig#types` / `/// <reference>` 引入的类型、由上游 `.d.ts` 定义的 `Context` 已声明属性，以及插件包在本地 `declare module` 中重声明的上游已有成员（目标包在 `package.json` 依赖段有声明，或通过含顶层 `import`/`export` 的文件编写扩展，且该成员在已加载的 `node_modules/@deepseek-ai/*` `.d.ts` 中存在定义）。
+   - 涵盖源码显式 `import`（含 `import type {}` 触发的上游 `declare module`）、已导入上游 `.d.ts` 的传递引用、`tsconfig#types` / `/// <reference>` 引入的类型、由上游 `.d.ts` 定义的 `Context` 已声明属性，以及插件包在本地 `declare module` 中重声明的上游已有成员，须同时满足两个条件：
+      - 目标包已在 `package.json` 依赖段声明，或扩展写在含顶层 `import`/`export` 的文件中
+      - 该文件内的该成员在包含它的任一编译单元已加载的 `node_modules/@deepseek-ai/*` `.d.ts` 中存在定义
    - `tsc` 可直接解析真实上游 `.d.ts`，上游删除字段、修改签名、破坏声明合并或将未受空值保护的直接读取字段改为可空时直接报错阻断。
    - 对于插件本地 `declare module` 重声明过的上游已有成员，上游修改类型时 `tsc` 直接报合并冲突（如 `TS2717`）；上游删除该成员时，因插件本地声明仍在、原生 `tsc` 不会报错，须对照参照基线核对原本有上游声明锚定的成员在目标版本是否失去上游定义，一旦失去即按上游删字段阻断。
 
@@ -127,8 +129,8 @@ import type {} from '@deepseek-ai/dsh-tools'
    - 无真实上游包的本地自定义模块声明：插件在无顶层 `import`/`export` 的包内独立 `.d.ts` 中编写 `declare module`，为宿主运行期注入模块（如前端平台模块表提供的客户端模块）手写本地类型声明。目标模块既未在 `package.json` 依赖段声明，也未在本地 `node_modules` 安装。`tsc` 编译层仅校验该声明文件内部对其他真实上游包的类型引用完整性，并将该声明以单个 `declare module` 为单位归入隐含依赖（不按源码中对该模块的各处调用重复拆条），移交 Cordis 运行层由插件仓自身的运行时测试验证。
      - 若目标包已在 `package.json` 声明但本地尚未安装，仍按真实上游包归类而非本地自定义模块声明，由环境准备阶段因缺少依赖包报错；
      - 若目标包未在 `package.json` 声明，但在无顶层 `import`/`export` 的包内独立 `.d.ts` 中编写了 `declare module` 且本地 `node_modules`（含父级 workspace）已存在该包，因归类结果会随依赖树提升状态漂移，直接阻断并提示补齐依赖声明、添加顶层 `import`/`export` 改为模块扩展或清理未声明的提升依赖。
-   - 出现在 `inject` 中的仅本地声明 `Context` 扩展成员：针对真实上游包 `@deepseek-ai/cordis` 编写的 `declare module`，但该 `Context` 属性在当前编译单元已加载的 `node_modules/@deepseek-ai/*` `.d.ts` 中均无定义，且属性名出现在 `inject` 声明中。`inject` 声明已明确表明该服务由外部提供而非本插件自身提供，`tsc` 编译层校验该声明体内部引用与合并冲突，同时按属性名归并为一条隐含依赖移交后续路径（防止仅靠本地手抄类型声明绕过隐含依赖门禁；若改为显式 `import` 真实提供方包，则获得上游声明锚定并转由 `tsc` 编译层直接裁决）。
-   - 其余仅本地声明的扩展成员：针对真实上游包编写的 `declare module` 接口成员，在当前编译单元已加载的 `node_modules/@deepseek-ai/*` `.d.ts` 中均无定义，且不属于上述 `inject` 声明的 `Context` 属性（如未出现在 `inject` 中的 `Context` 成员，或 `Events`、`SlotMap` 等其他接口上的本地新增成员）。因静态阶段无法区分「插件自己提供的新扩展」与「未导入提供方包而手抄的外部服务或事件类型声明」，`tsc` 编译层仅校验目标模块与接口存在性、声明体内部对其他真实上游类型的引用完整性以及与已加载上游声明合并时的冲突（如 `TS2717`），并按 `模块#接口` 显式披露（不阻断，也不纳入隐含依赖门禁；若属手抄的外部声明，应改为显式 `import` 真实提供方包或由插件仓自身运行时测试验证）。
+   - 出现在 `inject` 中的仅本地声明 `Context` 扩展成员：针对真实上游包 `@deepseek-ai/cordis` 编写的 `declare module`，该文件内的该 `Context` 属性在包含它的全部编译单元已加载的 `node_modules/@deepseek-ai/*` `.d.ts` 中均无定义、且参照基线中同样无上游声明锚定，同时属性名出现在 `inject` 声明中。`inject` 声明已明确表明该服务由外部提供而非本插件自身提供，`tsc` 编译层校验该声明体内部引用与合并冲突，同时按属性名归并为一条隐含依赖移交后续路径（防止仅靠本地手抄类型声明绕过隐含依赖门禁；若改为显式 `import` 真实提供方包，则获得上游声明锚定并转由 `tsc` 编译层直接裁决）。
+   - 其余仅本地声明的扩展成员：针对真实上游包编写的 `declare module` 接口成员，该文件内的该成员在包含它的全部编译单元已加载的 `node_modules/@deepseek-ai/*` `.d.ts` 中均无定义、且参照基线中同样无上游声明锚定，同时不属于上述 `inject` 声明的 `Context` 属性（如未出现在 `inject` 中的 `Context` 成员，或 `Events`、`SlotMap` 等其他接口上的本地新增成员）。因静态阶段无法区分「插件自己提供的新扩展」与「未导入提供方包而手抄的外部服务或事件类型声明」，`tsc` 编译层仅校验目标模块与接口存在性、声明体内部对其他真实上游类型的引用完整性以及与已加载上游声明合并时的冲突（如 `TS2717`），并按 `模块#接口` 显式披露（不阻断，也不纳入隐含依赖门禁；若属手抄的外部声明，应改为显式 `import` 真实提供方包或由插件仓自身运行时测试验证）。
 
 3. 当前编译单元既无上游 `.d.ts` 也无本地声明的 `Context` 属性访问（`Context` 未声明属性）—— 不误判，按属性名归入隐含依赖移交后续路径
    - 源码直接访问 `ctx.someService`，在当前编译单元合并后的 `Context` 上既没有真实上游 `.d.ts` 定义，也没有插件本地 `declare module` 声明。静态阶段无法区分其背后的两种来源：
@@ -147,9 +149,11 @@ import type {} from '@deepseek-ai/dsh-tools'
 declare module '@deepseek-ai/dsh-session' {
   interface SessionEventMap { 'model/selection': ModelSelectionEvent }
 }
-// 2. 未导入提供方包，在本地手抄外部服务声明并配合 inject（仅有本地 declare module 声明 → 出现在 inject 中，归入隐含依赖）
+// 2. 未导入提供方包，在本地手抄外部服务声明并配合 inject
+//    （LocalToolService 为本地自定义接口、未从上游包导入，因此无上游锚定 → 出现在 inject 中，归入隐含依赖）
+interface LocalToolService { register(def: unknown): void }
 declare module '@deepseek-ai/cordis' {
-  interface Context { tools: ToolService }
+  interface Context { tools: LocalToolService }
 }
 export const inject = ['tools']
 // 3. 插件自己向宿主提供新服务或新事件（上游 .d.ts 无定义且不在 inject 中 → 仅有本地 declare module 声明，仅披露）

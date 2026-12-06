@@ -1572,8 +1572,9 @@ export function read(s: Session, ev: SessionEventMap['model/selection']) {
   assert.equal(scanJson.code, 0, scanJson.stderr);
   const snap = JSON.parse(scanJson.stdout);
   assert.deepEqual(snap.anchoredAugmentations, [
-    { module: '@deepseek-ai/dsh-session', interface: 'Session', members: ['id', 'title'] },
-    { module: '@deepseek-ai/dsh-session', interface: 'SessionEventMap', members: ['model/selection'] },
+    { module: '@deepseek-ai/dsh-session', interface: 'Session', members: ['title'], file: 'src/index.ts' },
+    { module: '@deepseek-ai/dsh-session', interface: 'Session', members: ['id'], file: 'src/redecl.d.ts' },
+    { module: '@deepseek-ai/dsh-session', interface: 'SessionEventMap', members: ['model/selection'], file: 'src/index.ts' },
   ]);
 
   // 1b. 本地未删字段 → 零配置 verify 通过 (0) 且仅披露 pluginOnlyFlag
@@ -1699,4 +1700,113 @@ export function readB(s: Session) { return s.id; }
   const vMultiDeleted = runSeamCli(['verify', '--root', multiDir, '--types-root', deletedCrossTypes]);
   assert.equal(vMultiDeleted.code, 1, vMultiDeleted.stderr + vMultiDeleted.stdout);
   assert.match(vMultiDeleted.stderr, /@deepseek-ai\/dsh-session#SessionEventMap\.model\/selection/);
+});
+
+test('方案 B：多编译单元按「文件 + 成员」聚合上游声明锚定——独立文件中的未锚定手抄声明不被另一单元遮蔽，也不误触发 N1', (t) => {
+  const sessionDts = `import type { Context } from '@deepseek-ai/cordis';
+export interface Session { id: string; }
+export interface SessionEventMap { 'session/base': { id: string }; }
+declare module '@deepseek-ai/cordis' {
+  interface Context { sessions: { get(id: string): Session | undefined }; }
+}
+`;
+  const toolsDts = `import type { Context } from '@deepseek-ai/cordis';
+export interface ToolService { run(x: number): void; }
+declare module '@deepseek-ai/cordis' {
+  interface Context { tools: ToolService; }
+}
+`;
+  const agentDts = `import type {} from '@deepseek-ai/dsh-session';
+declare module '@deepseek-ai/dsh-session' {
+  interface SessionEventMap { 'model/selection': { model: string }; }
+}
+`;
+
+  const sepDir = createPluginFixture(t, {
+    manifest: {
+      name: 'option-b-separate-files',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: {
+        '@deepseek-ai/dsh-session': '0.2.2-rc.5',
+        '@deepseek-ai/dsh-tools': '0.2.2-rc.5',
+        '@deepseek-ai/dsh-agent': '0.2.2-rc.5',
+      },
+    },
+    upstreams: {
+      '@deepseek-ai/dsh-session': { dts: sessionDts },
+      '@deepseek-ai/dsh-tools': { dts: toolsDts },
+      '@deepseek-ai/dsh-agent': { dts: agentDts },
+    },
+    files: {
+      'tsconfig.json': JSON.stringify({
+        files: [],
+        references: [{ path: './tsconfig.server.json' }, { path: './tsconfig.client.json' }],
+      }),
+      'tsconfig.server.json': JSON.stringify({
+        compilerOptions: { target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true },
+        include: ['src/server-aug.d.ts', 'src/server.ts'],
+      }),
+      'tsconfig.client.json': JSON.stringify({
+        compilerOptions: { target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true },
+        include: ['src/client-stub.d.ts', 'src/client.ts'],
+      }),
+      // Unit A（server）：正确重声明，且 server.ts 导入了 dsh-tools / dsh-agent，因此 src/server-aug.d.ts 已锚定
+      'src/server-aug.d.ts': `import type { ToolService } from '@deepseek-ai/dsh-tools';
+declare module '@deepseek-ai/cordis' {
+  interface Context { tools: ToolService; }
+}
+declare module '@deepseek-ai/dsh-session' {
+  interface SessionEventMap { 'model/selection': { model: string }; }
+}
+`,
+      'src/server.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-tools';
+import type {} from '@deepseek-ai/dsh-agent';
+export const inject = ['tools'];
+export function applyServer(ctx: Context) { ctx.tools.run(1); }
+`,
+      // Unit B（client）：另一份独立文件手抄了同名成员且未导入提供方包 → 绝不能被 src/server-aug.d.ts 的锚定遮住！
+      'src/client-stub.d.ts': `export {};
+declare module '@deepseek-ai/cordis' {
+  interface Context { tools: { run(x: string): void }; }
+}
+declare module '@deepseek-ai/dsh-session' {
+  interface SessionEventMap { 'model/selection': { wrong: number }; }
+}
+`,
+      'src/client.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type { SessionEventMap } from '@deepseek-ai/dsh-session';
+export function applyClient(ctx: Context, ev: SessionEventMap['model/selection']) {
+  ctx.tools.run('bad');
+  return ev.wrong;
+}
+`,
+    },
+  });
+
+  // 1. scan：src/client-stub.d.ts 必须独立暴露 local-context-inject:tools 与 model/selection 披露，不被 src/server-aug.d.ts 遮蔽
+  const scanRes = runSeamCli(['scan', '--root', sepDir]);
+  assert.equal(scanRes.code, 0, scanRes.stderr + scanRes.stdout);
+  assert.match(scanRes.stdout, /context#<top>:local-context-inject:tools\s+\(src\/client-stub\.d\.ts:/);
+  assert.match(scanRes.stdout, /@deepseek-ai\/dsh-session#SessionEventMap: model\/selection @ src\/client-stub\.d\.ts/);
+
+  // 2. scan --write + 离线 verify（未删字段）：不误触发 N1，且同样暴露 client-stub.d.ts 的 N2 与披露
+  assert.equal(runSeamCli(['scan', '--write', '--root', sepDir]).code, 0);
+  const vLocal = runSeamCli(['verify', '--root', sepDir]);
+  assert.equal(vLocal.code, 0, vLocal.stderr + vLocal.stdout);
+  assert.match(vLocal.stdout, /context#<top>:local-context-inject:tools\s+\(src\/client-stub\.d\.ts:/);
+  assert.match(vLocal.stdout, /@deepseek-ai\/dsh-session#SessionEventMap: model\/selection @ src\/client-stub\.d\.ts/);
+
+  // 3. 目标版本删除上游 Context.tools：准确在 src/server-aug.d.ts 触发 N1 阻断 (1)，不误报未曾锚定的 src/client-stub.d.ts
+  const deletedToolsTypes = createTypesRoot(t, {
+    '@deepseek-ai/dsh-session': { dts: sessionDts },
+    '@deepseek-ai/dsh-tools': { dts: `export interface ToolService { run(x: number): void; }\n` },
+    '@deepseek-ai/dsh-agent': { dts: agentDts },
+  });
+  const vDelTools = runSeamCli(['verify', '--root', sepDir, '--types-root', deletedToolsTypes]);
+  assert.equal(vDelTools.code, 1, vDelTools.stderr + vDelTools.stdout);
+  assert.match(vDelTools.stderr, /@deepseek-ai\/cordis#Context\.tools.*@ src\/server-aug\.d\.ts:/);
+  assert.doesNotMatch(vDelTools.stderr, /@ src\/client-stub\.d\.ts:/);
 });

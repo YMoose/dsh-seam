@@ -85,7 +85,7 @@ export function scanPlugin(target, scanOpts = {}) {
   /** @type {Set<string>} */
   const anchoredAugSeen = new Set();
   /** @type {Set<string>} */
-  const anchoredMemberKeys = new Set();
+  const anchoredFileMemberKeys = new Set();
   /** @type {import('./path-model.mjs').LocalOnlyAugmentationSite[]} */
   const rawLocalOnlyAugmentations = [];
   /** @type {Set<string>} */
@@ -124,9 +124,9 @@ export function scanPlugin(target, scanOpts = {}) {
     for (const m of r.imports) imports.add(m);
     for (const a of r.augmentations) augmentations.push(a);
     for (const a of r.anchoredAugmentations) {
-      const mk = `${a.module}\0${a.interface}\0${a.member}`;
-      anchoredMemberKeys.add(mk);
-      const key = `${mk}\0${a.file}\0${a.line}`;
+      const fmk = `${a.file}\0${a.module}\0${a.interface}\0${a.member}`;
+      anchoredFileMemberKeys.add(fmk);
+      const key = `${fmk}\0${a.line}`;
       if (!anchoredAugSeen.has(key)) {
         anchoredAugSeen.add(key);
         anchoredAugmentations.push(a);
@@ -177,10 +177,10 @@ export function scanPlugin(target, scanOpts = {}) {
     implicitByKey.set(`undeclared-context\0${imp.id}`, imp);
   }
 
-  // 多编译单元共享 .d.ts 时按全包聚合：只要任一单元存在上游声明锚定，即不再归入仅本地声明；
-  // 剩余仅本地声明中，属于 inject 声明的 Context 属性按属性名归入 local-context-inject 隐含依赖，其余留在终端披露清单
+  // 多编译单元共享同一声明文件时按「文件 + 成员」跨单元聚合：只要该文件在包含它的任一单元存在上游声明锚定，即不再归入仅本地声明；
+  // 另一单元独立文件中的未锚定手抄声明不被遮蔽；剩余仅本地声明按是否出现在 inject 分流至 local-context-inject 或终端披露
   const aggregatedLocalOnly = rawLocalOnlyAugmentations.filter(
-    (l) => !anchoredMemberKeys.has(`${l.module}\0${l.interface}\0${l.member}`),
+    (l) => !anchoredFileMemberKeys.has(`${l.file}\0${l.module}\0${l.interface}\0${l.member}`),
   );
   const { injectedContext: localOnlyInjectedContext, disclosed: localOnlyAugmentations } = partitionLocalOnlyAugmentations(
     aggregatedLocalOnly,

@@ -12,7 +12,7 @@ import { TOOL_VERSION } from './version.mjs';
  * @typedef {{ discriminant: { prop: string, values: (string | number | boolean)[] } } | { typeof: string[] }} Narrow
  * @typedef {string | { call: true } | { await: true } | { iter: true } | { index: 'number' | 'string' } | { narrow: Narrow }} Step
  * @typedef {{ kind: 'property' | 'method', name: string, optional?: true }} AugmentationMember
- * @typedef {{ module: string, interface: string, members: string[] }} AnchoredAugmentation
+ * @typedef {{ module: string, interface: string, members: string[], file: string }} AnchoredAugmentation
  * @typedef {{ steps: Step[], nonNull: boolean, files: string[] }} SnapshotPath
  * @typedef {{ anchor: Anchor, paths: SnapshotPath[] }} SnapshotAnchor
  * @typedef {import('./extract.mjs').ScanResult} ScanResult
@@ -188,21 +188,21 @@ export function buildSnapshot(scan, options = {}) {
     }
   }
 
-  /** @type {Map<string, { module: string, interface: string, members: Set<string> }>} */
+  /** @type {Map<string, { module: string, interface: string, file: string, members: Set<string> }>} */
   const anchoredAugMap = new Map();
   for (const a of scan.anchoredAugmentations ?? []) {
-    const key = `${a.module}\0${a.interface}`;
+    const key = `${a.module}\0${a.interface}\0${a.file}`;
     let entry = anchoredAugMap.get(key);
     if (!entry) {
-      entry = { module: a.module, interface: a.interface, members: new Set() };
+      entry = { module: a.module, interface: a.interface, file: a.file, members: new Set() };
       anchoredAugMap.set(key, entry);
     }
     entry.members.add(a.member);
   }
   const anchoredAugmentations = [...anchoredAugMap.values()]
-    .map((a) => ({ module: a.module, interface: a.interface, members: sortedUnique([...a.members]) }))
+    .map((a) => ({ module: a.module, interface: a.interface, members: sortedUnique([...a.members]), file: a.file }))
     .filter((a) => a.members.length > 0)
-    .sort((x, y) => cmp(`${x.module}\0${x.interface}`, `${y.module}\0${y.interface}`));
+    .sort((x, y) => cmp(`${x.module}\0${x.interface}\0${x.file}`, `${y.module}\0${y.interface}\0${y.file}`));
 
   /** @type {Snapshot} */
   const snapshot = {
@@ -279,22 +279,22 @@ function normalizeLoaded(s) {
   /** @type {AnchoredAugmentation[]} */
   const anchoredAugmentations = [];
   if (s.anchoredAugmentations && s.anchoredAugmentations.length > 0) {
-    /** @type {Map<string, { module: string, interface: string, members: Set<string> }>} */
+    /** @type {Map<string, { module: string, interface: string, file: string, members: Set<string> }>} */
     const map = new Map();
     for (const a of s.anchoredAugmentations) {
-      const key = `${a.module}\0${a.interface}`;
+      const key = `${a.module}\0${a.interface}\0${a.file}`;
       let entry = map.get(key);
       if (!entry) {
-        entry = { module: a.module, interface: a.interface, members: new Set() };
+        entry = { module: a.module, interface: a.interface, file: a.file, members: new Set() };
         map.set(key, entry);
       }
       for (const m of a.members) entry.members.add(m);
     }
     for (const a of map.values()) {
       const members = sortedUnique([...a.members]);
-      if (members.length > 0) anchoredAugmentations.push({ module: a.module, interface: a.interface, members });
+      if (members.length > 0) anchoredAugmentations.push({ module: a.module, interface: a.interface, members, file: a.file });
     }
-    anchoredAugmentations.sort((x, y) => cmp(`${x.module}\0${x.interface}`, `${y.module}\0${y.interface}`));
+    anchoredAugmentations.sort((x, y) => cmp(`${x.module}\0${x.interface}\0${x.file}`, `${y.module}\0${y.interface}\0${y.file}`));
   }
   return {
     schemaVersion: s.schemaVersion,
@@ -573,9 +573,10 @@ export function validateSnapshot(raw) {
       const a = obj(v, w);
       if (typeof a.module !== 'string' || !MODULE_RE.test(a.module)) fail(`${w}.module`, '非法模块名');
       if (typeof a.interface !== 'string' || !IDENT_RE.test(a.interface)) fail(`${w}.interface`, '非法接口名');
+      if (typeof a.file !== 'string' || !safePath(a.file)) fail(`${w}.file`, '非法文件路径');
       const members = strings(a.members, `${w}.members`, isSafeName);
       if (members.length === 0) fail(`${w}.members`, '不能为空');
-      return { module: /** @type {string} */ (a.module), interface: /** @type {string} */ (a.interface), members };
+      return { module: /** @type {string} */ (a.module), interface: /** @type {string} */ (a.interface), members, file: /** @type {string} */ (a.file) };
     });
   }
 
@@ -691,8 +692,8 @@ export function diffSnapshots(disk, fresh) {
   const anchoredAugs = (s) =>
     (s.anchoredAugmentations ?? []).flatMap((g) =>
       g.members.map((m) => ({
-        key: JSON.stringify([g.module, g.interface, m]),
-        label: `${g.module}#${g.interface}.${m}`,
+        key: JSON.stringify([g.module, g.interface, g.file, m]),
+        label: `${g.module}#${g.interface}.${m} @ ${g.file}`,
       })),
     );
   section('anchoredAugmentations', anchoredAugs(a), anchoredAugs(b));

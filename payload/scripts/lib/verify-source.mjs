@@ -275,7 +275,7 @@ export function verifyCompileUnits(params) {
   /** @type {Set<string>} */
   const baselineAnchoredKeys = new Set();
   for (const g of snapshot.anchoredAugmentations ?? []) {
-    for (const m of g.members) baselineAnchoredKeys.add(`${g.module}\0${g.interface}\0${m}`);
+    for (const m of g.members) baselineAnchoredKeys.add(`${g.file}\0${g.module}\0${g.interface}\0${m}`);
   }
 
   /** @type {CompileViolation[]} */
@@ -352,7 +352,7 @@ export function verifyCompileUnits(params) {
     unitImports.set(unitKey, model.imports);
     const augMembers = model.collectAugmentationMembers(root);
     for (const item of augMembers.anchored) {
-      targetAnchoredKeys.add(`${item.module}\0${item.interface}\0${item.member}`);
+      targetAnchoredKeys.add(`${item.file}\0${item.module}\0${item.interface}\0${item.member}`);
     }
     for (const item of augMembers.localOnly) {
       rawLocalOnlyAugmentations.push(item);
@@ -435,22 +435,22 @@ export function verifyCompileUnits(params) {
     }
   }
 
-  // 跨编译单元聚合本地 declare module 扩展成员：
-  // 只要目标版本任一编译单元仍存在上游声明锚定就不报丢失；若全包失去上游定义且参照基线记录过上游锚定，则判上游删字段（exit 1）
+  // 按「声明所在文件 + 模块#接口.成员」跨编译单元聚合本地 declare module 扩展成员（方案 B）：
+  // 同一文件在包含它的任一编译单元仍存在上游声明锚定即不报丢失；另一单元独立文件中的未锚定声明不被遮蔽；
+  // 若该文件内的该成员在全包失去上游定义且参照基线记录过上游锚定，则判上游删字段（exit 1）
   for (const item of rawLocalOnlyAugmentations) {
-    const memberKey = `${item.module}\0${item.interface}\0${item.member}`;
-    if (targetAnchoredKeys.has(memberKey)) continue;
-    if (baselineAnchoredKeys.has(memberKey)) {
-      const lossKey = `${memberKey}\0${item.file}\0${item.line}`;
+    const fileMemberKey = `${item.file}\0${item.module}\0${item.interface}\0${item.member}`;
+    if (targetAnchoredKeys.has(fileMemberKey)) continue;
+    if (baselineAnchoredKeys.has(fileMemberKey)) {
+      const lossKey = `${fileMemberKey}\0${item.line}`;
       if (!lostAnchorSeen.has(lossKey)) {
         lostAnchorSeen.add(lossKey);
         lostAugmentationAnchorViolations.push(item);
       }
       continue;
     }
-    const localKey = `${memberKey}\0${item.file}`;
-    if (!localOnlySeen.has(localKey)) {
-      localOnlySeen.add(localKey);
+    if (!localOnlySeen.has(fileMemberKey)) {
+      localOnlySeen.add(fileMemberKey);
       localOnlyAugmentations.push(item);
     }
   }
