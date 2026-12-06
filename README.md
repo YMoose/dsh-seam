@@ -104,7 +104,7 @@ usage: dsh-seam <command> [options]
 
 - 零配置模式（即时体检）：0 文件写入。前提为已安装本地依赖（或传入 `--types-root` / `--upstream`）。在内存中扫描参照基线并直接单独编译插件源码，当场验证装配层、`tsc` 编译层与非空约束。
 - 单文件契约模式（轻量门禁）：在插件包根目录提交 `coupling.json`。前提为锁定依赖安装（如提交锁文件）。持久化已知良好上游版本下的参照基线（防止升级本地 `node_modules` 后，上游删除 `Context` 已声明属性被误判为 `Context` 未声明属性而漏放，或非空变可空失去旧版参照）、在 PR diff 中显式展示上游耦合变更，并通过 `scan --check` 防止改源码忘更快照。
-- 测试套件模式（完整闭环）：提交 `coupling.json` + 通过 `sync` 同步验证脚本与 DSH 耦合面测试库（`tests/seam/`）+ 开发者编写用户定义测试（如 `tests/seam.test.ts`）。前提为插件仓具备 Vitest 或 `node:test` 管线。在单文件契约模式基础上进入 Cordis 运行层：由 `scan --check --implicit` 强制核对隐含依赖覆盖率，由耦合面测试库执行真实 `new Context()` 插件挂载、事件驱动与真实执行校验。
+- 测试套件模式（接入运行层测试）：提交 `coupling.json` + 通过 `sync` 同步验证脚本与 DSH 耦合面测试库（`tests/seam/`）+ 开发者编写用户定义测试（如 `tests/seam.test.ts`）。前提为插件仓具备 Vitest 或 `node:test` 管线。在单文件契约模式基础上进入 Cordis 运行层：由 `scan --check --implicit` 按唯一标识核对隐含依赖关联，由耦合面测试库提供真实 `new Context()` 插件挂载与事件驱动原语，并校验每条用例至少产生一次挂载或事件派发。
 
 ### 3.2 零配置模式
 
@@ -152,7 +152,7 @@ npx github:YMoose/dsh-seam#v0.1.0 verify --repo .
 
 - `coupling.json` 耦合面快照（工具 `scan --write` 生成）：静态验证的参照基线，也是测试库在运行期读取 `injectedServices` 的耦合面数据。
 - 验证脚本（`scripts/`）与 DSH 耦合面测试库（`tests/seam/`）（工具 `sync` 同步）：验证脚本负责静态快照校验、源码单独编译验证与隐含依赖覆盖核对；测试库专注于 Cordis 运行层，仅依赖 `@deepseek-ai/cordis` 与 Node.js 内置模块，优先适配 Vitest、兼容 `node:test`，在测试运行期提供 `mountPlugin`、`createMockService`、事件派发校验原语（`emit` / `parallel` / `serial` / `bail` / `waterfall`）与 `runSeamTests`。
-- 用户定义测试（如 `tests/seam.test.ts`，插件开发者自建维护）：使用 `defineSeamTest(id, fn)` 关联源码隐含依赖的唯一标识并编写运行时测试，通过 `runSeamTests({ plugin, tests, stubs })` 接入测试框架，由测试库执行真实 `new Context()` 插件挂载与真实交互校验（拦截零交互空函数 `() => {}` 假通过）。当前 `runSeamTests` 聚焦于经由 `mountPlugin` 与事件派发验证的 Cordis 挂载型用例；浏览器端 UI 渲染（如 `@deepseek-ai/dsh-client-test-runtime` 与 React 组件测试）及无需挂载插件的独立纯函数，暂由插件仓自身的 DSH 与 React 测试直接覆盖。
+- 用户定义测试（如 `tests/seam.test.ts`，插件开发者自建维护）：使用 `defineSeamTest(id, fn)` 关联源码隐含依赖的唯一标识并编写运行时测试，通过 `runSeamTests({ plugin, tests, stubs })` 接入测试框架，由测试库执行真实 `new Context()` 插件挂载，并检查每条用例至少触发过一次插件挂载或事件派发（拦截空函数 `() => {}`；是否执行到目标表达式、是否接入真实上游服务而非手写 `stubs` 及断言质量由插件仓自身测试保证）。当前 `runSeamTests` 聚焦于经由 `mountPlugin` 与事件派发验证的 Cordis 挂载型用例；浏览器端 UI 渲染（如 `@deepseek-ai/dsh-client-test-runtime` 与 React 组件测试）及无需挂载插件的独立纯函数，暂由插件仓自身的 DSH 与 React 测试直接覆盖。
 
 接入步骤：
 
@@ -220,7 +220,7 @@ npm test
   - 装配层检查：离线核对 `@deepseek-ai/dsh-*` 依赖组严格同版对齐（禁跨版本混装与嵌套多版本副本）、`engines.dsh` SemVer 准入范围与 `dsh.client.inject` 格式；`--upstream` 模式下额外按目标版本探测 `dsh.client.inject` 引用包的存在性（未找到仅终端提示、不阻断），目标版本缺失静态耦合面直接引用的 `@deepseek-ai/dsh-*` 子包时不回退、直接判 `exit 1`。
   - 源码单独编译与参照基线核对（`verify-source.mjs`）：按编译单元分别构造 `ts.Program`（`skipLibCheck: true`），跨版本模式下仅将 `@deepseek-ai/*` 重定向至临时混合符号链接树并忽略插件 `tsconfig#paths` 中指向本地 `@deepseek-ai/*` 的映射。先拦截源码语法错误（`exit 2`），再对语义诊断执行 `Context` `TS2339`/`TS2551` 参照基线归因（`Context` 未声明属性披露放行，其余全部类型错误判 `exit 1`），并在目标版本 `ts.Program` 上核对参照基线标记为 `nonNull: true` 的直接读取路径未变为可空（变可空按精确 `file:line` 判 `exit 1`）。
   - 包内独立 `.d.ts` 检查（`dts-check.mjs`）：对每个含手写独立 `.d.ts` 的编译单元另行构造关闭 `skipLibCheck` 的 `ts.Program`，先拦截语法错误（`exit 2`），再过滤外部 `node_modules` 诊断，单独检出包内手写声明文件的内部引用断裂与声明合并冲突（`exit 1`）。
-- 仓库内 DSH 耦合面测试库（`tests/seam/`）：在 Vitest 或 `node:test` 中提供 `defineSeamTest`、`mountPlugin`、`createMockService`、事件派发校验原语与 `runSeamTests`，结合 `coupling.json#injectedServices` 执行真实 `new Context()` 插件挂载与用户定义测试的真实执行校验。
+- 仓库内 DSH 耦合面测试库（`tests/seam/`）：在 Vitest 或 `node:test` 中提供 `defineSeamTest`、`mountPlugin`、`createMockService`、事件派发校验原语与 `runSeamTests`，结合 `coupling.json#injectedServices` 执行真实 `new Context()` 插件挂载，并检查每条用户定义测试至少触发过一次插件挂载或事件派发。
 
 ### 模块三：工具同步文件的单向同步与远端更新（`sync`）
 
@@ -240,7 +240,7 @@ npm test
 - 有真实上游 `.d.ts` 锚定的显式依赖（源码显式 `import`、上游传递引用、对真实上游包的独立 `.d.ts` / 源码内联类型扩展与 `Context` 已声明属性）：直接由单独编译 `ts.Program`、非空参照基线核对与独立 `.d.ts` 检查 `ts.Program` 裁决；字段删改、参数或返回值不兼容、判别字面量删除、未受空值保护的直接读取字段变可空、声明合并冲突或独立 `.d.ts` 引用断裂一律判 `exit 1`。其中对真实上游包编写的 `declare module` 若新增了任何上游 `.d.ts` 均未定义的成员（仅本地声明的扩展成员），静态层仅校验合并冲突与内部真实上游引用，并在终端按 `模块#接口` 显式披露（不阻断、不纳入 `--implicit` 门禁）。
 - `Context` 未声明属性（未被当前编译单元加载的间接声明合并与跨插件动态注入服务）：单独编译遇到 `Context` 属性缺失诊断时，对照参照基线确认不属于 `Context` 已声明属性后，在终端逐条披露并放行（`exit 0`）；若属于 `Context` 已声明属性被上游删除，则准确拦截判 `exit 1`。
 - 无真实上游 `.d.ts` 锚定的本地自定义模块声明（未在 `package.json` 声明且本地未安装、仅由包内独立 `.d.ts` 提供的 `@deepseek-ai/*` 模块声明）：`dts-check` 仍校验其内部对其他真实上游包的类型引用完整性，模块声明本身以单个 `declare module` 为单位归入隐含依赖，移交 Cordis 运行层。
-- 绕过静态类型检查的隐含依赖（牵涉上游的 `as`/`<T>`、`: any`、字面量拓宽为 `: string`/`: number`、无结构索引/any 属性读取与 `!` 非空断言）：`scan` 逐条点名暴露，默认 `scan --check` 提示放行（`exit 0`），测试套件模式下由 `scan --check --implicit` 与用户定义测试双向核对覆盖率，并由 `tests/seam/` 在测试运行期校验真实执行。
+- 绕过静态类型检查的隐含依赖（牵涉上游的 `as`/`<T>`、`: any`、字面量拓宽为 `: string`/`: number`、无结构索引/any 属性读取与 `!` 非空断言）：`scan` 逐条点名暴露，默认 `scan --check` 提示放行（`exit 0`），测试套件模式下由 `scan --check --implicit` 与用户定义测试按标识双向对账，并由 `tests/seam/` 在测试运行期校验每条用例至少触发过一次插件挂载或事件派发。
 
 ### 5.2 适用范围、分工与文件所有权
 
@@ -257,7 +257,7 @@ npm test
 - 纯 JS / manifest 扩展形态（`dsh.client`、`dsh.client.inject`、`dsh.bundle.patch`）：`scan` 披露 manifest 声明面、`verify --upstream` 按目标版本探测 `dsh.client.inject` 引用包的存在性并输出提示（字段格式非法判 `exit 1`，未找到不阻断）；`dsh.bundle.patch` 组合包配置合并与前端 `dsh.client` 模块的实际装载与渲染归真实宿主启动检查。
 - 上游向联合类型新增枚举值：TypeScript 仅在删除既有字面量时报 `TS2367` / `TS2678`，新增枚举值默认不报错；需插件仓在升级时人工审阅或在业务代码中补充穷尽分支检查（如 `never` 断言）。
 - `.d.ts` 未变但运行时行为、事件触发时序、对象引用（`WeakMap` Identity）或包内静态资源与数据文件（如 `locale/*.json`、模板或数据集）改变：静态层无法感知，移交 Cordis 运行层由插件仓自身的运行时测试验证。
-- 绕过静态类型检查的写法与本地自定义模块声明：`scan` 逐条识别暴露，测试套件模式下由 `scan --check --implicit` 与 `tests/seam/` 闭环验证。
+- 绕过静态类型检查的写法与本地自定义模块声明：`scan` 逐条识别暴露，测试套件模式下由 `scan --check --implicit` 按标识核对关联，并由 `tests/seam/` 辅助插件仓自身测试运行验证。
 
 ---
 

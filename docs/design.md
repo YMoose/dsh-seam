@@ -189,8 +189,8 @@ digraph ConclusionSpace {
 
 **Cordis 运行层检查机制**
    进入 Cordis 运行层后，验证脚本与 DSH 耦合面测试库（`tests/seam/`）按职责分离协同完成检查：
-   - 隐含依赖覆盖核对（`scan --check --implicit`）：将源码扫描出的每处隐含依赖按其唯一标识（基于文件路径、所在函数与表达式特征确定，不绑死易随代码增删偏移的行号）与用户定义测试逐条比对，确保源码中隐含依赖均有测试覆盖，且测试中无残留已失效的旧条目；
-   - 真实 `new Context()` 插件挂载与用户定义测试执行（DSH 耦合面测试库 `tests/seam/`）：在真实 Cordis `new Context()` 上协同插件仓已安装的官方测试包（如 `dsh-*-testkit`），并根据耦合面数据记录的依赖服务（`injectedServices`）差集补齐边界测试 Mock 服务，挂载被测插件并运行用户定义测试（包括触发事件驱动插件回调、省略可选服务验证降级处理），同时校验每条用户定义测试确实通过测试库原语执行了插件挂载或事件驱动（拦截空函数 `() => {}` 假通过）。浏览器端 UI 渲染（如 `@deepseek-ai/dsh-client-test-runtime` 与 React 组件测试）及无需挂载 Cordis 的独立纯函数，暂由插件仓自身的 DSH 与 React 测试直接覆盖。
+   - 隐含依赖标识对账（`scan --check --implicit`）：将源码扫描出的每处隐含依赖按其唯一标识（基于文件路径、所在函数与表达式特征确定，不绑死易随代码增删偏移的行号）与用户定义测试逐条比对，确保源码中每处隐含依赖均关联了 `defineSeamTest`，且测试中无残留已失效的旧条目；
+   - 真实 `new Context()` 插件挂载与用户定义测试执行（DSH 耦合面测试库 `tests/seam/`）：在真实 Cordis `new Context()` 上协同插件仓已安装的官方测试包（如 `dsh-*-testkit`），并根据耦合面数据记录的依赖服务（`injectedServices`）差集补齐边界测试 Mock 服务，挂载被测插件并运行用户定义测试（包括触发事件驱动插件回调、省略可选服务验证降级处理），同时校验每条用户定义测试至少执行过一次插件挂载或事件派发（拦截空函数 `() => {}` 假通过）。这项检查仅验证「标识关联 + 至少产生一次插件挂载或事件派发」，不校验目标隐含依赖所在的具体代码行是否被执行，也不强制用例必须接入真实上游服务（若用例完全基于手写 `stubs` 运行，仅能验证插件与手写 `stubs` 之间的内部自洽）；真实对象交互与业务断言质量由插件仓自身测试保证。浏览器端 UI 渲染（如 `@deepseek-ai/dsh-client-test-runtime` 与 React 组件测试）及无需挂载 Cordis 的独立纯函数，暂由插件仓自身的 DSH 与 React 测试直接覆盖。
 
 **未能完成验证（`exit 2`）的触发条件**
    - 装配层执行联网探测（`verify --upstream` 探测 `package.json#dsh.client.inject` 模块存在性）时，宿主机无法启动 `npm` 子进程，或遇到 npm 包仓库（npm registry）网络超时及非 `E404` 故障；
@@ -255,8 +255,8 @@ DSH 耦合面测试库（`tests/seam/`）由 `dsh-seam sync` 从工具仓 `paylo
    为避免在测试中伪造宿主业务逻辑导致与上游实际行为脱节，测试库基于真实的 `@deepseek-ai/cordis` `Context` 实例、插件仓已安装的官方测试包（`dsh-*-testkit`）与上游包，以及 `coupling.json` 耦合面快照，提供测试原语：
    - 插件挂载（`mountPlugin`）：以空 `Context` 实例（`new Context()`）为基础，先按测试需要加载已安装的真实 `@deepseek-ai/dsh-*` 服务或官方测试包（如 `@deepseek-ai/dsh-agent-loop-testkit`。若测试无需真实上游服务则不加载），再由测试库对照 `coupling.json` 的 `injectedServices` 自动将尚未加载的其余依赖服务补齐为带调用记录（`calls`）的测试 Mock 服务（未在 `stubs` 中声明的方法调用与属性访问直接报错。支持顶层共享 `stubs` 及按用例覆盖，也支持通过 `omit` 故意省略服务以验证缺失降级），最后执行 `inject` 预检并挂载被测插件，在测试结束时幂等执行 `dispose()`。
    - 事件驱动与回调执行校验：既支持通过官方测试包执行真实场景动作（如发送消息、调用 `@deepseek-ai/dsh-tool-testkit` 的 `executeToolFixture` 执行工具）由真实上游模块自然产出事件，也支持在未加载对应上游模块时直接调用 `emit` / `parallel` / `waterfall` 派发事件，使得被测插件源码中的 `ctx.on(...)` 事件回调函数真正执行。测试库自动校验目标回调函数在测试中确实被触发执行（防止回调一次未跑而空跑通过），且一旦回调函数在执行中抛出异常即直接判测试失败。
-4. 测试运行期插件挂载与真实执行校验：
-   在测试运行期，测试库读取 `coupling.json` 耦合面快照、当前 `node_modules` 环境与用户定义测试，执行真实 `new Context()` 插件挂载验证与用户定义的隐含依赖测试用例，并校验每条用户定义测试确实通过上述测试原语执行（拦截空函数 `() => {}` 假通过）。当前 `runSeamTests` 聚焦于经由 `mountPlugin` 与事件派发验证的 Cordis 挂载型用例；涉及浏览器端 UI 渲染（如 `@deepseek-ai/dsh-client-test-runtime` 与 React 组件测试）或无需挂载插件的独立纯函数，暂由插件仓自身的 DSH 与 React 测试覆盖。
+4. 测试运行期插件挂载与用户测试执行：
+   在测试运行期，测试库读取 `coupling.json` 耦合面快照、当前 `node_modules` 环境与用户定义测试，执行真实 `new Context()` 插件挂载验证与用户定义的隐含依赖测试用例，并校验每条用户定义测试至少执行过一次上述挂载或事件派发原语（拦截空函数 `() => {}` 假通过；不校验目标隐含依赖所在代码行是否命中，也不强制接入真实上游服务，具体真实交互与业务断言由插件仓自身测试保证）。当前 `runSeamTests` 聚焦于经由 `mountPlugin` 与事件派发验证的 Cordis 挂载型用例；涉及浏览器端 UI 渲染（如 `@deepseek-ai/dsh-client-test-runtime` 与 React 组件测试）或无需挂载插件的独立纯函数，暂由插件仓自身的 DSH 与 React 测试覆盖。
 
 #### 3.3.2 用户定义测试
 
