@@ -10,10 +10,11 @@ import { runDtsCheck } from '../dts-check.mjs';
 import { createUpstreamCache, prepareEnvironment, resolveHostVersion } from '../env.mjs';
 import { EXIT_OK, EXIT_VIOLATION, UnverifiedError } from '../errors.mjs';
 import { scanPlugin } from '../extract.mjs';
+import { localContextInjectImplicitDeps } from '../implicit.mjs';
 import { locatePlugin, resolveRootDir } from '../locate.mjs';
 import { log } from '../log.mjs';
 import { manifestAdvisory } from '../package-json.mjs';
-import { formatLocalOnlyAugmentationGroup, groupLocalOnlyAugmentations } from '../path-model.mjs';
+import { formatLocalOnlyAugmentationGroup, groupLocalOnlyAugmentations, partitionLocalOnlyAugmentations } from '../path-model.mjs';
 import { discoverWorkspacePlugins, runRecursiveOnPlugins } from '../recursive.mjs';
 import { collectCompileUnits, collectImportedPackages, collectLocalAmbientModules } from '../sources.mjs';
 import { loadTypeScript, typescriptFallbackNotice } from '../ts-loader.mjs';
@@ -97,9 +98,10 @@ function printNonBlockingNotices(snap, scan, runtimeDisclosed, localOnlyAugmenta
       log.detail(`dsh.bundle.patch: ${typeof bundlePatch === 'string' ? bundlePatch : JSON.stringify(bundlePatch)}`, 1);
     }
   }
-  const { totalMembers, groups } = groupLocalOnlyAugmentations(localOnlyAugmentations);
+  const injectedSet = new Set(snap.injectedServices);
+  const { injectedContext, disclosed: disclosedLocalOnly } = partitionLocalOnlyAugmentations(localOnlyAugmentations, injectedSet);
+  const { totalMembers, groups } = groupLocalOnlyAugmentations(disclosedLocalOnly);
   if (totalMembers > 0) {
-    const injectedSet = new Set(snap.injectedServices);
     log.notice(`发现 ${totalMembers} 个仅本地声明的上游接口扩展成员（无上游 .d.ts 定义，静态层仅校验合并冲突与内部引用，不担保外部真实形状）：`);
     for (const g of groups) {
       log.detail(formatLocalOnlyAugmentationGroup(g, injectedSet), 1);
@@ -120,9 +122,13 @@ function printNonBlockingNotices(snap, scan, runtimeDisclosed, localOnlyAugmenta
       log.detail(`${h.event} @ ${h.files.join(', ')}`, 1);
     }
   }
-  if (scan && scan.implicit.length > 0) {
-    log.notice(`检测到 ${scan.implicit.length} 处隐含依赖（需由运行时测试覆盖）：`);
-    for (const item of scan.implicit) {
+  const undeclaredNames = new Set(undeclared.map((u) => u.name));
+  const targetLocalContextInject = localContextInjectImplicitDeps(injectedContext, undeclaredNames);
+  const baseImplicit = (scan?.implicit ?? []).filter((item) => item.kind !== 'local-context-inject');
+  const displayImplicit = [...baseImplicit, ...targetLocalContextInject].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  if (displayImplicit.length > 0) {
+    log.notice(`检测到 ${displayImplicit.length} 处隐含依赖（需由运行时测试覆盖）：`);
+    for (const item of displayImplicit) {
       log.detail(`${item.id}  (${item.file}:${item.line})`, 1);
     }
   }

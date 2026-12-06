@@ -206,11 +206,12 @@ npm test
   - `tsconfig`（可选）：仅当显式通过 `--tsconfig` 指定或沿用已有快照时记录的相对路径列表；
   - `upstream.packages` 与 `imports`：编译单元显式引用的真实 `@deepseek-ai/*` 上游包与模块说明符；
   - `declarationFiles` 与 `augmentations`：包内手写独立 `.d.ts` 路径与源码内联 `declare module '@deepseek-ai/...'` 接口扩展摘要；
+  - `anchoredAugmentations`（可选）：仅当插件在源码内联或包内独立 `.d.ts` 的 `declare module` 中重声明了上游已有成员时记录的参照基线（用于拦截目标版本上游删字段）；
   - `injectedServices`：通过 `export const inject` / `ctx.inject` 声明的 Cordis 依赖服务清单；
   - `contextProperties`：`declared`（扫描期在合并后的 `Context` 上已声明的属性，作为 `TS2339` 归因参照基线）与 `undeclared`（`Context` 未声明属性及其 `inject` 状态）；
   - `hooks`：`ctx.on()` / `ctx.once()` 事件名称与是否已在 `Events` 声明；
   - `fieldPaths`：按上游类型锚点或事件参数锚点组织的字段/方法访问路径，并标记未受空值保护的直接读取约束（`nonNull: true`）。
-- 隐含依赖扫描：识别八类闭合形态——源码中牵涉上游类型的 `as`/`<T>` 断言、`: any`、字面量联合拓宽为 `: string`/`: number`、索引签名或 `any` 上的无结构读取、`!` 非空断言，包内独立 `.d.ts` 中无真实上游锚定的本地自定义模块声明（以单个 `declare module` 声明为单位），`Context` 未声明属性（按属性名合并为单条），以及出现在 `inject` 中的仅本地声明 `Context` 扩展成员（按属性名合并为单条）。生成行号无关的唯一标识，供 `scan --check --implicit` 与用户定义测试中的 `defineSeamTest` 双向核对。
+- 隐含依赖扫描：识别八类闭合形态——源码中牵涉上游类型的 `as`/`<T>` 断言、`: any`、字面量联合拓宽为 `: string`/`: number`、索引签名或 `any` 上的无结构读取、`!` 非空断言，包内独立 `.d.ts` 中无真实上游锚定的本地自定义模块声明（`ambient`，以单个 `declare module` 声明为单位），`Context` 未声明属性（`undeclared-context`，按属性名合并为单条），以及出现在 `inject` 中的仅本地声明 `Context` 扩展成员（`local-context-inject`，按属性名合并为单条）。生成行号无关的唯一标识，供 `scan --check --implicit` 与用户定义测试中的 `defineSeamTest` 双向核对。
 
 ### 模块二：装配层检查、源码单独编译验证与 DSH 耦合面测试库（`verify` / `tests/seam/`）
 

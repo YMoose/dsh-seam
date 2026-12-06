@@ -19,6 +19,29 @@ import { MODULE_RE, relPath } from './sources.mjs';
 export const CORDIS = '@deepseek-ai/cordis';
 
 /**
+ * 将仅本地声明的上游接口扩展成员按是否属于 `inject` 声明的 `Context` 属性分流（N2）：
+ * - `injectedContext`：属于 `@deepseek-ai/cordis#Context` 且在 `injectedSet` 中 → 归入隐含依赖（`local-context-inject`）；
+ * - `disclosed`：其余仅本地声明成员（未在 `inject` 中的 `Context` 成员及 `Events`/`SlotMap` 等其他接口成员）→ 仅终端披露。
+ * @param {readonly LocalOnlyAugmentationSite[]} sites
+ * @param {ReadonlySet<string>} injectedSet
+ * @returns {{ injectedContext: LocalOnlyAugmentationSite[], disclosed: LocalOnlyAugmentationSite[] }}
+ */
+export function partitionLocalOnlyAugmentations(sites, injectedSet) {
+  /** @type {LocalOnlyAugmentationSite[]} */
+  const injectedContext = [];
+  /** @type {LocalOnlyAugmentationSite[]} */
+  const disclosed = [];
+  for (const s of sites) {
+    if (s.module === CORDIS && s.interface === 'Context' && injectedSet.has(s.member)) {
+      injectedContext.push(s);
+    } else {
+      disclosed.push(s);
+    }
+  }
+  return { injectedContext, disclosed };
+}
+
+/**
  * 将按位置收集的仅本地声明上游接口扩展成员按「模块#接口」去重归组并排序。
  * @param {readonly LocalOnlyAugmentationSite[]} sites
  * @returns {{ totalMembers: number, groups: LocalOnlyAugmentationGroup[] }}

@@ -867,3 +867,158 @@ test('scan --write 读取已有快照时仅捕获 UnverifiedError（允许旧版
     (err) => err instanceof TypeError && /simulated internal validate bug/.test(err.message),
   );
 });
+
+test('N2 方案 A：出现在 inject 中的仅本地声明 Context 扩展成员以 local-context-inject 纳入 --implicit 门禁，非 inject 成员维持仅披露', (t) => {
+  const dir = createPluginFixture(t, {
+    files: {
+      'src/cordis-augment.d.ts': `import '@deepseek-ai/cordis';
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    tools: { register(def: unknown): void };
+    metrics?: { inc(name: string): void };
+    betterSidebar: { open(): void };
+  }
+  interface Events {
+    'tools/pre-execute'(name: string): void;
+  }
+}
+`,
+      'src/extra-augment.ts': `import type { Context } from '@deepseek-ai/cordis';
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    tools: { register(def: unknown): void };
+  }
+}
+export function helper(ctx: Context) {
+  ctx.tools.register({});
+}
+`,
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+export const inject = { tools: { required: true }, metrics: { required: false } };
+export function apply(ctx: Context) {
+  ctx.tools.register({});
+  ctx.metrics?.inc('boot');
+  ctx.betterSidebar.open();
+  ctx.on('tools/pre-execute', () => {});
+}
+`,
+    },
+  });
+
+  // 1. scan 摘要：tools（跨 .d.ts + .ts 重复声明）与 metrics 各归并为 1 条 local-context-inject 隐含依赖，
+  //    且不再重复出现在“仅本地声明的上游接口扩展成员”披露清单中；betterSidebar 与 Events 留在披露清单
+  const summary = runSeamCli(['scan', '--root', dir]);
+  assert.equal(summary.code, 0, summary.stderr + summary.stdout);
+  assert.match(summary.stdout, /context#<top>:local-context-inject:tools/);
+  assert.match(summary.stdout, /context#<top>:local-context-inject:metrics/);
+  const toolsHits = summary.stdout.match(/context#<top>:local-context-inject:tools/g) ?? [];
+  assert.equal(toolsHits.length, 1, '跨多文件重复声明的同名属性应归并为 1 条');
+  assert.match(summary.stdout, /发现 2 个仅本地声明的上游接口扩展成员/);
+  assert.match(summary.stdout, /@deepseek-ai\/cordis#Context: betterSidebar（未在 inject 声明）/);
+  assert.match(summary.stdout, /@deepseek-ai\/cordis#Events: tools\/pre-execute/);
+  assert.doesNotMatch(summary.stdout, /@deepseek-ai\/cordis#Context:.*\btools\b/);
+  assert.doesNotMatch(summary.stdout, /@deepseek-ai\/cordis#Context:.*\bmetrics\b/);
+
+  // 2. 默认 scan --check 仅提示放行 (0)
+  assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 0);
+  const checkDefault = runSeamCli(['scan', '--check', '--root', dir]);
+  assert.equal(checkDefault.code, 0, checkDefault.stderr + checkDefault.stdout);
+  assert.match(checkDefault.stdout, /context#<top>:local-context-inject:tools/);
+
+  // 3. scan --check --implicit：缺少 local-context-inject 的 defineSeamTest 时阻断 (1)，补齐后通过 (0)
+  mkdirSync(join(dir, 'tests'), { recursive: true });
+  writeFileSync(join(dir, 'tests', 'seam.test.ts'), `runSeamTests({ plugin: {}, tests: [] });\n`);
+  const checkMissing = runSeamCli(['scan', '--check', '--implicit', '--root', dir]);
+  assert.equal(checkMissing.code, 1, checkMissing.stderr + checkMissing.stdout);
+  assert.match(checkMissing.stderr, /context#<top>:local-context-inject:tools/);
+  assert.match(checkMissing.stderr, /context#<top>:local-context-inject:metrics/);
+
+  writeFileSync(
+    join(dir, 'tests', 'seam.test.ts'),
+    [
+      `defineSeamTest('context#<top>:local-context-inject:tools', () => {});`,
+      `defineSeamTest('context#<top>:local-context-inject:metrics', () => {});`,
+    ].join('\n') + '\n',
+  );
+  const checkOk = runSeamCli(['scan', '--check', '--implicit', '--root', dir]);
+  assert.equal(checkOk.code, 0, checkOk.stderr + checkOk.stdout);
+  assert.match(checkOk.stdout, /隐含依赖覆盖校验通过（2 处）/);
+
+  // 4. 补齐显式 import 真实提供方包后，tools 自动获得上游声明锚定并脱离 local-context-inject 门禁
+  const anchoredDir = createPluginFixture(t, {
+    manifest: {
+      name: 'n2-anchored-plugin',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: {
+        '@deepseek-ai/dsh-session': '0.2.2-rc.5',
+        '@deepseek-ai/dsh-tools': '0.2.2-rc.5',
+      },
+    },
+    upstreams: {
+      '@deepseek-ai/dsh-session': {
+        dts: `export interface Session { id: string; }\n`,
+      },
+      '@deepseek-ai/dsh-tools': {
+        dts: `import type { Context } from '@deepseek-ai/cordis';
+export interface ToolService { register(def: unknown): void; }
+declare module '@deepseek-ai/cordis' {
+  interface Context { tools: ToolService; }
+}
+`,
+      },
+    },
+    files: {
+      'src/cordis-augment.d.ts': `import type { ToolService } from '@deepseek-ai/dsh-tools';
+declare module '@deepseek-ai/cordis' {
+  interface Context { tools: ToolService; }
+}
+`,
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-tools';
+export const inject = ['tools'];
+export function apply(ctx: Context) { ctx.tools.register({}); }
+`,
+    },
+  });
+  const anchoredScan = scanPlugin(locatePlugin(anchoredDir));
+  assert.equal(anchoredScan.implicit.length, 0);
+  assert.equal(anchoredScan.localOnlyAugmentations.length, 0);
+
+  // 5. 多编译单元：Unit A 在本地声明 Context.tools，Unit B 未包含该声明且直接访问 ctx.tools（undeclared-context）→ 按属性名去重不重复拆条
+  const mixedUnitsDir = createPluginFixture(t, {
+    files: {
+      'tsconfig.json': JSON.stringify({
+        files: [],
+        references: [{ path: './tsconfig.a.json' }, { path: './tsconfig.b.json' }],
+      }),
+      'tsconfig.a.json': JSON.stringify({
+        compilerOptions: { target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true },
+        include: ['src/aug.d.ts', 'src/a.ts'],
+      }),
+      'tsconfig.b.json': JSON.stringify({
+        compilerOptions: { target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true },
+        include: ['src/b.ts'],
+      }),
+      'src/aug.d.ts': `import '@deepseek-ai/cordis';
+declare module '@deepseek-ai/cordis' {
+  interface Context { tools: { run(): void }; }
+}
+`,
+      'src/a.ts': `import type { Context } from '@deepseek-ai/cordis';
+export const inject = ['tools'];
+export function applyA(ctx: Context) { ctx.tools.run(); }
+`,
+      'src/b.ts': `import type { Context } from '@deepseek-ai/cordis';
+export function applyB(ctx: Context) {
+  // @ts-expect-error undeclared in unit B
+  ctx.tools.run();
+}
+`,
+    },
+  });
+  const mixedScan = scanPlugin(locatePlugin(mixedUnitsDir));
+  const toolImplicit = mixedScan.implicit.filter((x) => x.id.endsWith(':tools'));
+  assert.equal(toolImplicit.length, 1, '同一属性跨单元不应同时产出 undeclared-context 与 local-context-inject');
+});

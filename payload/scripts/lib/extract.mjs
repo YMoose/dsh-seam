@@ -2,10 +2,10 @@
 
 import { IDENT_RE, isSafeLiteral, isSafeName } from './coupling.mjs';
 import { UnverifiedError } from './errors.mjs';
-import { detectImplicit, undeclaredContextImplicitDeps } from './implicit.mjs';
+import { detectImplicit, localContextInjectImplicitDeps, undeclaredContextImplicitDeps } from './implicit.mjs';
 import { findLocalUpstreamDir } from './locate.mjs';
 import { manifestName, upstreamDependencies } from './package-json.mjs';
-import { CORDIS, createPathModel } from './path-model.mjs';
+import { CORDIS, createPathModel, partitionLocalOnlyAugmentations } from './path-model.mjs';
 import {
   MODULE_RE,
   collectCompileUnits,
@@ -177,10 +177,19 @@ export function scanPlugin(target, scanOpts = {}) {
     implicitByKey.set(`undeclared-context\0${imp.id}`, imp);
   }
 
-  // 多编译单元共享 .d.ts 时按全包聚合：只要任一单元存在上游声明锚定，即不再归入仅本地声明
-  const localOnlyAugmentations = rawLocalOnlyAugmentations.filter(
+  // 多编译单元共享 .d.ts 时按全包聚合：只要任一单元存在上游声明锚定，即不再归入仅本地声明；
+  // 剩余仅本地声明中，属于 inject 声明的 Context 属性按属性名归入 local-context-inject 隐含依赖，其余留在终端披露清单
+  const aggregatedLocalOnly = rawLocalOnlyAugmentations.filter(
     (l) => !anchoredMemberKeys.has(`${l.module}\0${l.interface}\0${l.member}`),
   );
+  const { injectedContext: localOnlyInjectedContext, disclosed: localOnlyAugmentations } = partitionLocalOnlyAugmentations(
+    aggregatedLocalOnly,
+    injectedServices,
+  );
+  const undeclaredPropNames = new Set(undeclaredContextProperties.map((u) => u.name));
+  for (const imp of localContextInjectImplicitDeps(localOnlyInjectedContext, undeclaredPropNames)) {
+    implicitByKey.set(`local-context-inject\0${imp.id}`, imp);
+  }
 
   return {
     root,

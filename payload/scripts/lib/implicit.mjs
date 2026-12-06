@@ -1,13 +1,17 @@
-// 隐含依赖（闭合集合）检测与 defineSeamTest 覆盖核对。
-// 检测七类写法（前五类在生产 .ts 中检测，ambient 以包内独立 .d.ts 的单个 declare module 为单位，undeclared-context 按未声明 Context 属性名合并）：
-//   as                 —— `as` / `<T>` 断言（排除 `as const`），操作数或目标类型牵涉上游
-//   any                —— 显式 `: any` 参数/变量，其上下文类型或初值牵涉上游
-//   widen              —— `: string` / `: number` 标注的变量，初值是上游字面量联合字段
-//   unstructured       —— 上游锚定接收者上经索引签名或 any 继续读属性
-//   nonnull            —— 对上游锚定表达式使用 `!`
-//   ambient            —— 独立 .d.ts 中无真实上游包锚定的 `@deepseek-ai/*` 本地自定义模块声明
-//   undeclared-context —— 当前编译单元未在 Context 上声明的属性（按属性名合并为单条）
-// ID：`相对路径#外层函数链:kind:规范化表达式文本`（不含行号；同文件重复依次加 ~2、~3；undeclared-context 固定为 `context#<top>:undeclared-context:<属性名>`）。
+// 隐含依赖（闭合集合）检测与 defineSeamTest 标识对账。
+// 检测八类写法（前五类在生产 .ts 中检测，ambient 以包内独立 .d.ts 的单个 declare module 为单位，
+// undeclared-context 与 local-context-inject 按属性名分别合并）：
+//   as                   —— `as` / `<T>` 断言（排除 `as const`），操作数或目标类型牵涉上游
+//   any                  —— 显式 `: any` 参数/变量，其上下文类型或初值牵涉上游
+//   widen                —— `: string` / `: number` 标注的变量，初值是上游字面量联合字段
+//   unstructured         —— 上游锚定接收者上经索引签名或 any 继续读属性
+//   nonnull              —— 对上游锚定表达式使用 `!`
+//   ambient              —— 独立 .d.ts 中无真实上游包锚定的 `@deepseek-ai/*` 本地自定义模块声明
+//   undeclared-context   —— 当前编译单元未在 Context 上声明的属性（按属性名合并为单条）
+//   local-context-inject —— 仅本地声明于 @deepseek-ai/cordis#Context 且出现在 inject 中的属性（按属性名合并为单条）
+// ID：`相对路径#外层函数链:kind:规范化表达式文本`（不含行号；同文件重复依次加 ~2、~3；
+//     undeclared-context 固定为 `context#<top>:undeclared-context:<属性名>`；
+//     local-context-inject 固定为 `context#<top>:local-context-inject:<属性名>`）。
 
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -243,6 +247,34 @@ export function undeclaredContextImplicitDeps(sites) {
       file: s.file,
       line: s.line,
       text: IDENT_RE.test(s.name) ? `ctx.${s.name}` : `ctx[${JSON.stringify(s.name)}]`,
+    }));
+}
+
+/**
+ * 将出现在 `inject` 中的仅本地声明 `Context` 扩展成员按属性名归并为单条隐含依赖（N2 方案 A）。
+ * 若同名属性已进入 `undeclared-context`（多编译单元混合场景），跳过以避免对同一属性重复拆条。
+ * @param {readonly { member: string, file: string, line: number }[]} sites
+ * @param {ReadonlySet<string>} [excludedNames]
+ * @returns {ImplicitDep[]}
+ */
+export function localContextInjectImplicitDeps(sites, excludedNames) {
+  /** @type {Map<string, { member: string, file: string, line: number }>} */
+  const earliest = new Map();
+  for (const s of sites) {
+    if (excludedNames?.has(s.member)) continue;
+    const prev = earliest.get(s.member);
+    if (!prev || s.file < prev.file || (s.file === prev.file && s.line < prev.line)) {
+      earliest.set(s.member, s);
+    }
+  }
+  return [...earliest.values()]
+    .sort((a, b) => (a.member < b.member ? -1 : a.member > b.member ? 1 : 0))
+    .map((s) => ({
+      id: `context#<top>:local-context-inject:${s.member}`,
+      kind: 'local-context-inject',
+      file: s.file,
+      line: s.line,
+      text: IDENT_RE.test(s.member) ? `Context.${s.member}` : `Context[${JSON.stringify(s.member)}]`,
     }));
 }
 
