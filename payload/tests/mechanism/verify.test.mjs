@@ -1227,3 +1227,125 @@ export function read(s: Session) { return s.id; }
   assert.match(vScriptAug.stdout, /@deepseek-ai\/dsh-session#Session: scriptLocalFlag @ src\/script-aug\.d\.ts/);
   assert.doesNotMatch(vScriptAug.stdout, /@deepseek-ai\/dsh-session#Session:.*\bid\b/);
 });
+
+test('方案 9B：包内 script 模式独立 .d.ts 与未在 package.json 声明的本地/提升上游包冲突时报 exit 2', (t) => {
+  const toolsDts = `export interface ToolHost {\n  name: string;\n}\n`;
+
+  // 1. 本地 node_modules 直接存在未在 package.json 声明的 @deepseek-ai/dsh-tools，
+  //    且包内存在无顶层 import/export 的 declare module '@deepseek-ai/dsh-tools' → scan 与 verify 均报 exit 2
+  const directDir = createPluginFixture(t, {
+    upstreams: {
+      '@deepseek-ai/dsh-session': { dts: DEFAULT_SESSION_DTS },
+      '@deepseek-ai/dsh-tools': { dts: toolsDts },
+    },
+    files: {
+      'src/dsh-modules.d.ts': `declare module '@deepseek-ai/dsh-tools' {\n  export interface ToolHost {\n    name: string;\n    extra?: string;\n  }\n}\n`,
+      'src/index.ts': `import type { ToolHost } from '@deepseek-ai/dsh-tools';\nexport function read(h: ToolHost) { return h.name; }\n`,
+    },
+  });
+  const scanDirect = runSeamCli(['scan', '--root', directDir]);
+  assert.equal(scanDirect.code, 2, scanDirect.stderr + scanDirect.stdout);
+  assert.match(scanDirect.stderr, /src\/dsh-modules\.d\.ts:1/);
+  assert.match(scanDirect.stderr, /@deepseek-ai\/dsh-tools/);
+  assert.match(scanDirect.stderr, /package\.json/);
+
+  const verifyDirect = runSeamCli(['verify', '--root', directDir]);
+  assert.equal(verifyDirect.code, 2, verifyDirect.stderr + verifyDirect.stdout);
+  assert.match(verifyDirect.stderr, /src\/dsh-modules\.d\.ts:1/);
+  assert.match(verifyDirect.stderr, /@deepseek-ai\/dsh-tools/);
+
+  // 2. 父级 workspace node_modules 提升漂移：
+  //    先在无提升依赖的隔离环境生成 coupling.json（exit 0，归为 ambient 隐含依赖），
+  //    随后父级 workspace 提升安装了 @deepseek-ai/dsh-tools → scan、离线 verify 与 --types-root verify 均报 exit 2（不再静默切换分类）
+  const ws = mkdtempSync(join(tmpdir(), 'dsh-seam-9b-ws-'));
+  t.after(() => rmSync(ws, { recursive: true, force: true }));
+  const pkgDir = join(ws, 'packages', 'my-plugin');
+  mkdirSync(join(pkgDir, 'src'), { recursive: true });
+  writeFileSync(
+    join(pkgDir, 'package.json'),
+    JSON.stringify(
+      {
+        name: 'hoist-drift-plugin',
+        version: '1.0.0',
+        type: 'module',
+        peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+        devDependencies: { '@deepseek-ai/dsh-session': '0.2.2-rc.5' },
+      },
+      null,
+      2,
+    ),
+  );
+  writeFakeUpstream(ws, '@deepseek-ai/dsh-session', { dts: DEFAULT_SESSION_DTS });
+  // 通过 createTypesRoot 复制 cordis 或直接指向 dsh-session 即可：仅使用 dsh-session + 本地 ambient dsh-tools
+  writeFileSync(
+    join(pkgDir, 'src', 'dsh-modules.d.ts'),
+    `declare module '@deepseek-ai/dsh-tools' {\n  export interface ToolHost {\n    name: string;\n  }\n}\n`,
+  );
+  writeFileSync(
+    join(pkgDir, 'src', 'index.ts'),
+    `import type { Session } from '@deepseek-ai/dsh-session';\nimport type { ToolHost } from '@deepseek-ai/dsh-tools';\nexport function run(s: Session, h: ToolHost) { return s.id + h.name; }\n`,
+  );
+  // 2a. 未提升前：按本地自定义模块声明归入 ambient 隐含依赖，scan --write 成功
+  const scanClean = runSeamCli(['scan', '--write', '--root', pkgDir]);
+  assert.equal(scanClean.code, 0, scanClean.stderr + scanClean.stdout);
+  assert.match(scanClean.stdout, /ambient:declare module "@deepseek-ai\/dsh-tools"/);
+
+  // 2b. 父级 workspace 出现未声明的提升包 @deepseek-ai/dsh-tools → scan / 快照 verify / --types-root verify 均报 exit 2
+  writeFakeUpstream(ws, '@deepseek-ai/dsh-tools', { dts: toolsDts });
+  const scanHoisted = runSeamCli(['scan', '--root', pkgDir]);
+  assert.equal(scanHoisted.code, 2, scanHoisted.stderr + scanHoisted.stdout);
+  assert.match(scanHoisted.stderr, /@deepseek-ai\/dsh-tools/);
+
+  const verifyHoistedSnap = runSeamCli(['verify', '--root', pkgDir]);
+  assert.equal(verifyHoistedSnap.code, 2, verifyHoistedSnap.stderr + verifyHoistedSnap.stdout);
+  assert.match(verifyHoistedSnap.stderr, /@deepseek-ai\/dsh-tools/);
+
+  const nextTypes = createTypesRoot(t, { '@deepseek-ai/dsh-session': { dts: DEFAULT_SESSION_DTS } });
+  const verifyHoistedTypes = runSeamCli(['verify', '--root', pkgDir, '--types-root', nextTypes]);
+  assert.equal(verifyHoistedTypes.code, 2, verifyHoistedTypes.stderr + verifyHoistedTypes.stdout);
+  assert.match(verifyHoistedTypes.stderr, /@deepseek-ai\/dsh-tools/);
+
+  // 3. 修复路径 A：将 @deepseek-ai/dsh-tools 写入 package.json 依赖段 → scan 与 verify 均 exit 0 且按真实上游包处理
+  const declaredDir = createPluginFixture(t, {
+    manifest: {
+      name: 'declared-plugin',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: {
+        '@deepseek-ai/dsh-session': '0.2.2-rc.5',
+        '@deepseek-ai/dsh-tools': '0.2.2-rc.5',
+      },
+    },
+    upstreams: {
+      '@deepseek-ai/dsh-session': { dts: DEFAULT_SESSION_DTS },
+      '@deepseek-ai/dsh-tools': { dts: toolsDts },
+    },
+    files: {
+      'src/dsh-modules.d.ts': `declare module '@deepseek-ai/dsh-tools' {\n  export interface ToolHost {\n    name: string;\n    extra?: string;\n  }\n}\n`,
+      'src/index.ts': `import type { ToolHost } from '@deepseek-ai/dsh-tools';\nexport function read(h: ToolHost) { return h.name; }\n`,
+    },
+  });
+  const scanDeclared = runSeamCli(['scan', '--root', declaredDir]);
+  assert.equal(scanDeclared.code, 0, scanDeclared.stderr + scanDeclared.stdout);
+  assert.doesNotMatch(scanDeclared.stdout, /:ambient:/);
+  const verifyDeclared = runSeamCli(['verify', '--root', declaredDir]);
+  assert.equal(verifyDeclared.code, 0, verifyDeclared.stderr + verifyDeclared.stdout);
+
+  // 4. 修复路径 B：为独立 .d.ts 添加顶层 export {} 改为模块扩展 → scan 与 verify 均 exit 0 且不归入 ambient
+  const moduleAugDir = createPluginFixture(t, {
+    upstreams: {
+      '@deepseek-ai/dsh-session': { dts: DEFAULT_SESSION_DTS },
+      '@deepseek-ai/dsh-tools': { dts: toolsDts },
+    },
+    files: {
+      'src/dsh-modules.d.ts': `export {};\ndeclare module '@deepseek-ai/dsh-tools' {\n  interface ToolHost {\n    extra?: string;\n  }\n}\n`,
+      'src/index.ts': `import type { ToolHost } from '@deepseek-ai/dsh-tools';\nexport function read(h: ToolHost) { return h.name; }\n`,
+    },
+  });
+  const scanAug = runSeamCli(['scan', '--root', moduleAugDir]);
+  assert.equal(scanAug.code, 0, scanAug.stderr + scanAug.stdout);
+  assert.doesNotMatch(scanAug.stdout, /:ambient:/);
+  const verifyAug = runSeamCli(['verify', '--root', moduleAugDir]);
+  assert.equal(verifyAug.code, 0, verifyAug.stderr + verifyAug.stdout);
+});

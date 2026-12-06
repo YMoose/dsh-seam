@@ -128,13 +128,14 @@ digraph ConclusionSpace {
    - 获取 `tsc` 编译层数据：
       - 源码扫描（`scan` 命令，或无 `coupling.json` 的零配置模式 `verify`）：对各编译单元在本地环境分别构建 `ts.Program`，结合 AST 遍历与 `TypeChecker` 类型分析，提取 `tsc` 编译层数据与隐含依赖，同时记录快照格式版本与生成工具版本。
          - 空值保护：仅追踪同函数内的不可变局部别名链并检查其最终使用位置，任一使用位置未受空值保护即记为非空读取约束，带显式类型注解的局部绑定直接按注解判定，跨函数/闭包、可变重赋值及容器存取不再继续追踪，在越界处按已使用记为非空读取约束。
-         - 模块来源：仅将对应真实上游包（在 `node_modules` 实际存在或在 `package.json` 依赖段声明）的 `@deepseek-ai/*` 引用提取为静态耦合面与目标上游包集合。若模块未在 `package.json` 依赖段声明、本地未安装且仅由包内独立 `.d.ts`（无顶层 `import`/`export` 的环境声明文件）中的 `declare module` 本地自定义提供，则不提取其静态调用路径与上游包依赖，改为以单个 `declare module` 声明为单位提取为隐含依赖（不按源码中对该模块的各处调用重复拆条）。该本地自定义模块声明仅识别包内独立 `.d.ts`，不纳入普通 `.ts` 脚本文件中的 `declare module`。
+         - 模块来源：普通 `.ts` 源码及含顶层 `import`/`export` 的独立 `.d.ts` 对 `@deepseek-ai/*` 的引用与扩展一律按真实上游包提取为静态耦合面与目标上游包集合；不含顶层 `import`/`export` 的包内独立 `.d.ts` 中的 `declare module` 按 `package.json` 依赖段声明区分归类（不随本地 `node_modules` 提升状态静默切换）：目标包已在 `package.json` 依赖段声明时按真实上游包处理；既未在 `package.json` 声明也未在本地 `node_modules` 安装时，以单个 `declare module` 声明为单位提取为隐含依赖（不按源码中对该模块的各处调用重复拆条，且不纳入普通 `.ts` 脚本文件中的 `declare module`）；未在 `package.json` 声明但本地 `node_modules`（含父级 workspace）已存在该包时，在数据提取阶段拒绝继续。
       - 读取 `coupling.json` 耦合面快照（存在 `coupling.json` 的 `verify` 命令）：直接读取插件包根目录的 `coupling.json` 耦合面快照作为参照基线与目标 `@deepseek-ai/*` 依赖包清单，不再在本地重复提取参照基线。
 
 **未能完成验证（`exit 2`）的触发条件**
    - `coupling.json` 耦合面快照损坏、结构非法，或在 `scan --check` 时缺失；
    - 命中的 `tsconfig` 配置（含 `references` 与 `coupling.json` 记录的配置）缺失、路径越出插件包根目录或配置损坏；
    - 编译单元源码或包内独立 `.d.ts` 存在语法错误；
+   - 包内独立 `.d.ts` 与未声明提升依赖冲突：无顶层 `import`/`export` 的包内独立 `.d.ts` 对未在 `package.json` 声明的 `@deepseek-ai/*` 模块编写了 `declare module`，但本地 `node_modules`（含父级 workspace）已存在该包；
    - 开启 `--check --implicit` 隐含依赖门禁时，仓内不存在任何用户定义测试文件或测试文件语法损坏，即使当前源码隐含依赖数为 0 亦判 `exit 2`；
    - `scan --write` 检测到已有高于当前工具支持版本的快照格式版本（对称拒绝覆写以防销毁未知字段）。
 

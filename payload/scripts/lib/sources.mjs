@@ -340,7 +340,10 @@ function isExternalModuleFile(ts, sf) {
 
 /**
  * 提取仓内独立 `.d.ts` 中的无真实上游锚定本地自定义 `@deepseek-ai/*` 模块声明：
- * 仅当目标包既未在 `package.json` 依赖段声明、也未在本地 `node_modules` 安装（且不在已知真实上游包集合中）时归入。
+ * - 已在 `package.json` 依赖段声明（或在 `knownUpstreamPackages` 中）时按真实上游包处理；
+ * - 未在 `package.json` 声明但本地 `node_modules`（含父级 workspace）已存在该包时，
+ *   因归类结果会随依赖树提升状态漂移，直接抛出 `UnverifiedError`（exit 2）；
+ * - 既未在 `package.json` 声明也未在本地 `node_modules` 安装时，归入本地自定义模块声明。
  * @param {TS} ts
  * @param {string} root
  * @param {string[]} declarationFiles 绝对路径
@@ -366,8 +369,16 @@ export function collectLocalAmbientModules(ts, root, declarationFiles, manifest,
       if (!MODULE_RE.test(moduleName)) continue;
       const pkg = packageOfModule(moduleName);
       if (!pkg) continue;
-      if (manifestUp.has(pkg) || knownSet.has(pkg) || findPackageDir(root, pkg) !== null) continue;
+      if (manifestUp.has(pkg) || knownSet.has(pkg)) continue;
       const line = sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1;
+      if (findPackageDir(root, pkg) !== null) {
+        throw new UnverifiedError(
+          `包内独立声明文件 ${rel}:${line} 对未在 package.json 声明的 ${moduleName} 编写了 declare module，但本地 node_modules 已存在 ${pkg}（分类结果将随依赖树提升状态漂移）`,
+          {
+            hint: `若依赖真实上游包，请将 ${pkg} 写入 package.json 依赖段（或为 ${rel} 添加顶层 import/export 改为模块扩展）；若意在编写本地自定义模块声明，请清理未声明的提升依赖或使用隔离依赖安装`,
+          },
+        );
+      }
       decls.push({ module: moduleName, pkg, file: rel, line });
       modules.add(moduleName);
     }
