@@ -59,9 +59,10 @@ function availableTypes(configDir, envRoot, configured, typeRoots) {
  * @param {string[]} declarationFiles 绝对路径列表
  * @param {import('typescript').CompilerOptions} pluginOptions
  * @param {'plugin' | 'tool'} [tsSource]
+ * @param {string | null} [tsconfigRel]
  * @returns {DtsCheckResult}
  */
-export function runDtsCheck(ts, env, pluginRoot, configDir, imports, declarationFiles, pluginOptions, tsSource = 'plugin') {
+export function runDtsCheck(ts, env, pluginRoot, configDir, imports, declarationFiles, pluginOptions, tsSource = 'plugin', tsconfigRel = null) {
   if (declarationFiles.length === 0) {
     return { checked: 0, violations: [] };
   }
@@ -140,7 +141,7 @@ export function runDtsCheck(ts, env, pluginRoot, configDir, imports, declaration
     }
   }
 
-  const diagnostics = ts.getPreEmitDiagnostics(program);
+  const diagnostics = ts.getPreEmitDiagnostics(program).filter((d) => d.category === ts.DiagnosticCategory.Error);
 
   /** @type {DtsViolation[]} */
   const violations = [];
@@ -150,7 +151,12 @@ export function runDtsCheck(ts, env, pluginRoot, configDir, imports, declaration
   for (const d of diagnostics) {
     const message = ts.flattenDiagnosticMessageText(d.messageText, ' ');
     if (!d.file) {
-      throw new UnverifiedError(`独立声明文件检查产生全局/选项诊断（TS${d.code}）：${message}`);
+      const file = tsconfigRel ?? 'tsconfig.json';
+      const dedup = `<global>\0${d.code}\0${message}`;
+      if (seen.has(dedup)) continue;
+      seen.add(dedup);
+      violations.push({ file, line: 0, code: d.code, message });
+      continue;
     }
     if (canon(d.file.fileName) === virtualCanon) continue;
     if (!isPluginSourcePath(d.file.fileName, pluginRoot)) continue;

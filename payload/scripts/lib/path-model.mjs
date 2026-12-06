@@ -2,9 +2,9 @@
 // 供 extract.mjs（扫描期提取耦合面与参照基线）与 verify-source.mjs（验证期核对 nonNull 基线与 Context TS2339 归因）共用，
 // 从结构上保证扫描与验证生成的路径键完全一致。
 
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { IDENT_RE, NAME_RE, isSafeLiteral, isSafeName } from './coupling.mjs';
-import { MODULE_RE, relPath } from './sources.mjs';
+import { MODULE_RE, collectDeclaredUpstreamModules, relPath } from './sources.mjs';
 
 /** @typedef {typeof import('typescript')} TS */
 /** @typedef {import('./coupling.mjs').Anchor} Anchor */
@@ -17,6 +17,41 @@ import { MODULE_RE, relPath } from './sources.mjs';
 /** @typedef {{ module: string, interface: string, members: string[], files: string[] }} LocalOnlyAugmentationGroup */
 
 export const CORDIS = '@deepseek-ai/cordis';
+
+/**
+ * 为编译单元中无顶层 `import`/`export` 的独立 `.d.ts` 针对真实 `@deepseek-ai/*` 包编写的 `declare module`
+ * 预解析真实上游 `.d.ts` 文件路径，供构建 `ts.Program` 时一并载入（避免源码未显式 `import` 时丢失上游声明锚定）。
+ * @param {TS} ts
+ * @param {import('typescript').CompilerHost} host
+ * @param {import('typescript').CompilerOptions} options
+ * @param {string} configDir
+ * @param {string[]} declarationFiles
+ * @param {ReadonlySet<string>} ambientModules
+ * @returns {string[]}
+ */
+export function resolveScriptDeclaredUpstreamFiles(ts, host, options, configDir, declarationFiles, ambientModules) {
+  if (declarationFiles.length === 0) return [];
+  const specs = collectDeclaredUpstreamModules(ts, declarationFiles, ambientModules, { scriptOnly: true });
+  if (specs.length === 0) return [];
+  const anchorFile = declarationFiles[0] ?? join(configDir, '__dsh_seam_anchor__.mts');
+  const dummySf = ts.createSourceFile(anchorFile, '', ts.ScriptTarget.Latest, true);
+  /** @type {Set<string>} */
+  const out = new Set();
+  for (const spec of specs) {
+    /** @type {import('typescript').ResolvedModuleFull | undefined} */
+    let resolved;
+    if (typeof host.resolveModuleNameLiterals === 'function') {
+      const lit = ts.factory.createStringLiteral(spec);
+      resolved = host.resolveModuleNameLiterals([lit], anchorFile, undefined, options, dummySf, undefined)[0]?.resolvedModule;
+    } else {
+      resolved = ts.resolveModuleName(spec, anchorFile, options, host, undefined, undefined, ts.ModuleKind.ESNext).resolvedModule;
+    }
+    if (resolved?.resolvedFileName && resolved.resolvedFileName.replace(/\\/g, '/').includes('/node_modules/@deepseek-ai/')) {
+      out.add(resolved.resolvedFileName);
+    }
+  }
+  return [...out].sort();
+}
 
 /**
  * 将仅本地声明的上游接口扩展成员按是否属于 `inject` 声明的 `Context` 属性分流（N2）：

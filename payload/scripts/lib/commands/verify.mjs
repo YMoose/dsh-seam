@@ -16,7 +16,7 @@ import { log } from '../log.mjs';
 import { manifestAdvisory } from '../package-json.mjs';
 import { formatLocalOnlyAugmentationGroup, groupLocalOnlyAugmentations, partitionLocalOnlyAugmentations } from '../path-model.mjs';
 import { discoverWorkspacePlugins, runRecursiveOnPlugins } from '../recursive.mjs';
-import { collectCompileUnits, collectImportedPackages, collectLocalAmbientModules } from '../sources.mjs';
+import { collectCompileUnits, collectDeclaredUpstreamModules, collectImportedPackages, collectLocalAmbientModules } from '../sources.mjs';
 import { loadTypeScript, typescriptFallbackNotice } from '../ts-loader.mjs';
 import { verifyCompileUnits } from '../verify-source.mjs';
 
@@ -234,13 +234,20 @@ export async function runVerifyOnTarget(target, opts) {
         reusablePrograms: memoryScan?.unitPrograms,
       });
 
+      /** @type {Set<string>} */
+      const globalCompileSeen = new Set(
+        sourceResult.compileViolations.filter((v) => v.line === 0).map((v) => `${v.code}\0${v.message}`),
+      );
       for (const unit of plan.units) {
         if (unit.declarationFiles.length === 0) continue;
         const unitKey = unit.tsconfigPath ?? '<default>';
-        const unitImp = sourceResult.unitImports.get(unitKey) ?? snapshot.imports;
-        const r = runDtsCheck(ts, env, target.root, unit.configDir, unitImp, unit.declarationFiles, unit.options, tsSource);
+        const baseImp = sourceResult.unitImports.get(unitKey) ?? snapshot.imports;
+        const declMods = collectDeclaredUpstreamModules(ts, unit.declarationFiles, ambient.modules);
+        const unitImp = declMods.length > 0 ? [...new Set([...baseImp, ...declMods])] : baseImp;
+        const r = runDtsCheck(ts, env, target.root, unit.configDir, unitImp, unit.declarationFiles, unit.options, tsSource, unit.tsconfigRel);
         for (const f of unit.declarationFiles) dtsCheckedFiles.add(f);
         for (const v of r.violations) {
+          if (v.line === 0 && globalCompileSeen.has(`${v.code}\0${v.message}`)) continue;
           const key = `${v.file}:${v.line}\0${v.code}\0${v.message}`;
           if (!dtsSeen.has(key)) {
             dtsSeen.add(key);
@@ -278,7 +285,8 @@ export async function runVerifyOnTarget(target, opts) {
         );
       }
       for (const v of dtsViolations) {
-        log.violation(`[独立 .d.ts] TS${v.code}: ${v.message} @ ${v.file}:${v.line}`);
+        const at = v.line > 0 ? ` @ ${v.file}:${v.line}` : ` @ ${v.file}`;
+        log.violation(`[独立 .d.ts] TS${v.code}: ${v.message}${at}`);
       }
       return EXIT_VIOLATION;
     }

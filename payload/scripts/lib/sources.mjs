@@ -388,7 +388,31 @@ export function collectLocalAmbientModules(ts, root, declarationFiles, manifest,
 }
 
 /**
- * 提取文件中通过静态 import/export/import() 引用的 `@deepseek-ai/*` 包名（去掉子路径；可选排除本地自定义模块说明符）。
+ * 提取文件中顶层 `declare module '@deepseek-ai/...'` 声明的真实上游模块说明符（排除本地自定义模块声明）。
+ * @param {TS} ts
+ * @param {string[]} files
+ * @param {ReadonlySet<string>} [excludedModules]
+ * @param {{ scriptOnly?: boolean }} [opts]
+ * @returns {string[]}
+ */
+export function collectDeclaredUpstreamModules(ts, files, excludedModules, opts = {}) {
+  /** @type {Set<string>} */
+  const out = new Set();
+  for (const file of files) {
+    const sf = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+    if (opts.scriptOnly && isExternalModuleFile(ts, sf)) continue;
+    for (const stmt of sf.statements) {
+      if (!ts.isModuleDeclaration(stmt) || !ts.isStringLiteral(stmt.name)) continue;
+      const moduleName = stmt.name.text;
+      if (!MODULE_RE.test(moduleName) || excludedModules?.has(moduleName)) continue;
+      out.add(moduleName);
+    }
+  }
+  return [...out].sort(cmp);
+}
+
+/**
+ * 提取文件中通过静态 import/export/import() 或顶层真实 `declare module` 引用的 `@deepseek-ai/*` 包名（去掉子路径；可选排除本地自定义模块说明符）。
  * @param {TS} ts
  * @param {string[]} files
  * @param {ReadonlySet<string>} [excludedModules]
@@ -404,6 +428,10 @@ export function collectImportedPackages(ts, files, excludedModules) {
       const pkg = packageOfModule(ref.fileName);
       if (pkg) out.add(pkg);
     }
+  }
+  for (const mod of collectDeclaredUpstreamModules(ts, files, excludedModules)) {
+    const pkg = packageOfModule(mod);
+    if (pkg) out.add(pkg);
   }
   return [...out].sort(cmp);
 }

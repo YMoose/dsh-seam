@@ -2,7 +2,7 @@
 // 单文件契约模式、--types-root、0/0 合法插件（exit 0 + 显式提示）与前置 exit 2 边界。
 
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
@@ -14,6 +14,7 @@ import { loadTypeScript } from '../../scripts/lib/ts-loader.mjs';
 import {
   DEFAULT_SESSION_DTS,
   ROOT_CLI,
+  TOOL_NODE_MODULES,
   buildFakeTarball,
   createFakeNpmBin,
   createPluginFixture,
@@ -1957,4 +1958,131 @@ export function apply(ctx: Context) {
   assert.equal(rDestructFail.code, 1, rDestructFail.stderr + rDestructFail.stdout);
   assert.match(rDestructFail.stderr, /非空约束.*annotatedTitle.*src\/index\.ts:10/);
   assert.match(rDestructFail.stderr, /非空约束.*annotatedMeta.*src\/index\.ts:12/);
+});
+
+test('script 模式独立 .d.ts 对 package.json 已声明上游包编写 declare module 且源码无 import：纳入 upstream.packages、N1 锚定、--types-root 缺包(2) 与 --upstream 删包(1)', (t) => {
+  const extV1 = `export interface SlotMap { base: string; }\n`;
+  const dir = createPluginFixture(t, {
+    manifest: {
+      name: 'script-dts-upstream-only',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: { '@deepseek-ai/dsh-ext': '0.2.2-rc.5' },
+    },
+    upstreams: {
+      '@deepseek-ai/dsh-ext': { dts: extV1 },
+    },
+    files: {
+      'types/ext.d.ts': `declare module '@deepseek-ai/dsh-ext' {
+  interface SlotMap {
+    base: string;
+    mySlot: string;
+  }
+}
+`,
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+export function apply(ctx: Context) { void ctx; }
+`,
+    },
+  });
+
+  // 1. scan --json 必须把 @deepseek-ai/dsh-ext 写入 upstream.packages，并锚定上游已有成员 SlotMap.base
+  const scanJson = runSeamCli(['scan', '--json', '--root', dir]);
+  assert.equal(scanJson.code, 0, scanJson.stderr);
+  const snap = JSON.parse(scanJson.stdout);
+  assert.ok(snap.upstream.packages.includes('@deepseek-ai/dsh-ext'), `upstream.packages 应包含 @deepseek-ai/dsh-ext: ${JSON.stringify(snap.upstream.packages)}`);
+  assert.deepEqual(snap.anchoredAugmentations, [
+    { module: '@deepseek-ai/dsh-ext', interface: 'SlotMap', members: ['base'], file: 'types/ext.d.ts' },
+  ]);
+
+  assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 0);
+
+  // 2. --types-root 缺失 @deepseek-ai/dsh-ext → exit 2（不得漏判为 exit 0）
+  const missingExtTypes = createTypesRoot(t, {
+    '@deepseek-ai/dsh-other': { version: '0.2.3-rc.1', dts: `export {};\n` },
+  });
+  const rMissing = runSeamCli(['verify', '--root', dir, '--types-root', missingExtTypes]);
+  assert.equal(rMissing.code, 2, rMissing.stderr + rMissing.stdout);
+  assert.match(rMissing.stderr, /--types-root 中缺少耦合面引用的上游包：@deepseek-ai\/dsh-ext/);
+
+  // 3. 目标版本删除 SlotMap.base → N1 重声明锚定阻断 (exit 1)
+  const deletedBaseTypes = createTypesRoot(t, {
+    '@deepseek-ai/dsh-ext': { version: '0.2.3-rc.1', dts: `export interface SlotMap { other: string; }\n` },
+  });
+  const rDelBase = runSeamCli(['verify', '--root', dir, '--types-root', deletedBaseTypes]);
+  assert.equal(rDelBase.code, 1, rDelBase.stderr + rDelBase.stdout);
+  assert.match(rDelBase.stderr, /@deepseek-ai\/dsh-ext#SlotMap\.base/);
+
+  // 4. --upstream 目标版本不存在 @deepseek-ai/dsh-ext → 按静态引用缺包判 exit 1（不得降级为 manifest-only 跳过）
+  const binDir = createFakeNpmBin(t, {
+    views: {
+      '@deepseek-ai/dsh@0.3.0-rc.1': { status: 0, stdout: '"0.3.0-rc.1"\n' },
+      '@deepseek-ai/dsh@0.3.0-rc.1 dependencies peerDependencies optionalDependencies': { status: 0, stdout: '{}\n' },
+    },
+    packs: {},
+  });
+  const env = { PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` };
+  const rUpstreamGone = runSeamCli(['verify', '--root', dir, '--upstream', '0.3.0-rc.1'], { env });
+  assert.equal(rUpstreamGone.code, 1, rUpstreamGone.stderr + rUpstreamGone.stdout);
+  assert.match(rUpstreamGone.stderr, /装配层\/上游缺包.*@deepseek-ai\/dsh-ext/);
+
+  // 5. 模块模式独立 .d.ts（含 export {}）仅新增本地成员且源码无 import：upstream.packages 同样必须包含 @deepseek-ai/dsh-ext
+  const modDtsDir = createPluginFixture(t, {
+    manifest: {
+      name: 'mod-dts-upstream-only',
+      version: '1.0.0',
+      type: 'module',
+      peerDependencies: { '@deepseek-ai/cordis': '~4.1.0' },
+      devDependencies: { '@deepseek-ai/dsh-ext': '0.2.2-rc.5' },
+    },
+    upstreams: { '@deepseek-ai/dsh-ext': { dts: extV1 } },
+    files: {
+      'types/ext.d.ts': `export {};
+declare module '@deepseek-ai/dsh-ext' {
+  interface SlotMap {
+    mySlot: string;
+  }
+}
+`,
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+export function apply(ctx: Context) { void ctx; }
+`,
+    },
+  });
+  const modScanJson = runSeamCli(['scan', '--json', '--root', modDtsDir]);
+  assert.equal(modScanJson.code, 0, modScanJson.stderr);
+  assert.ok(JSON.parse(modScanJson.stdout).upstream.packages.includes('@deepseek-ai/dsh-ext'));
+});
+
+test('dts-check 与 verify-source 对全局/选项诊断退出码保持一致（TS5101 均判 exit 1 且不因含独立 .d.ts 翻转为 exit 2）', (t) => {
+  const dir = createPluginFixture(t, {
+    upstreams: {},
+    files: {
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: { target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext', baseUrl: '.', strict: true },
+        include: ['src/**/*.ts', 'types/**/*.d.ts'],
+      }),
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';\nexport function apply(ctx: Context) { void ctx; }\n`,
+      'types/ext.d.ts': `export type LocalAlias = string;\n`,
+    },
+  });
+  symlinkSync(
+    join(TOOL_NODE_MODULES, 'typescript'),
+    join(dir, 'node_modules', 'typescript'),
+    process.platform === 'win32' ? 'junction' : 'dir',
+  );
+
+  // 1. 含独立 .d.ts 且触发 TS5101 → 仍为 exit 1（不得坠入 exit 2），且 TS5101 不重复打印两次
+  const withDts = runSeamCli(['verify', '--root', dir]);
+  assert.equal(withDts.code, 1, withDts.stderr + withDts.stdout);
+  assert.match(withDts.stderr, /TS5101/);
+  const hits = withDts.stderr.match(/TS5101/g) ?? [];
+  assert.equal(hits.length, 1, `相同全局诊断不应重复输出: ${withDts.stderr}`);
+
+  // 2. 纯 .d.ts 插件触发 TS5101 → 同样判 exit 1，位置不带 :0
+  rmSync(join(dir, 'src', 'index.ts'));
+  const pureDts = runSeamCli(['verify', '--root', dir]);
+  assert.equal(pureDts.code, 1, pureDts.stderr + pureDts.stdout);
+  assert.match(pureDts.stderr, /\[独立 \.d\.ts\] TS5101.*@ tsconfig\.json(?:\r?\n|$)/);
 });

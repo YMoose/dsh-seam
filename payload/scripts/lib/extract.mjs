@@ -5,10 +5,11 @@ import { UnverifiedError } from './errors.mjs';
 import { detectImplicit, localContextInjectImplicitDeps, undeclaredContextImplicitDeps } from './implicit.mjs';
 import { findLocalUpstreamDir } from './locate.mjs';
 import { manifestName, upstreamDependencies } from './package-json.mjs';
-import { CORDIS, createPathModel, partitionLocalOnlyAugmentations } from './path-model.mjs';
+import { CORDIS, createPathModel, partitionLocalOnlyAugmentations, resolveScriptDeclaredUpstreamFiles } from './path-model.mjs';
 import {
   MODULE_RE,
   collectCompileUnits,
+  collectDeclaredUpstreamModules,
   collectImportedPackages,
   collectLocalAmbientModules,
   collectSeamTestCandidateFiles,
@@ -113,7 +114,19 @@ export function scanPlugin(target, scanOpts = {}) {
     if (unit.files.length === 0) continue;
     const effectiveStrictNullChecks = unit.tsconfigPath === null || (unit.options.strictNullChecks ?? Boolean(unit.options.strict));
     const options = scanCompilerOptionsFor(ts, source, unit.options, unit.tsconfigPath !== null);
-    const { real, nullable, host } = createWorldPrograms(ts, unit.files, options, unit.configDir);
+    const localHost = Object.assign(Object.create(ts.createCompilerHost(options, true)), {
+      getCurrentDirectory: () => unit.configDir,
+    });
+    const extraUpstreamFiles = resolveScriptDeclaredUpstreamFiles(
+      ts,
+      localHost,
+      options,
+      unit.configDir,
+      unit.declarationFiles,
+      ambient.modules,
+    );
+    const rootNames = extraUpstreamFiles.length > 0 ? [...unit.files, ...extraUpstreamFiles] : unit.files;
+    const { real, nullable, host } = createWorldPrograms(ts, rootNames, options, unit.configDir);
     unitPrograms.set(unit.tsconfigPath ?? '<default>', { program: real, host, options, effectiveStrictNullChecks });
     const unitDeclSet = new Set(unit.declarationFiles.map((f) => relPath(root, f)));
     const unitAmbient = {
@@ -569,8 +582,12 @@ function analyzeUnit(ts, real, nullable, host, options, root, unitFiles, ambient
   if (hooks.length > 0 || declaredProps.size > 0 || undeclared.length > 0) packages.add(CORDIS);
 
   const augMembers = model.collectAugmentationMembers(root);
-  for (const a of augMembers.anchored) {
+  for (const a of [...augMembers.anchored, ...augMembers.localOnly]) {
     const p = packageOfModule(a.module);
+    if (p) packages.add(p);
+  }
+  for (const mod of collectDeclaredUpstreamModules(ts, unitFiles, ambient.modules)) {
+    const p = packageOfModule(mod);
     if (p) packages.add(p);
   }
 

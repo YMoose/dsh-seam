@@ -7,7 +7,7 @@
 import { fieldPathKey, pathLabel } from './coupling.mjs';
 import { createSourceVerifyHost, isPluginSourcePath } from './env.mjs';
 import { UnverifiedError } from './errors.mjs';
-import { createPathModel } from './path-model.mjs';
+import { createPathModel, resolveScriptDeclaredUpstreamFiles } from './path-model.mjs';
 import { isDeclarationFile, relPath } from './sources.mjs';
 
 /** @typedef {typeof import('typescript')} TS */
@@ -324,7 +324,11 @@ export function verifyCompileUnits(params) {
     const canReuse = Boolean(reusable && reusable.effectiveStrictNullChecks);
     const options = canReuse ? /** @type {NonNullable<typeof reusable>} */ (reusable).options : verifyCompilerOptionsFor(ts, tsSource, unit.options);
     const host = canReuse ? /** @type {NonNullable<typeof reusable>} */ (reusable).host : createSourceVerifyHost(ts, env, unit.configDir, options);
-    const program = canReuse ? /** @type {NonNullable<typeof reusable>} */ (reusable).program : ts.createProgram({ rootNames: unit.files, options, host });
+    const extraUpstreamFiles = canReuse
+      ? []
+      : resolveScriptDeclaredUpstreamFiles(ts, host, options, unit.configDir, unit.declarationFiles, ambientModules);
+    const rootNames = extraUpstreamFiles.length > 0 ? [...unit.files, ...extraUpstreamFiles] : unit.files;
+    const program = canReuse ? /** @type {NonNullable<typeof reusable>} */ (reusable).program : ts.createProgram({ rootNames, options, host });
 
     /** @type {import('typescript').SourceFile[]} */
     const sourceFiles = [];
