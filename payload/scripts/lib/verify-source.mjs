@@ -272,11 +272,10 @@ function checkNonNullBaseline(ts, model, root, codeFiles, nonNullKeys, effective
  * @param {import('./sources.mjs').CompileUnit[]} params.units
  * @param {import('./coupling.mjs').Snapshot} params.snapshot
  * @param {ReadonlySet<string>} params.ambientModules
- * @param {import('./extract.mjs').ScanResult['unitPrograms']} [params.reusablePrograms]
  * @returns {SourceVerifyResult}
  */
 export function verifyCompileUnits(params) {
-  const { ts, tsSource = 'plugin', env, root, units, snapshot, ambientModules, reusablePrograms } = params;
+  const { ts, tsSource = 'plugin', env, root, units, snapshot, ambientModules } = params;
   const declaredContextProps = new Set(snapshot.contextProperties.declared);
   const nonNullKeys = collectNonNullBaselineKeys(snapshot);
   /** @type {Set<string>} */
@@ -320,15 +319,18 @@ export function verifyCompileUnits(params) {
       continue;
     }
 
-    const reusable = env.mode === 'local' ? reusablePrograms?.get(unitKey) : undefined;
-    const canReuse = Boolean(reusable && reusable.effectiveStrictNullChecks);
-    const options = canReuse ? /** @type {NonNullable<typeof reusable>} */ (reusable).options : verifyCompilerOptionsFor(ts, tsSource, unit.options);
-    const host = canReuse ? /** @type {NonNullable<typeof reusable>} */ (reusable).host : createSourceVerifyHost(ts, env, unit.configDir, options);
-    const extraUpstreamFiles = canReuse
-      ? []
-      : resolveScriptDeclaredUpstreamFiles(ts, host, options, unit.configDir, unit.declarationFiles, ambientModules);
+    const options = verifyCompilerOptionsFor(ts, tsSource, unit.options);
+    const host = createSourceVerifyHost(ts, env, unit.configDir, options);
+    const extraUpstreamFiles = resolveScriptDeclaredUpstreamFiles(
+      ts,
+      host,
+      options,
+      unit.configDir,
+      unit.declarationFiles,
+      ambientModules,
+    );
     const rootNames = extraUpstreamFiles.length > 0 ? [...unit.files, ...extraUpstreamFiles] : unit.files;
-    const program = canReuse ? /** @type {NonNullable<typeof reusable>} */ (reusable).program : ts.createProgram({ rootNames, options, host });
+    const program = ts.createProgram({ rootNames, options, host });
 
     /** @type {import('typescript').SourceFile[]} */
     const sourceFiles = [];
@@ -352,6 +354,18 @@ export function verifyCompileUnits(params) {
     }
 
     const codeFiles = sourceFiles.filter((sf) => !isDeclarationFile(sf.fileName));
+
+    // 2. 先在干净 Program 上采集语义与全局诊断（与 tsc --noEmit 顺序一致，避免先查 TypeChecker 触发 TS 顺序副作用）
+    /** @type {import('typescript').Diagnostic[]} */
+    const diagnostics =
+      codeFiles.length === 0
+        ? []
+        : [
+            ...program.getOptionsDiagnostics(),
+            ...program.getGlobalDiagnostics(),
+            ...codeFiles.flatMap((sf) => program.getSemanticDiagnostics(sf)),
+          ].filter((d) => d.category === ts.DiagnosticCategory.Error);
+
     const model = createPathModel({
       ts,
       program,
@@ -373,13 +387,7 @@ export function verifyCompileUnits(params) {
     unitCount++;
     for (const sf of codeFiles) compiledFileSet.add(relPath(root, sf.fileName));
 
-    // 2. 语义与全局诊断 + Context TS2339/TS2551 归因
-    /** @type {import('typescript').Diagnostic[]} */
-    const diagnostics = [
-      ...program.getOptionsDiagnostics(),
-      ...program.getGlobalDiagnostics(),
-      ...codeFiles.flatMap((sf) => program.getSemanticDiagnostics(sf)),
-    ].filter((d) => d.category === ts.DiagnosticCategory.Error);
+    // 3. Context TS2339/TS2551 归因与编译违约汇总
 
     /** @type {Set<string>} */
     const unitErrorLines = new Set();
@@ -413,7 +421,7 @@ export function verifyCompileUnits(params) {
       }
     }
 
-    // 3. nonNull 参照基线核对（插件关闭 strictNullChecks 时仅为此项临时开启 strictNullChecks Program）
+    // 4. nonNull 参照基线核对（插件关闭 strictNullChecks 时仅为此项临时开启 strictNullChecks Program）
     if (nonNullKeys.size > 0) {
       const effectiveSnc = options.strictNullChecks ?? Boolean(options.strict);
       let nnModel = model;

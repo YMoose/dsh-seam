@@ -24,7 +24,6 @@ import { createWorldPrograms } from './worlds.mjs';
 /** @typedef {import('./coupling.mjs').Anchor} Anchor */
 /** @typedef {import('./coupling.mjs').Step} Step */
 /** @typedef {import('./coupling.mjs').AugmentationMember} AugmentationMember */
-/** @typedef {{ program: import('typescript').Program, host: import('typescript').CompilerHost, options: import('typescript').CompilerOptions, effectiveStrictNullChecks: boolean }} ReusableUnitProgram */
 /**
  * @typedef {{ anchor: Anchor, steps: Step[], nonNull: boolean, file: string, line: number }} Contact
  * @typedef {{ id: string, kind: string, file: string, line: number, text: string }} ImplicitDep
@@ -52,7 +51,6 @@ import { createWorldPrograms } from './worlds.mjs';
  * @property {{ packages: string[] }} upstream
  * @property {string[]} seamTestFiles 供 scan --check --implicit 扫描的用户定义测试候选文件（绝对路径）
  * @property {string[]} manifestUpstream package.json 中声明的上游依赖
- * @property {Map<string, ReusableUnitProgram>} [unitPrograms] 仅供同进程零配置本地 verify 复用，不落盘
  */
 
 /** @param {string} a @param {string} b */
@@ -107,12 +105,9 @@ export function scanPlugin(target, scanOpts = {}) {
   const implicitByKey = new Map();
   /** @type {Set<string>} */
   const packages = new Set();
-  /** @type {NonNullable<ScanResult['unitPrograms']>} */
-  const unitPrograms = new Map();
 
   for (const unit of plan.units) {
     if (unit.files.length === 0) continue;
-    const effectiveStrictNullChecks = unit.tsconfigPath === null || (unit.options.strictNullChecks ?? Boolean(unit.options.strict));
     const options = scanCompilerOptionsFor(ts, source, unit.options, unit.tsconfigPath !== null);
     const localHost = Object.assign(Object.create(ts.createCompilerHost(options, true)), {
       getCurrentDirectory: () => unit.configDir,
@@ -127,7 +122,6 @@ export function scanPlugin(target, scanOpts = {}) {
     );
     const rootNames = extraUpstreamFiles.length > 0 ? [...unit.files, ...extraUpstreamFiles] : unit.files;
     const { real, nullable, host } = createWorldPrograms(ts, rootNames, options, unit.configDir);
-    unitPrograms.set(unit.tsconfigPath ?? '<default>', { program: real, host, options, effectiveStrictNullChecks });
     const unitDeclSet = new Set(unit.declarationFiles.map((f) => relPath(root, f)));
     const unitAmbient = {
       decls: ambient.decls.filter((d) => unitDeclSet.has(d.file)),
@@ -248,7 +242,6 @@ export function scanPlugin(target, scanOpts = {}) {
     upstream: { packages: [...packages].sort(cmp) },
     seamTestFiles: collectSeamTestCandidateFiles(root),
     manifestUpstream: manifestUp,
-    unitPrograms,
   };
 }
 

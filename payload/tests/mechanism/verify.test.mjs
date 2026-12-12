@@ -2504,3 +2504,52 @@ export function apply(ctx: Context) {
   assert.match(rSnap.stdout, /Context 未声明属性/);
   assert.match(rSnap.stdout, /runtimeOnly/);
 });
+
+test('零配置 verify 不得复用扫描期污染过的 TypeChecker：与快照模式 verify 保持同构诊断结果', (t) => {
+  // 复现 TypeScript 顺序副作用（getTypeAtLocation 先于 getSemanticDiagnostics 时触发 TS2339 偏差）：
+  // 零配置模式与单文件契约模式必须都在干净的 ts.Program 上先取诊断，两者裁决保持完全一致。
+  const dir = createPluginFixture(t, {
+    files: {
+      'src/index.ts': `import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session';
+
+type Fn = (t: object, done: (res?: unknown) => void) => void | Promise<void>;
+declare function runCase(name?: string, fn?: Fn): Promise<void>;
+declare function runCase(name?: string, opts?: { timeout?: number }, fn?: Fn): Promise<void>;
+declare function runCase(opts?: { timeout?: number }, fn?: Fn): Promise<void>;
+declare function runCase(fn?: Fn): Promise<void>;
+declare function assertEq<T>(actual: unknown, expected: T): asserts actual is T;
+declare function onExit(cb: (code: number | null) => void): void;
+
+export function apply(ctx: Context) {
+  void ctx.sessions;
+  void runCase('demo', { timeout: 1000 }, async () => {
+    let exitInfo: { code: number | null } | null = null;
+    onExit((code) => { exitInfo = { code }; });
+    let ticks = 0;
+    while (ticks++ < 3) {
+      if (exitInfo !== null) break;
+      await Promise.resolve();
+    }
+    assertEq(exitInfo, null);
+    while (exitInfo === null && ticks++ < 6) {
+      await Promise.resolve();
+    }
+    if (exitInfo === null) throw new Error('x');
+    assertEq(exitInfo.code, 0);
+  });
+}
+`,
+    },
+  });
+
+  // 1. 零配置本地 verify
+  const rZero = runSeamCli(['verify', '--root', dir]);
+
+  // 2. 落盘 coupling.json 后再跑快照模式 verify
+  assert.equal(runSeamCli(['scan', '--write', '--root', dir]).code, 0);
+  const rSnap = runSeamCli(['verify', '--root', dir]);
+
+  assert.equal(rZero.code, rSnap.code, `零配置与快照模式退出码不一致:\nzero(${rZero.code}): ${rZero.stderr}\nsnap(${rSnap.code}): ${rSnap.stderr}`);
+  assert.equal(rZero.stderr, rSnap.stderr, `零配置与快照模式诊断输出不一致:\nzero:\n${rZero.stderr}\nsnap:\n${rSnap.stderr}`);
+});

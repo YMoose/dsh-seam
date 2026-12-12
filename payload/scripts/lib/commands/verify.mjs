@@ -254,7 +254,6 @@ export async function runVerifyOnTarget(target, opts) {
         units: plan.units,
         snapshot,
         ambientModules: ambient.modules,
-        reusablePrograms: memoryScan?.unitPrograms,
       });
 
       /** @type {Set<string>} */
