@@ -1,22 +1,22 @@
 {
   "note": "真实插件语料回归列表（ci/probe-corpus.mjs 逐仓 clone → 安装(--ignore-scripts) → 按级别探测）。level 与工具链接入级别同构：0=零接入第三方仓（六步闭环：补戳→幂等→门禁→基线一致→复原）；1=已提交 coupling.json（戳记断言+只读漂移门禁，verify 为观测）；2=测试套件同步仓（L1 全部 + scan --check --implicit 隐含依赖门禁 + scripts/dsh-seam.mjs 与 tests/seam/index.mjs 同步文件在案）。声明级别与实际状态不符计为 failure。语料探测中第三方仓的 verify exit 1 与安装失败记为观测记录；历史回放（probe-history.mjs）中安装失败计为战例腐烂判红。",
   "plugins": [
+    { "repo": "https://github.com/poco-ai/agentero-dsh-plugin", "level": 0 },
+    { "repo": "https://github.com/ranxianglei/billion-context", "level": 0 },
     {
-      "repo": "https://github.com/poco-ai/agentero-dsh-plugin",
+      "repo": "https://github.com/omdsh-dev/DSH-better-sidebar",
       "level": 0,
       "history": [
         {
-          "from": "360a8be5e343d5c5831249fce36f6735c4ba6f99",
-          "to": "f85186d455bb43c40fc08befbb2ce60a435bef59",
-          "dshFrom": "0.2.2-alpha.2",
-          "dshTo": "0.2.2-alpha.3",
-          "expect": "routine",
-          "note": "build(deps): track dsh 0.2.2-alpha.3 types — alpha 间小跳，锚定面无变化（首轮回放实测）"
+          "from": "c8bbd79af45ae82a94a2b2e7432eafd230b432b5",
+          "to": "6a734742e4ba2d5d62ee76764496e1ac14440def",
+          "dshFrom": "0.2.3-alpha.4",
+          "dshTo": "0.3.0-rc.1",
+          "expect": "detected",
+          "note": "Merge pull request #1387 from omdsh-dev/dev — 0.2.3-alpha.4 到 0.3.0-rc.1 新增 1 处单独编译违约 TS2554（tests/helpers/session-fixture.ts，调用少 1 个实参），适配后消失（NEW=1 FIXED=0）"
         }
       ]
     },
-    { "repo": "https://github.com/ranxianglei/billion-context", "level": 0 },
-    { "repo": "https://github.com/omdsh-dev/DSH-better-sidebar", "level": 0 },
     { "repo": "https://github.com/bowenliang123/dsh-context", "level": 0 },
     { "repo": "https://github.com/op7418/dsh-guizang-design", "level": 0 },
     {
@@ -30,23 +30,78 @@
           "dshTo": "0.2.1-rc.2",
           "expect": "routine",
           "note": "merge: 适配 dsh 0.2.1-rc.2 — 0.1→0.2 大版本跨越对锚定面零破坏（P@from 与 P@to 的 10 个失败表面逐字相同，手工核对）"
-        },
-        {
-          "from": "dd74b3cc7f461e7705e1732f1c3b7c6a05f52a51",
-          "to": "b86f2c77ffc243fa9788285f633814f91507ea62",
-          "dshFrom": "0.1.0-rc.6",
-          "dshTo": "0.1.1-rc.2",
-          "expect": "routine",
-          "note": "兼容地板 0.1.0-rc.6→0.1.1-rc.2 — 声明层例行 bump"
         }
       ]
     },
     { "repo": "https://github.com/dsh-market/dsh-market", "level": 0 },
     { "repo": "https://github.com/woniuniuniu/dsh-media-desk", "level": 0 },
-    { "repo": "https://github.com/T-Auto/dsh-ops", "level": 0 },
+    {
+      "repo": "https://github.com/T-Auto/dsh-ops",
+      "level": 0,
+      "history": [
+        {
+          "from": "b828c3a408236cd6f72f32de1905c2c60ffa9d21",
+          "to": "315fe0972d32f7441b0020852bf1ec77b19b6eee",
+          "dshFrom": "0.2.3-alpha.2",
+          "dshTo": "0.3.0-rc.2",
+          "expect": "detected",
+          "note": "Merge pull request #1185 from T-Auto/release/rc.1 — 目标版本 0.3.0-rc.2 不含静态耦合面引用的子包 @deepseek-ai/dsh-tool-executor-ptc（装配层/上游缺包），适配后不再引用（NEW=1 FIXED=0）"
+        }
+      ]
+    },
     { "repo": "https://github.com/PC2005-cloud/dsh-pet", "level": 0 },
-    { "repo": "https://github.com/MichengAI/dsh-skills-manager", "level": 0 },
+    {
+      "repo": "https://github.com/MichengAI/dsh-skills-manager",
+      "level": 0,
+      "history": [
+        {
+          "from": "8927f260994c6f0b897050ecfc3aa4efbe39813b",
+          "to": "a626ed884b26359bbe2984d1ebb94b96a0f0b884",
+          "dshFrom": "0.3.0-rc.4",
+          "dshTo": "0.4.0-alpha.1",
+          "expect": "routine",
+          "note": "fix(compat): support DSH 0.4.0-alpha.1 workspace environments and React 19 — 进入 0.4 线，锚定面无变化（NEW=0）"
+        },
+        {
+          "from": "edb92fd5c9dbfe8aa1a1958801f56bf3a7b5fbd5",
+          "to": "30563321fcab97115b6da7479d2d18f1ebfb80b9",
+          "dshFrom": "0.3.0-rc.3",
+          "dshTo": "0.3.0-rc.4",
+          "expect": "routine",
+          "note": "chore: release 1.5.18 — 0.3.0 线内 rc.3 到 rc.4，锚定面无变化（NEW=0）"
+        },
+        {
+          "from": "4ccf05e1c9951c7206c5462e0523afd5e6f0a102",
+          "to": "fae66de29f2a97f7c4da4e2f8912eed764c28d87",
+          "dshFrom": "0.3.0-alpha.1",
+          "dshTo": "0.3.0-rc.1",
+          "expect": "routine",
+          "note": "chore(compat): verify DSH 0.3.0-rc.1 and trim the host matrix — alpha 到 rc，锚定面无变化（NEW=0）"
+        },
+        {
+          "from": "5170de049d5644ab579b2b43547bfd9dd1d7113d",
+          "to": "ee514b84d1eb0a66a723e7cd926aafb4c56e820d",
+          "dshFrom": "0.2.3-alpha.4",
+          "dshTo": "0.3.0-alpha.1",
+          "expect": "routine",
+          "note": "chore(compat): support DSH 0.3.0-alpha.1 and widen host range — 0.2 到 0.3 大版本跨越对锚定面零破坏（NEW=0）"
+        }
+      ]
+    },
     { "repo": "https://github.com/elysia395/dsh-wallpaper-engine", "level": 0 },
-    { "repo": "https://github.com/zhu1090093659/dsh-web", "level": 0 }
+    {
+      "repo": "https://github.com/zhu1090093659/dsh-web",
+      "level": 0,
+      "history": [
+        {
+          "from": "0f27a9b76b2f8154dd80710a6d260756fdf42f1b",
+          "to": "9bf9207d2c4b993f0a62df28715b55a37cfe3be1",
+          "dshFrom": "0.2.3-alpha.4",
+          "dshTo": "0.3.0-alpha.1",
+          "expect": "detected",
+          "note": "fix: support Harness 0.3 execution hosts — 0.2→0.3 多包 workspace 编译层真实破坏（DefineToolOptions/ToolDefinition 移除 environment 改用 host 等 40 处，NEW=40 FIXED=0）"
+        }
+      ]
+    }
   ]
 }

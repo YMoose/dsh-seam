@@ -398,3 +398,86 @@ test('5A 分流对齐：probeRepo(L0) 支持纯清单插件与非 hoist monorepo
   assert.equal(rPlain.row[1], 'skip');
   assert.match(rPlain.row[2], /not a DSH plugin package/);
 });
+
+test('L0 基线与戳记后 verify 进程被中止时显式判红（不误报 diverged 且复原临时快照）', async (t) => {
+  if (process.platform === 'win32') return t.skip('Windows 无 POSIX SIGKILL');
+  if (!existsSync(PROBE_LOOP_PATH)) return t.skip('缺少 ci/probe-loop.mjs');
+  const mod = /** @type {{ probeRepo: (repo: string, cli: string, level?: number) => { row: string[], failures: string[], notes: string[] } }} */ (
+    await import(pathToFileURL(PROBE_LOOP_PATH).href)
+  );
+
+  // 纯清单插件夹具：能通过 L0 准入，且不依赖 node_modules
+  const repo = mkdtempSync(join(tmpdir(), 'dsh-seam-baseline-aborted-'));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  git(repo, ['init', '-b', 'main']);
+  writeFileSync(
+    join(repo, 'package.json'),
+    JSON.stringify(
+      { name: 'manifest-only-plugin', version: '1.0.0', dsh: { client: { inject: ['@deepseek-ai/dsh-client-ui-layout'] } } },
+      null,
+      2,
+    ),
+  );
+  git(repo, ['add', '.']);
+  git(repo, ['commit', '-m', 'init']);
+
+  // 1. L0 基线 verify 同步写出一条裁决行后被信号杀死 → 判基线不可用，不进入第 5 步比较
+  const fakeDir = mkdtempSync(join(tmpdir(), 'dsh-seam-baseline-aborted-cli-'));
+  t.after(() => rmSync(fakeDir, { recursive: true, force: true }));
+  const baselineKillCli = join(fakeDir, 'baseline-kill.mjs');
+  writeFileSync(
+    baselineKillCli,
+    [
+      "import { writeSync } from 'node:fs';",
+      "if (process.argv[2] === 'verify') {",
+      "  writeSync(1, '✓ 装配层检查通过\\n');",
+      "  process.kill(process.pid, 'SIGKILL');",
+      '}',
+      '',
+    ].join('\n'),
+  );
+
+  const rBase = mod.probeRepo(repo, baselineKillCli, 0);
+  assert.equal(rBase.failures.length, 1, JSON.stringify(rBase.failures));
+  assert.match(rBase.failures[0], /\[baseline\]: 基线 verify 被中止（SIGKILL），基线不可用$/);
+  assert.equal(rBase.row[1], 'FAILED');
+  assert.equal(rBase.row[2], 'baseline verify');
+
+  // 2. L0 第 5 步 verify stamped 输出半截裁决行后被杀 → 报「被中止」而非误报 diverged，且第 6 步清理临时 coupling.json
+  const stampedKillCli = join(fakeDir, 'stamped-kill.mjs');
+  const stampedPayload = JSON.stringify({
+    schemaVersion: 2,
+    generator: { dshSeam: '0.2.0', typescript: '6.0.3' },
+    generatedAt: '2026-12-24T00:00:00.000Z',
+  });
+  writeFileSync(
+    stampedKillCli,
+    [
+      "import { existsSync, writeFileSync, writeSync } from 'node:fs';",
+      "import { join } from 'node:path';",
+      "const cmd = process.argv[2];",
+      "const flagIdx = process.argv.includes('--root') ? process.argv.indexOf('--root') : process.argv.indexOf('--repo');",
+      "const root = process.argv[flagIdx + 1];",
+      "const snap = join(root, 'coupling.json');",
+      "if (cmd === 'verify') {",
+      "  writeSync(1, '✓ 装配层检查通过\\n');",
+      "  if (existsSync(snap)) process.kill(process.pid, 'SIGKILL');",
+      "} else if (cmd === 'scan' && process.argv.includes('--write')) {",
+      `  if (existsSync(snap)) { writeSync(1, '✓ coupling.json 已是最新\\n'); }`,
+      `  else { writeFileSync(snap, ${JSON.stringify(stampedPayload)}); writeSync(1, '✓ 已写入 coupling.json\\n'); }`,
+      "} else if (cmd === 'scan' && process.argv.includes('--check')) {",
+      "  writeSync(1, '✓ coupling.json 与源码同步\\n');",
+      '}',
+      '',
+    ].join('\n'),
+  );
+
+  const rStamped = mod.probeRepo(repo, stampedKillCli, 0);
+  assert.equal(rStamped.failures.length, 1, JSON.stringify(rStamped.failures));
+  assert.match(rStamped.failures[0], /\[verify stamped\]: stamped verify 被中止（SIGKILL）/);
+  assert.doesNotMatch(rStamped.failures[0], /diverged from baseline/);
+  assert.equal(rStamped.row[1], 'FAILED');
+  assert.match(rStamped.row[2], /^verify stamped: stamped verify 被中止（SIGKILL）/);
+  assert.equal(rStamped.row[3], '✖');
+  assert.equal(existsSync(join(repo, 'coupling.json')), false, '第 6 步必须清理临时 coupling.json');
+});

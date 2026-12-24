@@ -130,9 +130,27 @@ export function gitDirty(dir) {
     .stdout.split('\n').filter(line => line.trim() !== '').length
 }
 
+/** 单次 CLI 调用的时间与输出缓冲上限。大 workspace 的零配置 verify 在 12 核本机实测约 160–260 秒，
+ *  CI runner 更慢；放宽至 1200 秒与 32 MiB 缓冲，避免收尾阶段被误杀。 */
+const CLI_TIMEOUT_MS = 1_200_000
+const CLI_MAX_BUFFER = 32 * 1024 * 1024
+
+function describeAbort(aborted) {
+  return aborted === 'ETIMEDOUT'
+    ? `ETIMEDOUT；单次调用上限 ${CLI_TIMEOUT_MS / 1000} 秒`
+    : aborted
+}
+
 function run(cli, args, cwd) {
-  const r = spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 180_000, cwd })
-  return { status: r.status, out: `${r.stdout}\n${r.stderr}` }
+  const r = spawnSync(process.execPath, [cli, ...args], {
+    encoding: 'utf8',
+    timeout: CLI_TIMEOUT_MS,
+    maxBuffer: CLI_MAX_BUFFER,
+    cwd,
+  })
+  // error.code 或 status 为 null = 进程未正常退出（超时 ETIMEDOUT、输出超限 ENOBUFS 或被信号杀死），记下原因供调用方判定
+  const aborted = r.error?.code ?? (r.status === null ? (r.signal ?? 'unknown') : null)
+  return { status: r.status, out: `${r.stdout ?? ''}\n${r.stderr ?? ''}`, aborted }
 }
 
 /**
@@ -168,14 +186,18 @@ function probeAdopted(repo, cli, level) {
   const check = run(cli, level >= 2
     ? ['scan', '--root', repo, '--check', '--implicit']
     : ['scan', '--root', repo, '--check'])
-  if (check.status !== 0 || !/与源码同步/.test(check.out)) {
+  if (check.aborted !== null) {
+    failures.push(`${name} [scan --check${level >= 2 ? ' --implicit' : ''}]: 进程被中止（${describeAbort(check.aborted)}）`)
+  } else if (check.status !== 0 || !/与源码同步/.test(check.out)) {
     failures.push(`${name} [scan --check${level >= 2 ? ' --implicit' : ''}]: exit=${check.status} ${check.out.slice(0, 200)}`)
   }
 
-  // 3. verify：结果为观测；exit 2 = 前置失守（未能完成验证），硬失败。
+  // 3. verify：结果为观测；进程被中止或 exit 2 = 前置失守（未能完成验证），硬失败。
   const verified = run(cli, ['verify', '--repo', repo])
-  const verifyLine = summarizeVerdict(verified.out)
-  if (verified.status === 2) {
+  const verifyLine = verified.aborted !== null ? 'verify aborted' : summarizeVerdict(verified.out)
+  if (verified.aborted !== null) {
+    failures.push(`${name} [verify]: verify 被中止（${describeAbort(verified.aborted)}）`)
+  } else if (verified.status === 2) {
     failures.push(`${name} [verify]: exit=2（前置失守：装配/npm/网络或 0 目标空跑，非契约观测） ${verified.out.slice(0, 200)}`)
   } else if (verified.status !== 0) {
     notes.push(`verify exit=${verified.status}（观测）`)
@@ -244,6 +266,11 @@ function probeUnadopted(repo, cli) {
   const baseline = run(cli, verifyArgs)
   const resultOf = text => summarizeVerdict(text)
 
+  // 基线进程被中止时裁决可能只写到一半：判基线不可用，不能带进第 5 步与戳记后的 verify 比较。
+  if (baseline.aborted !== null) {
+    failures.push(`${name} [baseline]: 基线 verify 被中止（${describeAbort(baseline.aborted)}），基线不可用`)
+    return { row: [name, 'FAILED', 'baseline verify', '✖'], failures, notes }
+  }
   // C4 三态门（基线侧）：exit 2 或输出无裁决行 = 装配/环境失守，不是绿/红观测。
   if (baseline.status === 2 || extractVerdictLines(baseline.out).length === 0) {
     failures.push(`${name} [baseline]: exit=${baseline.status}（前置失守或无裁决行，基线不可用） ${baseline.out.slice(0, 200)}`)
@@ -259,6 +286,7 @@ function probeUnadopted(repo, cli) {
   try {
     step = 'scan --write'
     const write1 = run(cli, scanArgs(['--write']))
+    if (write1.aborted !== null) throw new Error(`进程被中止（${describeAbort(write1.aborted)}）`)
     if (write1.status !== 0 || !/已写入 coupling\.json|已是最新/.test(write1.out)) throw new Error(`exit=${write1.status} ${write1.out.slice(0, 200)}`)
     const stampedFiles = couplingFiles(repo)
     if (stampedFiles.length === 0) throw new Error('scan --write produced no coupling.json')
@@ -272,6 +300,7 @@ function probeUnadopted(repo, cli) {
     const snapshot = new Map(couplingFiles(repo).map(file => [file, readFileSync(file, 'utf8')]))
     const mtimes = new Map([...snapshot.keys()].map(file => [file, statSync(file).mtimeMs]))
     const write2 = run(cli, scanArgs(['--write']))
+    if (write2.aborted !== null) throw new Error(`进程被中止（${describeAbort(write2.aborted)}）`)
     if (write2.status !== 0 || !/已是最新/.test(write2.out)) throw new Error(`exit=${write2.status} ${write2.out.slice(0, 200)}`)
     for (const [file, content] of snapshot) {
       if (readFileSync(file, 'utf8') !== content) throw new Error(`second write changed ${relative(repo, file)}`)
@@ -281,6 +310,7 @@ function probeUnadopted(repo, cli) {
     // 4. 漂移门禁
     step = 'scan --check'
     const check = run(cli, scanArgs(['--check']))
+    if (check.aborted !== null) throw new Error(`进程被中止（${describeAbort(check.aborted)}）`)
     const gateOk = check.status === 0 && (recursive
       ? /recursive scan 汇总/.test(check.out)
       : /与源码同步/.test(check.out))
@@ -289,6 +319,9 @@ function probeUnadopted(repo, cli) {
     // 5. 读戳记文件的 verify 必须与零写入基线一致
     step = 'verify stamped'
     const after = run(cli, verifyArgs)
+    if (after.aborted !== null) {
+      throw new Error(`stamped verify 被中止（${describeAbort(after.aborted)}）`)
+    }
     if (after.status === 2 || extractVerdictLines(after.out).length === 0) {
       throw new Error(`stamped verify produced no verdict line (exit ${after.status}): ${after.out.slice(0, 200)}`)
     }
@@ -298,7 +331,7 @@ function probeUnadopted(repo, cli) {
     return { row: [name, recursive ? 'probed*' : 'probed', resultOf(after.out), '✓'], failures, notes }
   } catch (error) {
     failures.push(`${name} [${step}]: ${error.message}`)
-    return { row: [name, 'FAILED', step, error.message.slice(0, 60)], failures, notes }
+    return { row: [name, 'FAILED', `${step}: ${error.message.slice(0, 60)}`, '✖'], failures, notes }
   } finally {
     // 6. 恢复原状（无论如何都执行）：删掉测试期间新建的所有 coupling.json
     for (const file of couplingFiles(repo)) {

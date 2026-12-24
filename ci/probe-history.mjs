@@ -82,13 +82,25 @@ function dshVersionsAt(repo, ref) {
  *  空集会让差集运算退化成假 routine（dsh-image-pathify 首轮实测的坑）。
  *  workspace 判定只用 workspacePluginDirs（复用 locate.mjs，读子包 package.json
  *  的 dsh 声明，不依赖 node_modules——历史回放由 --upstream 遮蔽 DSH 系列）。 */
+const VERIFY_TIMEOUT_MS = 1_200_000
+const CLI_MAX_BUFFER = 32 * 1024 * 1024
+
 function verifyAt(worktree, version) {
   const recursive = workspacePluginDirs(worktree).length > 0
   const args = recursive
     ? ['verify', '--repo', worktree, '--recursive', '--upstream', version]
     : ['verify', '--repo', worktree, '--upstream', version]
-  const result = spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8', timeout: 300_000 })
+  const result = spawnSync(process.execPath, [CLI, ...args], {
+    encoding: 'utf8',
+    timeout: VERIFY_TIMEOUT_MS,
+    maxBuffer: CLI_MAX_BUFFER,
+  })
   const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`
+  const aborted = result.error?.code ?? (result.status === null ? (result.signal ?? 'unknown') : null)
+  if (aborted !== null) {
+    const reason = aborted === 'ETIMEDOUT' ? `ETIMEDOUT（上限 ${VERIFY_TIMEOUT_MS / 1000} 秒）` : aborted
+    throw new Error(`verify --upstream ${version} aborted: ${reason}`)
+  }
   if (result.status !== 0 && result.status !== 1) {
     const cause = output.split('\n').find(line => /未能完成验证|cannot|notarget|E404|ETARGET|不存在/i.test(line))
       ?? `verify --upstream ${version} failed to complete (exit ${result.status})`
@@ -125,12 +137,13 @@ function attachWorktree(repo, ref, dir, { reuseNodeModules = false } = {}) {
     const result = spawnSync(bin, args, {
       encoding: 'utf8',
       timeout: 600_000,
+      maxBuffer: CLI_MAX_BUFFER,
       cwd: dir,
       shell: true,
       env: { ...process.env, npm_config_ignore_scripts: 'true' },
     })
     if ((result.status ?? 1) === 0) return
-    notes.push(`${bin} ${args.join(' ')} -> exit ${result.status}`)
+    notes.push(`${bin} ${args.join(' ')} -> exit ${result.status ?? result.error?.code ?? result.signal}`)
   }
   throw new Error(`install at ${ref.slice(0, 8)} failed: ${notes.join('; ').slice(0, 160)} — cannot replay without local resolution for independent packages; prune or fix this history entry`)
 }
@@ -248,15 +261,18 @@ function check() {
   const failures = []
   const rows = []
   for (const entry of plugins) {
+    if (typeof entry === 'string' || entry.history === undefined) continue
     const name = basename(entry.repo.replace(/\.git$/, ''))
-    if (entry.history === undefined || (only !== undefined && !only.includes(name))) continue
+    if (only !== undefined && !only.includes(name)) continue
     const repo = join(workspace, name)
     if (!existsSync(repo)) {
       mkdirSync(workspace, { recursive: true })
       // 历史回放需要完整历史（corpus 探测的 --depth 1 不够）
       const cloned = spawnSync('git', ['clone', entry.repo, repo], { encoding: 'utf8', timeout: 300_000 })
       if ((cloned.status ?? 1) !== 0) {
-        failures.push(`${name} [clone]: ${String(cloned.stderr).trim().slice(0, 140)}`)
+        const reason = String(cloned.stderr ?? cloned.error?.code ?? cloned.signal ?? '').trim().slice(0, 140)
+        failures.push(`${name} [clone]: ${reason}`)
+        rows.push([name, 'CLONE-FAILED', 'repo unreachable', '✖'])
         continue
       }
     }
@@ -291,7 +307,7 @@ function check() {
   }
   // C7：0 条案例命中 = 空回放——curated 断言一条都没执行，「全绿」会是空洞
   // 真值；与语料 runner 的 0 选择同语义，报错并 exit 2（问题空间外）。
-  if (rows.length === 0) {
+  if (rows.length === 0 && failures.length === 0) {
     console.error(`no curated history cases matched (list: ${listPath}${only !== undefined ? `, --only: ${only.join(',')}` : ''}) — empty replay, nothing was asserted`)
     process.exit(2)
   }
@@ -305,7 +321,10 @@ function check() {
   lines.push(failures.length === 0 ? '\nall curated history assertions hold' : '')
   const text = lines.filter(line => line !== '').join('\n')
   console.log(text)
-  if (reportPath !== null) writeFileSync(reportPath, `${text}\n`)
+  if (reportPath !== null) {
+    mkdirSync(dirname(reportPath), { recursive: true })
+    writeFileSync(reportPath, `${text}\n`)
+  }
   if (failures.length > 0) process.exit(1)
 }
 

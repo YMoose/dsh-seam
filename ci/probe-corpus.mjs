@@ -76,7 +76,8 @@ for (const { repo: url, level } of selected) {
   // 1. clone（--depth 1；重跑时清掉旧目录保证干净起点）
   const cloned = spawnSync('git', ['clone', '--depth', '1', url, repo], { encoding: 'utf8', timeout: 300_000 })
   if ((cloned.status ?? 1) !== 0) {
-    failures.push(`${name} [clone]: ${String(cloned.stderr).trim().slice(0, 160)}`)
+    const reason = String(cloned.stderr ?? cloned.error?.code ?? cloned.signal ?? '').trim().slice(0, 160)
+    failures.push(`${name} [clone]: ${reason}`)
     rows.push([name, 'CLONE-FAILED', 'repo unreachable — prune or fix ci/plugins.json', '✖'])
     continue
   }
@@ -92,9 +93,9 @@ for (const { repo: url, level } of selected) {
   if (commands !== null) {
     for (const [bin, args] of commands) {
       // shell:true：pnpm/yarn/npm 在 Windows 均为垫片脚本，无 shell 直接 ENOENT。
-      const r = spawnSync(bin, args, { encoding: 'utf8', timeout: 300_000, cwd: repo, shell: true })
+      const r = spawnSync(bin, args, { encoding: 'utf8', timeout: 300_000, maxBuffer: 32 * 1024 * 1024, cwd: repo, shell: true })
       if ((r.status ?? 1) === 0) { installed = true; break }
-      installNote = `${bin} ${args.join(' ')} -> exit ${r.status} ${String(r.stderr).trim().split('\n').at(-1)?.slice(0, 120) ?? ''}`
+      installNote = `${bin} ${args.join(' ')} -> exit ${r.status ?? r.error?.code ?? r.signal} ${String(r.stderr ?? '').trim().split('\n').at(-1)?.slice(0, 120) ?? ''}`
     }
   }
   if (!installed && commands !== null) {
