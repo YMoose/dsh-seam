@@ -85,11 +85,17 @@ function dshVersionsAt(repo, ref) {
 const VERIFY_TIMEOUT_MS = 1_200_000
 const CLI_MAX_BUFFER = 32 * 1024 * 1024
 
-function verifyAt(worktree, version) {
-  const recursive = workspacePluginDirs(worktree).length > 0
+function verifyAt(worktree, version, opts = {}) {
+  const recursive = opts.recursive ?? (workspacePluginDirs(worktree).length > 0)
+  const tsconfigArgs = Array.isArray(opts.tsconfigs) && opts.tsconfigs.length > 0
+    ? opts.tsconfigs.flatMap(file => ['--tsconfig', file])
+    : []
+  if (recursive && tsconfigArgs.length > 0) {
+    throw new Error('invalid history config: recursive=true and tsconfigs are mutually exclusive')
+  }
   const args = recursive
     ? ['verify', '--repo', worktree, '--recursive', '--upstream', version]
-    : ['verify', '--repo', worktree, '--upstream', version]
+    : ['verify', '--repo', worktree, ...tsconfigArgs, '--upstream', version]
   const result = spawnSync(process.execPath, [CLI, ...args], {
     encoding: 'utf8',
     timeout: VERIFY_TIMEOUT_MS,
@@ -156,9 +162,10 @@ function runCase(repo, from, to, dshFrom, dshTo, opts = {}) {
     const cDir = join(workspace, 'C')
     attachWorktree(repo, from, pDir, opts)
     attachWorktree(repo, to, cDir, opts)
-    const pAtFrom = verifyAt(pDir, dshFrom)
-    const pAtTo = verifyAt(pDir, dshTo)
-    const cAtTo = verifyAt(cDir, dshTo)
+    const verifyOpts = { recursive: opts.recursive, tsconfigs: opts.tsconfigs }
+    const pAtFrom = verifyAt(pDir, dshFrom, verifyOpts)
+    const pAtTo = verifyAt(pDir, dshTo, verifyOpts)
+    const cAtTo = verifyAt(cDir, dshTo, verifyOpts)
     const newSurfaces = [...pAtTo.surfaces].filter(surface => !pAtFrom.surfaces.has(surface))
     const fixed = newSurfaces.filter(surface => cAtTo.surfaces.has(surface))
     const verdict = newSurfaces.length > 0 && fixed.length === 0 ? 'validated'
@@ -182,12 +189,25 @@ function discover() {
     console.error(`discover mode expects local clones at ${pluginsRoot} (dsh-plugins/ next to dsh-seam/)`)
     process.exit(2)
   }
+  const listPath = resolve(argValue('--list') ?? join(DSH_SEAM, 'ci', 'plugins.json'))
+  const entryOptsByName = new Map()
+  if (existsSync(listPath)) {
+    try {
+      const { plugins } = JSON.parse(readFileSync(listPath, 'utf8'))
+      for (const entry of plugins ?? []) {
+        if (typeof entry === 'string') continue
+        const name = basename(entry.repo.replace(/\.git$/, ''))
+        entryOptsByName.set(name, { recursive: entry.recursive, tsconfigs: entry.tsconfigs })
+      }
+    } catch { /* ignore */ }
+  }
   const only = argValue('--only')?.split(',').map(s => s.trim()).filter(Boolean)
   const maxCommits = Number(argValue('--max') ?? 400)
   const candidates = []
   for (const name of readdirSync(pluginsRoot).sort()) {
     const repo = join(pluginsRoot, name)
     if (!existsSync(join(repo, '.git')) || (only !== undefined && !only.includes(name))) continue
+    const entryOpts = entryOptsByName.get(name) ?? {}
     const chain = git(repo, ['rev-list', '--first-parent', '--max-count', String(maxCommits), 'HEAD'])
     if (chain.status !== 0) continue
     const commits = chain.stdout.trim().split('\n').filter(Boolean)
@@ -213,7 +233,7 @@ function discover() {
     for (const pair of pairs) {
       const subject = git(repo, ['log', '-1', '--format=%s', pair.to]).stdout.trim().slice(0, 52)
       try {
-        const outcome = runCase(repo, pair.from, pair.to, pair.dshFrom, pair.dshTo)
+        const outcome = runCase(repo, pair.from, pair.to, pair.dshFrom, pair.dshTo, entryOpts)
         const mark = outcome.verdict === 'validated' ? '★' : outcome.verdict === 'routine' ? '·' : '?'
         console.log(`  ${mark} ${pair.to.slice(0, 8)} ${pair.dshFrom} -> ${pair.dshTo}  ${subject}`)
         console.log(`     P@from=${outcome.details.pAtFrom} P@to=${outcome.details.pAtTo} C@to=${outcome.details.cAtTo}`
@@ -282,6 +302,42 @@ function check() {
         failures.push(`${name}#${index}: unknown expect "${expect}" (use "detected" or "routine")`)
         continue
       }
+      const expectNew = testCase.expectNew
+      if (expectNew !== undefined && (!Number.isInteger(expectNew) || expectNew < 0)) {
+        failures.push(`${name}#${index}: invalid expectNew ${JSON.stringify(expectNew)} (must be a non-negative integer)`)
+        continue
+      }
+      if (expectNew !== undefined && expect === 'routine' && expectNew !== 0) {
+        failures.push(`${name}#${index}: routine case cannot set expectNew=${expectNew}`)
+        continue
+      }
+      if (expectNew !== undefined && expect === 'detected' && expectNew === 0) {
+        failures.push(`${name}#${index}: detected case cannot set expectNew=0`)
+        continue
+      }
+      const expectMatch = testCase.expectMatch
+      if (expectMatch !== undefined && (!Array.isArray(expectMatch) || expectMatch.length === 0 || expectMatch.some(m => typeof m !== 'string' || !m.trim()))) {
+        failures.push(`${name}#${index}: invalid expectMatch (must be a non-empty array of non-empty strings)`)
+        continue
+      }
+      if (expectMatch !== undefined && expect === 'routine') {
+        failures.push(`${name}#${index}: routine case cannot set expectMatch`)
+        continue
+      }
+      const recursive = testCase.recursive !== undefined ? testCase.recursive : entry.recursive
+      if (recursive !== undefined && typeof recursive !== 'boolean') {
+        failures.push(`${name}#${index}: invalid recursive ${JSON.stringify(recursive)}`)
+        continue
+      }
+      const tsconfigs = testCase.tsconfigs !== undefined ? testCase.tsconfigs : entry.tsconfigs
+      if (tsconfigs !== undefined && (!Array.isArray(tsconfigs) || tsconfigs.length === 0 || tsconfigs.some(t => typeof t !== 'string' || !t.trim()))) {
+        failures.push(`${name}#${index}: invalid tsconfigs ${JSON.stringify(tsconfigs)}`)
+        continue
+      }
+      if (recursive === true && tsconfigs !== undefined) {
+        failures.push(`${name}#${index}: recursive=true and tsconfigs are mutually exclusive`)
+        continue
+      }
       const label = `${name}#${index} ${testCase.dshFrom} -> ${testCase.dshTo} [${expect}]`
       for (const ref of [testCase.from, testCase.to]) {
         if (git(repo, ['cat-file', '-e', `${ref}^{commit}`]).status !== 0) {
@@ -290,14 +346,27 @@ function check() {
       }
       if (failures.some(f => f.startsWith(`${label}:`))) { rows.push([label, 'ROT', 'commit missing', '✖']); continue }
       try {
-        const outcome = runCase(repo, testCase.from, testCase.to, testCase.dshFrom, testCase.dshTo, { reuseNodeModules })
-        const ok = expect === 'detected' ? outcome.verdict === 'validated' : outcome.verdict === 'routine'
+        const outcome = runCase(repo, testCase.from, testCase.to, testCase.dshFrom, testCase.dshTo, { reuseNodeModules, recursive, tsconfigs })
+        const baseOk = expect === 'detected' ? outcome.verdict === 'validated' : outcome.verdict === 'routine'
+        const countOk = expectNew === undefined || outcome.newSurfaces.length === expectNew
+        const missingMatches = expectMatch === undefined
+          ? []
+          : expectMatch.filter(kw => !outcome.newSurfaces.some(surface => surface.includes(kw)))
+        const ok = baseOk && countOk && missingMatches.length === 0
         rows.push([label, ok ? 'PASS' : outcome.verdict.toUpperCase(),
           `NEW=${outcome.newSurfaces.length} FIXED=${outcome.fixed.length}`, ok ? '✓' : '✖'])
-        if (!ok) {
+        if (!baseOk) {
           failures.push(`${label}: assertion deviated — expected ${expect}, got ${outcome.verdict}`
             + ` (NEW=${outcome.newSurfaces.length}, FIXED=${outcome.fixed.length})`)
           for (const surface of outcome.fixed) failures.push(`${label}: still broken after the fix: ${surface.slice(0, 120)}`)
+        }
+        if (!countOk) {
+          failures.push(`${label}: expected NEW=${expectNew}, got NEW=${outcome.newSurfaces.length}`)
+          for (const surface of outcome.newSurfaces) failures.push(`${label}: actual NEW: ${surface.slice(0, 140)}`)
+        }
+        if (missingMatches.length > 0) {
+          failures.push(`${label}: missing expected match(es) in NEW: ${missingMatches.join(', ')}`)
+          for (const surface of outcome.newSurfaces) failures.push(`${label}: actual NEW: ${surface.slice(0, 140)}`)
         }
       } catch (error) {
         rows.push([label, 'FAILED', error.message.slice(0, 60), '✖'])

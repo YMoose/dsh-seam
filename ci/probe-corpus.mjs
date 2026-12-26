@@ -50,10 +50,23 @@ const workspaceParent = existsSync('/tmp/opencode') ? '/tmp/opencode' : tmpdir()
 const workspace = resolve(argValue('--workspace') ?? mkdtempSync(join(workspaceParent, 'dsh-corpus-')))
 
 const { plugins } = JSON.parse(readFileSync(listPath, 'utf8'))
-/** 条目两种形态：字符串（默认 level 0）或 { repo, level }。 */
-const entries = plugins.map(entry => (typeof entry === 'string'
-  ? { repo: entry, level: 0 }
-  : { repo: entry.repo, level: entry.level ?? 0 }))
+/** 条目两种形态：字符串（默认 level 0）或 { repo, level?, recursive?, tsconfigs?, history? }。 */
+const entries = plugins.map(entry => {
+  if (typeof entry === 'string') return { repo: entry, level: 0, recursive: undefined, tsconfigs: undefined }
+  if (entry.recursive !== undefined && typeof entry.recursive !== 'boolean') {
+    console.error(`invalid recursive flag for ${entry.repo}: ${JSON.stringify(entry.recursive)}`)
+    process.exit(2)
+  }
+  if (entry.tsconfigs !== undefined && (!Array.isArray(entry.tsconfigs) || entry.tsconfigs.length === 0 || entry.tsconfigs.some(t => typeof t !== 'string' || !t.trim()))) {
+    console.error(`invalid tsconfigs for ${entry.repo}: ${JSON.stringify(entry.tsconfigs)}`)
+    process.exit(2)
+  }
+  if (entry.recursive === true && entry.tsconfigs !== undefined) {
+    console.error(`invalid config for ${entry.repo}: recursive=true and tsconfigs are mutually exclusive`)
+    process.exit(2)
+  }
+  return { repo: entry.repo, level: entry.level ?? 0, recursive: entry.recursive, tsconfigs: entry.tsconfigs }
+})
 const selected = entries.filter(({ repo: url }) => only === undefined || only.includes(basename(url.replace(/\.git$/, ''))))
 if (selected.length === 0) {
   console.error(`no plugin selected (list: ${listPath}, --only: ${String(only)})`)
@@ -69,7 +82,7 @@ console.log(`dsh-seam: ${DSH_SEAM} (node ${process.version})\n`)
 const failures = []
 const rows = []
 
-for (const { repo: url, level } of selected) {
+for (const { repo: url, level, recursive, tsconfigs } of selected) {
   const name = basename(url.replace(/\.git$/, ''))
   const repo = join(workspace, name)
 
@@ -103,7 +116,7 @@ for (const { repo: url, level } of selected) {
   }
 
   // 3. 按接入级别探测（0=六步闭环；1/2=接入者只读断言；缺依赖或非插件仓在 L0 内部走 skip 路径）
-  const { row, failures: repoFailures, notes } = probeRepo(repo, CLI, level)
+  const { row, failures: repoFailures, notes } = probeRepo(repo, CLI, level, { recursive, tsconfigs })
   if (!installed && commands !== null && row[1] === 'skip') {
     row[2] = `install failed → ${row[2]}`
   }

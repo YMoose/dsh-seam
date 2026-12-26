@@ -259,7 +259,7 @@ declare module '@deepseek-ai/cordis' {
   delete childEnv.NODE_TEST_CONTEXT;
 
   /**
-   * @param {{ from: string, to: string, expect: string }} histCase
+   * @param {{ from: string, to: string, expect: string, expectNew?: number, expectMatch?: string[], recursive?: boolean, tsconfigs?: string[] }} histCase
    * @param {string} tag
    */
   const runProbeHistory = (histCase, tag) => {
@@ -280,6 +280,10 @@ declare module '@deepseek-ai/cordis' {
                   dshFrom: '0.2.2-rc.5',
                   dshTo: '0.2.3-rc.1',
                   expect: histCase.expect,
+                  ...(histCase.expectNew !== undefined ? { expectNew: histCase.expectNew } : {}),
+                  ...(histCase.expectMatch !== undefined ? { expectMatch: histCase.expectMatch } : {}),
+                  ...(histCase.recursive !== undefined ? { recursive: histCase.recursive } : {}),
+                  ...(histCase.tsconfigs !== undefined ? { tsconfigs: histCase.tsconfigs } : {}),
                 },
               ],
             },
@@ -298,8 +302,11 @@ declare module '@deepseek-ai/cordis' {
     return { code: res.status ?? -1, stdout: res.stdout ?? '', stderr: res.stderr ?? '', report };
   };
 
-  // 定量锚定下界 2（全适配正向锚）：expect "detected" 通过，且精确证明 NEW=2 (K>0) 与 FIXED=0
-  const okDetected = runProbeHistory({ from: commitP, to: commitFull, expect: 'detected' }, 'detected');
+  // 定量锚定下界 2（全适配正向锚）：expect "detected" + expectNew + expectMatch 通过，精确证明 NEW=2 (K>0) 与 FIXED=0
+  const okDetected = runProbeHistory(
+    { from: commitP, to: commitFull, expect: 'detected', expectNew: 2, expectMatch: ['title', 'archived'] },
+    'detected',
+  );
   assert.equal(okDetected.code, 0, okDetected.stderr + okDetected.stdout);
   assert.match(okDetected.report, /PASS\s+NEW=2 FIXED=0/);
 
@@ -312,6 +319,35 @@ declare module '@deepseek-ai/cordis' {
   const failRoutine = runProbeHistory({ from: commitP, to: commitFull, expect: 'routine' }, 'routine');
   assert.equal(failRoutine.code, 1, failRoutine.stderr + failRoutine.stdout);
   assert.match(failRoutine.report, /VALIDATED\s+NEW=2 FIXED=0/);
+
+  // 反向护栏 3（expectNew 数量失配必判失败）
+  const failCount = runProbeHistory({ from: commitP, to: commitFull, expect: 'detected', expectNew: 1 }, 'count-mismatch');
+  assert.equal(failCount.code, 1, failCount.stderr + failCount.stdout);
+  assert.match(failCount.report, /expected NEW=1, got NEW=2/);
+
+  // 反向护栏 4（expectMatch 关键词缺失必判失败）
+  const failMatch = runProbeHistory(
+    { from: commitP, to: commitFull, expect: 'detected', expectMatch: ['title', 'NONEXISTENT_ANCHOR'] },
+    'match-missing',
+  );
+  assert.equal(failMatch.code, 1, failMatch.stderr + failMatch.stdout);
+  assert.match(failMatch.report, /missing expected match\(es\) in NEW: NONEXISTENT_ANCHOR/);
+
+  // 反向护栏 5（非法配置快速失败，不执行回放）
+  const failBadRoutine = runProbeHistory({ from: commitP, to: commitFull, expect: 'routine', expectMatch: ['title'] }, 'bad-routine');
+  assert.equal(failBadRoutine.code, 1);
+  assert.match(failBadRoutine.report, /routine case cannot set expectMatch/);
+
+  const failBadDetected = runProbeHistory({ from: commitP, to: commitFull, expect: 'detected', expectNew: 0 }, 'bad-detected');
+  assert.equal(failBadDetected.code, 1);
+  assert.match(failBadDetected.report, /detected case cannot set expectNew=0/);
+
+  const failConflict = runProbeHistory(
+    { from: commitP, to: commitFull, expect: 'detected', recursive: true, tsconfigs: ['tsconfig.json'] },
+    'bad-conflict',
+  );
+  assert.equal(failConflict.code, 1);
+  assert.match(failConflict.report, /recursive=true and tsconfigs are mutually exclusive/);
 });
 
 test('5A 分流对齐：probeRepo(L0) 支持纯清单插件与非 hoist monorepo 完整闭环，并准确区分缺依赖 skip 与非插件 skip', async (t) => {
@@ -480,4 +516,98 @@ test('L0 基线与戳记后 verify 进程被中止时显式判红（不误报 di
   assert.match(rStamped.row[2], /^verify stamped: stamped verify 被中止（SIGKILL）/);
   assert.equal(rStamped.row[3], '✖');
   assert.equal(existsSync(join(repo, 'coupling.json')), false, '第 6 步必须清理临时 coupling.json');
+});
+
+test('probeRepo 支持显式 recursive: false（根自身为插件且含 workspace 子包）与多 tsconfigs 透传', async (t) => {
+  if (!existsSync(PROBE_LOOP_PATH) || !existsSync(ROOT_CLI)) return t.skip('缺少 ci/probe-loop.mjs 或 cli.mjs');
+  const mod = /** @type {{ probeRepo: (repo: string, cli: string, level?: number, options?: { recursive?: boolean, tsconfigs?: string[] }) => { row: string[], failures: string[], notes: string[] } }} */ (
+    await import(pathToFileURL(PROBE_LOOP_PATH).href)
+  );
+
+  const mkGitDir = (/** @type {string} */ prefix) => {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    git(dir, ['init', '-b', 'main']);
+    git(dir, ['config', 'user.name', 'test']);
+    git(dir, ['config', 'user.email', 'test@example.com']);
+    return dir;
+  };
+
+  // 1. 根本身是插件，同时 pnpm-workspace.yaml 包含 vendor 子包（模拟 dsh-TUI）
+  const rootWithVendor = mkGitDir('dsh-seam-root-vendor-');
+  const vendorSub = join(rootWithVendor, 'vendor', 'sub');
+  mkdirSync(join(rootWithVendor, 'src'), { recursive: true });
+  mkdirSync(vendorSub, { recursive: true });
+  writeFileSync(join(rootWithVendor, '.gitignore'), 'node_modules/\n');
+  writeFileSync(
+    join(rootWithVendor, 'package.json'),
+    JSON.stringify(
+      { name: 'root-plugin', version: '1.0.0', devDependencies: { '@deepseek-ai/dsh-session': '0.2.2-rc.5' } },
+      null,
+      2,
+    ),
+  );
+  writeFileSync(join(rootWithVendor, 'pnpm-workspace.yaml'), "packages:\n  - 'vendor/*'\n");
+  writeFileSync(
+    join(rootWithVendor, 'src', 'index.ts'),
+    `import type { Context } from '@deepseek-ai/cordis';\nimport type {} from '@deepseek-ai/dsh-session';\nexport function apply(ctx: Context) { const s = ctx.sessions.get('1'); if (s) console.log(s.title); }\n`,
+  );
+  writeFileSync(join(vendorSub, 'package.json'), JSON.stringify({ name: 'vendor-sub', version: '1.0.0', dsh: {} }, null, 2));
+  git(rootWithVendor, ['add', '.']);
+  git(rootWithVendor, ['commit', '-m', 'init']);
+  linkCordis(rootWithVendor);
+  writeFakeUpstream(rootWithVendor, '@deepseek-ai/dsh-session', { version: '0.2.2-rc.5', dts: DEFAULT_SESSION_DTS });
+
+  // 默认自动发现走 --recursive（probed*）
+  const rAuto = mod.probeRepo(rootWithVendor, ROOT_CLI, 0);
+  assert.deepEqual(rAuto.failures, []);
+  assert.equal(rAuto.row[1], 'probed*', `默认应自动识别 workspace 子包走 recursive，实得: ${JSON.stringify(rAuto.row)}`);
+
+  // 显式 recursive: false 强制只扫根插件单包（probed）且复原干净
+  const rSingle = mod.probeRepo(rootWithVendor, ROOT_CLI, 0, { recursive: false });
+  assert.deepEqual(rSingle.failures, []);
+  assert.equal(rSingle.row[1], 'probed', `recursive=false 应走单根包闭环，实得: ${JSON.stringify(rSingle.row)}`);
+  assert.equal(existsSync(join(rootWithVendor, 'coupling.json')), false);
+
+  // 2. 多 tsconfig 仓（模拟 dsh-connect-workbuddy：根 tsconfig 排除 src/client，由 tsconfig.client.json 覆盖）
+  const multiTs = mkGitDir('dsh-seam-multi-ts-');
+  mkdirSync(join(multiTs, 'src', 'server'), { recursive: true });
+  mkdirSync(join(multiTs, 'src', 'client'), { recursive: true });
+  writeFileSync(join(multiTs, '.gitignore'), 'node_modules/\n');
+  writeFileSync(
+    join(multiTs, 'package.json'),
+    JSON.stringify(
+      { name: 'multi-ts-plugin', version: '1.0.0', devDependencies: { '@deepseek-ai/dsh-session': '0.2.2-rc.5' } },
+      null,
+      2,
+    ),
+  );
+  writeFileSync(
+    join(multiTs, 'tsconfig.json'),
+    JSON.stringify({ compilerOptions: { target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true, noEmit: true }, include: ['src/server'] }, null, 2),
+  );
+  writeFileSync(
+    join(multiTs, 'tsconfig.client.json'),
+    JSON.stringify({ compilerOptions: { target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true, noEmit: true }, include: ['src/client'] }, null, 2),
+  );
+  writeFileSync(join(multiTs, 'src', 'server', 'index.ts'), 'export const serverReady = true;\n');
+  writeFileSync(
+    join(multiTs, 'src', 'client', 'index.ts'),
+    `import type { Context } from '@deepseek-ai/cordis';\nimport type {} from '@deepseek-ai/dsh-session';\nexport function useTitle(ctx: Context) { const s = ctx.sessions.get('1'); return s ? s.title : ''; }\n`,
+  );
+  git(multiTs, ['add', '.']);
+  git(multiTs, ['commit', '-m', 'init']);
+  linkCordis(multiTs);
+  writeFakeUpstream(multiTs, '@deepseek-ai/dsh-session', { version: '0.2.2-rc.5', dts: DEFAULT_SESSION_DTS });
+
+  const rMulti = mod.probeRepo(multiTs, ROOT_CLI, 0, { tsconfigs: ['tsconfig.json', 'tsconfig.client.json'] });
+  assert.deepEqual(rMulti.failures, []);
+  assert.equal(rMulti.row[1], 'probed', `多 tsconfig 仓应跑通 L0 闭环，实得: ${JSON.stringify(rMulti.row)}`);
+  assert.equal(existsSync(join(multiTs, 'coupling.json')), false);
+
+  // 3. recursive: true 与 tsconfigs 互斥判红
+  const rConflict = mod.probeRepo(multiTs, ROOT_CLI, 0, { recursive: true, tsconfigs: ['tsconfig.json'] });
+  assert.equal(rConflict.row[1], 'FAILED');
+  assert.equal(rConflict.failures.length, 1);
+  assert.match(rConflict.failures[0], /recursive 与 tsconfigs 互斥/);
 });

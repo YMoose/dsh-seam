@@ -4,7 +4,7 @@
  *
  * 两个入口共用同一实现（单一事实源，断言语义不漂移）：
  *   - 本地：dsh-plugins/probe-dsh-seam.mjs（薄包装，readdir 发现本地克隆，永不进 Git）
- *   - CI：  ci/probe-corpus.mjs + .github/workflows/real-plugin-probe.yml
+ *   - CI：  ci/probe-corpus.mjs + .github/workflows/corpus-probe.yml
  *          （按 ci/plugins.json 的 { repo, level } clone → --ignore-scripts 安装 → 逐仓探测）
  *
  * Level 0（零接入第三方仓）执行六步闭环：
@@ -155,22 +155,32 @@ function run(cli, args, cwd) {
 
 /**
  * 对单个插件仓按接入级别探测。
- * @param {0|1|2} level 语料声明的接入级别（与工具链 Level 0/1/2 同构）：
+ * @param {0|1|2} level 语料声明的接入级别（0=零配置未接入仓，1=单文件契约模式仓，2=测试套件模式仓）：
  *   0 = 零接入第三方仓 → 六步闭环（write→幂等→门禁→基线一致→复原删除）
  *   1 = 已提交 coupling.json → 契约在案+戳记断言+只读漂移门禁；verify 为观测
  *   2 = 测试套件模式仓 → L1 全部 + --implicit 门禁 + 同步的 scripts/dsh-seam.mjs 与 tests/seam/index.mjs 在案
+ * @param {{ recursive?: boolean, tsconfigs?: string[] }} [options]
+ *   - `recursive`：显式覆盖是否走 `--recursive`（用于根本身是主插件、但 `pnpm-workspace.yaml` 含内部子包的仓，如 `dsh-TUI`）
+ *   - `tsconfigs`：单包模式下显式传入的一组 `--tsconfig` 路径（用于存在未挂入 `references` 的独立前端配置的仓）
  * 声明级别与实际状态不符（如声明 L≥1 却无提交契约）计为 failure（配置诚实性检查）。
  * @returns {{ row: [string, string, string, string], failures: string[], notes: string[] }}
  */
-export function probeRepo(repo, cli, level = 0) {
-  return level >= 1 ? probeAdopted(repo, cli, level) : probeUnadopted(repo, cli)
+export function probeRepo(repo, cli, level = 0, options = {}) {
+  return level >= 1 ? probeAdopted(repo, cli, level, options) : probeUnadopted(repo, cli, options)
+}
+
+function buildTsconfigArgs(tsconfigs) {
+  return Array.isArray(tsconfigs) && tsconfigs.length > 0
+    ? tsconfigs.flatMap(file => ['--tsconfig', file])
+    : []
 }
 
 /** Level 1/2（接入者仓）：只读断言为主，绝不写入或删除任何文件。 */
-function probeAdopted(repo, cli, level) {
+function probeAdopted(repo, cli, level, options = {}) {
   const name = basename(repo)
   const failures = []
   const notes = []
+  const tsconfigArgs = buildTsconfigArgs(options.tsconfigs)
 
   // 1. 契约在案 + 戳记元数据齐全
   const couplingPath = join(repo, 'coupling.json')
@@ -184,8 +194,8 @@ function probeAdopted(repo, cli, level) {
   // 2. 只读漂移门禁：提交在案的契约必须与源码一致（改源码忘更契约在此暴露）。
   //    Level 2（测试套件模式）同时开启隐含依赖门禁（--implicit）。
   const check = run(cli, level >= 2
-    ? ['scan', '--root', repo, '--check', '--implicit']
-    : ['scan', '--root', repo, '--check'])
+    ? ['scan', '--root', repo, '--check', '--implicit', ...tsconfigArgs]
+    : ['scan', '--root', repo, '--check', ...tsconfigArgs])
   if (check.aborted !== null) {
     failures.push(`${name} [scan --check${level >= 2 ? ' --implicit' : ''}]: 进程被中止（${describeAbort(check.aborted)}）`)
   } else if (check.status !== 0 || !/与源码同步/.test(check.out)) {
@@ -193,7 +203,7 @@ function probeAdopted(repo, cli, level) {
   }
 
   // 3. verify：结果为观测；进程被中止或 exit 2 = 前置失守（未能完成验证），硬失败。
-  const verified = run(cli, ['verify', '--repo', repo])
+  const verified = run(cli, ['verify', '--repo', repo, ...tsconfigArgs])
   const verifyLine = verified.aborted !== null ? 'verify aborted' : summarizeVerdict(verified.out)
   if (verified.aborted !== null) {
     failures.push(`${name} [verify]: verify 被中止（${describeAbort(verified.aborted)}）`)
@@ -224,18 +234,23 @@ function probeAdopted(repo, cli, level) {
 }
 
 /** Level 0（零接入仓）：六步闭环（write→幂等→门禁→基线一致→复原删除）。 */
-function probeUnadopted(repo, cli) {
+function probeUnadopted(repo, cli, options = {}) {
   const name = basename(repo)
   const failures = []
   const notes = []
 
   // 与主工具统一插件包准入与逐目标依赖检查对齐：
-  // 1. 先定位合法插件目标（workspace 子包集合，或单包根）；既无插件子包也不满足
-  //    isPluginManifest 的普通非插件目录显式记 skip（not a DSH plugin package）；
+  // 1. 先定位合法插件目标（workspace 子包集合，或单包根；支持 options.recursive 显式覆盖）；
+  //    既无插件子包也不满足 isPluginManifest 的普通非插件目录显式记 skip；
   // 2. 逐个插件目标检查：仅当目标声明了 @deepseek-ai/* 依赖且从该目标根向上找不到
   //    node_modules/@deepseek-ai 时记 skip（兼顾非 hoist monorepo 与纯清单 0/0 插件）。
-  const wsPlugins = workspacePluginDirs(repo)
-  const recursive = wsPlugins.length > 0
+  const wsPlugins = options.recursive === false ? [] : workspacePluginDirs(repo)
+  const recursive = options.recursive ?? (wsPlugins.length > 0)
+  const tsconfigArgs = buildTsconfigArgs(options.tsconfigs)
+  if (recursive && tsconfigArgs.length > 0) {
+    failures.push(`${name} [config]: recursive 与 tsconfigs 互斥`)
+    return { row: [name, 'FAILED', 'invalid config', '✖'], failures, notes }
+  }
   let targets = wsPlugins
   if (!recursive) {
     let rootManifest
@@ -248,6 +263,8 @@ function probeUnadopted(repo, cli) {
       return { row: [name, 'skip', 'not a DSH plugin package', '—'], failures, notes }
     }
     targets = [repo]
+  } else if (targets.length === 0) {
+    return { row: [name, 'skip', 'no workspace DSH plugin packages found', '—'], failures, notes }
   }
 
   for (const targetDir of targets) {
@@ -262,7 +279,9 @@ function probeUnadopted(repo, cli) {
     }
   }
 
-  const verifyArgs = recursive ? ['verify', '--repo', repo, '--recursive'] : ['verify', '--repo', repo]
+  const verifyArgs = recursive
+    ? ['verify', '--repo', repo, '--recursive']
+    : ['verify', '--repo', repo, ...tsconfigArgs]
   const baseline = run(cli, verifyArgs)
   const resultOf = text => summarizeVerdict(text)
 
@@ -279,7 +298,7 @@ function probeUnadopted(repo, cli) {
 
   const scanArgs = extra => recursive
     ? ['scan', '--root', repo, ...extra, '--recursive']
-    : ['scan', '--root', repo, ...extra]
+    : ['scan', '--root', repo, ...extra, ...tsconfigArgs]
   const couplingFilesBefore = new Set(couplingFiles(repo))
   const dirtyBefore = gitDirty(repo)
   let step = 'baseline'
