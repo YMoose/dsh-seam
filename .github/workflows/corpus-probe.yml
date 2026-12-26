@@ -1,0 +1,137 @@
+name: corpus-probe
+
+# 真实第三方插件语料定时探测（ci/plugins.json → clone → --ignore-scripts 安装 → 按级别探测）。
+# 与 history-regression.yml 分离：本 workflow 每日拉取各第三方仓最新 HEAD，检验工具链在最新真实生态下的
+# 稳定性与模式一致性；固定历史提交的检出能力回归测试由 history-regression.yml 随代码变更触发。
+# 失败语义见 ci/probe-corpus.mjs：只有 dsh-seam 自身断言挂掉（补戳/幂等/门禁/基线一致/复原）
+# 或语料列表失效才判红；第三方仓自身的安装失败与探针红脸均为观测记录。
+#
+# 架构：prepare 读取 ci/plugins.json 产出按仓分片的 matrix → probe 按仓并行跑在独立 runner 上
+# （避免单台 runner 串行累加撞 45 分钟上限，失败也直接标红对应仓）→ summary 汇总各分片报告
+# 写入 Step Summary 并上传合并产物。
+#
+# 触发：每日定时（UTC 19:30 = 北京时间 03:30，刻意避开整点以躲开 GitHub cron 高峰）
+# + 手动 workflow_dispatch（可选传 only 逗号列表，定向复测单仓）。
+on:
+  schedule:
+    - cron: '30 19 * * *'
+  workflow_dispatch:
+    inputs:
+      only:
+        description: '可选：仅运行指定仓名（逗号分隔，留空跑全量）'
+        required: false
+        default: ''
+        type: string
+
+# 同一时刻只保留最新一轮（手动/定时撞车时取消旧跑）
+concurrency:
+  group: corpus-probe
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      corpus: ${{ steps.matrix.outputs.corpus }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '25'
+      - id: matrix
+        name: build corpus matrix from ci/plugins.json
+        env:
+          ONLY_FILTER: ${{ inputs.only }}
+        run: |
+          node --input-type=module -e '
+            import { appendFileSync, readFileSync } from "node:fs";
+            import { basename } from "node:path";
+
+            const { plugins } = JSON.parse(readFileSync("ci/plugins.json", "utf8"));
+            const only = (process.env.ONLY_FILTER ?? "")
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean);
+            const repoName = (entry) => basename((typeof entry === "string" ? entry : entry.repo).replace(/\.git$/, ""));
+
+            const corpus = plugins
+              .map(repoName)
+              .filter((name) => only.length === 0 || only.includes(name));
+            if (corpus.length === 0) {
+              console.error(`no corpus repo matched ci/plugins.json (only=${JSON.stringify(only)})`);
+              process.exit(1);
+            }
+
+            appendFileSync(process.env.GITHUB_OUTPUT, `corpus=${JSON.stringify(corpus)}\n`);
+            console.log("corpus matrix:", corpus);
+          '
+
+  probe:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        repo: ${{ fromJson(needs.prepare.outputs.corpus) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '25'
+      - name: install alternate package managers
+        run: npm install -g pnpm@latest yarn@latest
+      - name: probe corpus (${{ matrix.repo }})
+        run: node ci/probe-corpus.mjs --only "${{ matrix.repo }}" --report "corpus-report-${{ matrix.repo }}.txt"
+      - name: upload shard report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-report-${{ matrix.repo }}
+          path: corpus-report-${{ matrix.repo }}.txt
+          if-no-files-found: ignore
+
+  summary:
+    needs: [prepare, probe]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: download corpus shard reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: corpus-report-*
+          path: reports/corpus
+          merge-multiple: true
+      - name: merge reports and publish step summary
+        run: |
+          node --input-type=module -e '
+            import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+            import { join } from "node:path";
+
+            const dir = "reports/corpus";
+            if (!existsSync(dir)) process.exit(0);
+            const files = readdirSync(dir).filter((f) => f.endsWith(".txt")).sort();
+            if (files.length === 0) process.exit(0);
+            const merged = files
+              .map((f) => `--- ${f} ---\n${readFileSync(join(dir, f), "utf8").trimEnd()}`)
+              .join("\n\n") + "\n";
+            writeFileSync("corpus-report.txt", merged);
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              appendFileSync(
+                process.env.GITHUB_STEP_SUMMARY,
+                `## Corpus Probe (${files.length} shard(s))\n\n\`\`\`text\n${merged}\`\`\`\n\n`,
+              );
+            }
+          '
+      - name: upload merged corpus report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-report
+          path: corpus-report.txt
+          if-no-files-found: ignore

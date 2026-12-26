@@ -1,7 +1,7 @@
 name: platform-test
 
-# 本仓机制自检的跨平台防线（ubuntu-latest + windows-latest）。与 real-plugin-probe 分层：
-# 语料回归（clone + install 第三方插件仓）保持 ubuntu-only；本 job 运行离线的 npm run check
+# 本仓机制自检的跨平台防线（ubuntu-latest + windows-latest）。与 history-regression / corpus-probe 分层：
+# 真实第三方插件仓的回归与探测保持 ubuntu-only；本 job 运行离线的 npm run check
 # （typecheck + 全部机制回归测试 + ci 脚本语法检查），覆盖路径分隔符、Windows 子进程与 ESM 加载差异。
 on:
   push: {}

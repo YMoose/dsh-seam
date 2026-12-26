@@ -1,0 +1,152 @@
+name: history-regression
+
+# 修改代码后的历史适配回归测试（ci/plugins.json 的 history 数组 → 全量 clone → 三点矩阵断言）。
+# 与 corpus-probe.yml 分离：本 workflow 用固定的历史适配提交与宿主版本作为确定性用例，
+# 在修改工具核心代码或历史用例时自动触发，防止真实检出能力（新增破坏条数、关键词与零误报）退化；
+# 失败语义见 ci/probe-history.mjs（依赖安装失败、commit 丢失或目标版本下架一律判红）。
+#
+# 架构：prepare 读取 ci/plugins.json 中含 history 的仓产出 matrix → history 按仓并行跑在
+# 独立 runner 上（每仓 60 分钟预算，配合单步 1200s 上限覆盖大 workspace）→ summary 汇总
+# 各分片报告写入 Step Summary 并上传合并产物。
+on:
+  push:
+    paths:
+      - 'cli.mjs'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'payload/**'
+      - 'ci/plugins.json'
+      - 'ci/probe-history.mjs'
+      - 'ci/probe-loop.mjs'
+      - '.github/workflows/history-regression.yml'
+  pull_request:
+    paths:
+      - 'cli.mjs'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'payload/**'
+      - 'ci/plugins.json'
+      - 'ci/probe-history.mjs'
+      - 'ci/probe-loop.mjs'
+      - '.github/workflows/history-regression.yml'
+  workflow_dispatch:
+    inputs:
+      only:
+        description: '可选：仅运行指定仓名（逗号分隔，留空跑全量）'
+        required: false
+        default: ''
+        type: string
+
+# 同一分支/PR 上只保留最新一轮，连续 push 时取消旧跑
+concurrency:
+  group: history-regression-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      history: ${{ steps.matrix.outputs.history }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '25'
+      - id: matrix
+        name: build history matrix from ci/plugins.json
+        env:
+          ONLY_FILTER: ${{ inputs.only }}
+        run: |
+          node --input-type=module -e '
+            import { appendFileSync, readFileSync } from "node:fs";
+            import { basename } from "node:path";
+
+            const { plugins } = JSON.parse(readFileSync("ci/plugins.json", "utf8"));
+            const only = (process.env.ONLY_FILTER ?? "")
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean);
+            const repoName = (entry) => basename((typeof entry === "string" ? entry : entry.repo).replace(/\.git$/, ""));
+
+            const history = plugins
+              .filter((entry) => typeof entry !== "string" && Array.isArray(entry.history) && entry.history.length > 0)
+              .map(repoName)
+              .filter((name) => only.length === 0 || only.includes(name));
+            if (history.length === 0) {
+              console.error(`no history repo matched ci/plugins.json (only=${JSON.stringify(only)})`);
+              process.exit(1);
+            }
+
+            appendFileSync(process.env.GITHUB_OUTPUT, `history=${JSON.stringify(history)}\n`);
+            console.log("history matrix:", history);
+          '
+
+  history:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        repo: ${{ fromJson(needs.prepare.outputs.history) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '25'
+      - name: install alternate package managers
+        run: npm install -g pnpm@latest yarn@latest
+      - name: replay adaptation commits (${{ matrix.repo }})
+        run: node ci/probe-history.mjs --check --only "${{ matrix.repo }}" --report "history-report-${{ matrix.repo }}.txt"
+      - name: upload shard report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: history-report-${{ matrix.repo }}
+          path: history-report-${{ matrix.repo }}.txt
+          if-no-files-found: ignore
+
+  summary:
+    needs: [prepare, history]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: download history shard reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: history-report-*
+          path: reports/history
+          merge-multiple: true
+      - name: merge reports and publish step summary
+        run: |
+          node --input-type=module -e '
+            import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+            import { join } from "node:path";
+
+            const dir = "reports/history";
+            if (!existsSync(dir)) process.exit(0);
+            const files = readdirSync(dir).filter((f) => f.endsWith(".txt")).sort();
+            if (files.length === 0) process.exit(0);
+            const merged = files
+              .map((f) => `--- ${f} ---\n${readFileSync(join(dir, f), "utf8").trimEnd()}`)
+              .join("\n\n") + "\n";
+            writeFileSync("history-report.txt", merged);
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              appendFileSync(
+                process.env.GITHUB_STEP_SUMMARY,
+                `## History Regression (${files.length} shard(s))\n\n\`\`\`text\n${merged}\`\`\`\n\n`,
+              );
+            }
+          '
+      - name: upload merged history report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: history-report
+          path: history-report.txt
+          if-no-files-found: ignore
