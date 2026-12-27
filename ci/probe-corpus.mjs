@@ -25,10 +25,8 @@ import { installCommand, probeRepo } from './lib/probe.mjs'
 const DSH_SEAM = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const CLI = join(DSH_SEAM, 'cli.mjs')
 
-/** 工具链自身的 typescript 必须就位。payload 脚本的解析锚点优先落在 dsh-seam 自己的
- *  node_modules（本地开发机一直如此）；CI 检出后若不装依赖，解析会回退到插件仓 pin
- *  的 typescript——生态里已有 ^7.0.2（Go 原生重写，无经典 Compiler API，ts.SyntaxKind
- *  不存在）与干脆不含 typescript 的仓，两种都会崩。装不上就大声失败，不静默降级。 */
+/** 工具链自身的 typescript 必须就位：插件仓未安装 typescript 或仍停留在过渡版 7.0.x
+ *  （尚未暴露稳定 Compiler API）时，需要回退到 dsh-seam 自己的 6.x 内核。装不上就大声失败。 */
 if (!existsSync(join(DSH_SEAM, 'node_modules', 'typescript'))) {
   console.log('dsh-seam dependencies missing — running npm ci (pins the verified typescript toolchain)')
   // shell:true：npm 在 Windows 是 .cmd 垫片，无 shell 直接 ENOENT（与 probe-history 的安装同构）。

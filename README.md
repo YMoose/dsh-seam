@@ -98,7 +98,7 @@ usage: dsh-seam <command> [options]
 
 - 操作单位与 workspace 发现：`scan` / `verify` 以单个 DSH 插件 npm 包根目录为基本单位（通过 `package.json` 依赖段声明 `@deepseek-ai/*`、或包含 `dsh` / 非空 `engines.dsh` 字段识别），支持向上查找 workspace 根目录的 `node_modules/@deepseek-ai`；monorepo 根目录使用 `--recursive` 逐包检查。未定位到合法插件包或 `--recursive` 命中 0 个插件子包时返回 `exit 2`。
 - 版本固定约定：以下示例统一使用 `#v0.2.0`。在对应正式 tag 发布前，请替换为具体提交哈希 `#<commit-sha>` 或本地路径 `node /path/to/dsh-seam/cli.mjs`。CI 中请固定 `#<ref>`，不要跟随浮动分支。
-- 环境要求：Node.js ≥ 24.9；优先加载插件包自身安装的 `typescript`，未安装或遇到尚未暴露经典 Compiler API 的 `typescript@7.0.x` 时，自动回退至工具侧 5.x/6.x 编译器内核（已在 6.0.3 上验证）。测试套件模式还要求测试位于 `tests/`，且插件仓具备既有的 Vitest 或 `node:test` 测试管线。
+- 环境要求：Node.js ≥ 24.9；优先加载插件包自身安装的 `typescript`（支持 5.x / 6.x 经典内核与 ≥ 7.1.2 原生内核，已在 6.0.3 与 7.1.2 上验证），未安装或遇到过渡版 `typescript@7.0.x` 时自动回退至工具侧编译器内核。测试套件模式还要求测试位于 `tests/`，且插件仓具备既有的 Vitest 或 `node:test` 测试管线。
 
 ### 3.1 三种接入模式对比
 

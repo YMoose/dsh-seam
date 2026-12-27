@@ -11,6 +11,9 @@ import { UnverifiedError, UsageError, worstExitCode } from '../../scripts/lib/er
 import { locatePlugin, locateWorkspacePlugins, parsePnpmWorkspacePackages, toPosix } from '../../scripts/lib/locate.mjs';
 import { isPluginManifest } from '../../scripts/lib/package-json.mjs';
 import { compareVersions, isValidRange, parseVersion, satisfies } from '../../scripts/lib/semver.mjs';
+import { collectImportedPackages } from '../../scripts/lib/sources.mjs';
+import { createCompilerSession } from '../../scripts/lib/ts-compiler.mjs';
+import { loadTypeScript } from '../../scripts/lib/ts-loader.mjs';
 import { TOOL_VERSION } from '../../scripts/lib/version.mjs';
 import { REPO_ROOT } from './helpers.mjs';
 
@@ -317,4 +320,53 @@ test('coupling v2 白名单与 schemaVersion 校验（旧版拒绝校验但允�
   assert.throws(() => validateSnapshot(fullSnapshot({ tsconfig: [] })), UnverifiedError);
   const withTsconfig = validateSnapshot(fullSnapshot({ tsconfig: ['tsconfig.build.json'] }));
   assert.deepEqual(withTsconfig.tsconfig, ['tsconfig.build.json']);
+});
+
+test('collectImportedPackages 基于 AST 提取所有上游包引用形态并忽略注释、普通字符串与 excludedModules', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-imp-ast-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const srcFile = join(dir, 'index.ts');
+  const dtsFile = join(dir, 'ambient.d.ts');
+  writeFileSync(
+    srcFile,
+    `// import '@deepseek-ai/dsh-comment';
+/* require('@deepseek-ai/dsh-block-comment') */
+import type { A } from '@deepseek-ai/dsh-static/sub';
+export { B } from '@deepseek-ai/dsh-reexport';
+import C = require('@deepseek-ai/dsh-equals');
+export type D = import('@deepseek-ai/dsh-import-type/deep').T;
+export async function load(name: string) {
+  const plain = "@deepseek-ai/dsh-plain-string";
+  const dyn = await import('@deepseek-ai/dsh-dynamic');
+  const req1 = require('@deepseek-ai/dsh-require/sub');
+  const req2 = require(name);
+  const req3 = require('@deepseek-ai/dsh-two-args', 1);
+  const excl = await import('@deepseek-ai/dsh-excluded');
+  return [plain, dyn, req1, req2, req3, excl, C];
+}
+`,
+  );
+  writeFileSync(
+    dtsFile,
+    `declare module '@deepseek-ai/dsh-declared/extra' {
+  export const ok: boolean;
+}
+declare module '@deepseek-ai/dsh-excluded' {
+  export const skip: boolean;
+}
+`,
+  );
+
+  const compiler = createCompilerSession(loadTypeScript(dir));
+  t.after(() => compiler.dispose());
+  const pkgs = collectImportedPackages(compiler, [srcFile, dtsFile], new Set(['@deepseek-ai/dsh-excluded']));
+  assert.deepEqual(pkgs, [
+    '@deepseek-ai/dsh-declared',
+    '@deepseek-ai/dsh-dynamic',
+    '@deepseek-ai/dsh-equals',
+    '@deepseek-ai/dsh-import-type',
+    '@deepseek-ai/dsh-reexport',
+    '@deepseek-ai/dsh-require',
+    '@deepseek-ai/dsh-static',
+  ]);
 });

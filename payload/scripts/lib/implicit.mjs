@@ -311,8 +311,7 @@ export function collectSeamTestIds(compiler, root, files) {
     const syntax = compiler.checkSyntaxOnly(file, text);
     if (syntax.length > 0) {
       const d = syntax[0];
-      const line = d.file && d.start !== undefined ? d.line : 0;
-      throw new UnverifiedError(`测试文件语法错误：${rel}:${line}（${d.message}）`);
+      throw new UnverifiedError(`测试文件语法错误：${rel}:${d.line}（${d.message}）`);
     }
     const sf = compiler.createSourceFile(file, text);
     /** @param {import('typescript').Node} node */

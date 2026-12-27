@@ -253,8 +253,7 @@ function discover() {
 /* ---------------- check：CI 断言 ---------------- */
 function check() {
   // C1 本仓依赖自愈（与 probe-corpus.mjs 顶部同构）：check 模式同样直接跑在
-  // CI 检出上，typescript 缺位时 verify 的探针编译会静默回退到语料仓 pin 的
-  // 版本（^7.0.2 无经典 Compiler API 或干脆不含）而崩；装不上就大声失败。
+  // CI 检出上，插件仓未安装 typescript 或使用过渡版 7.0.x 时需要回退到工具侧内核；装不上就大声失败。
   if (!existsSync(join(DSH_SEAM, 'node_modules', 'typescript'))) {
     console.log('dsh-seam dependencies missing — running npm ci (pins the verified typescript toolchain)')
     const installed = spawnSync('npm', ['ci', '--no-audit', '--no-fund'], { encoding: 'utf8', timeout: 300_000, cwd: DSH_SEAM, shell: true })

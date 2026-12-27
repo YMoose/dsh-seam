@@ -227,13 +227,27 @@ declare module '@deepseek-ai/cordis' {
 });
 
 test('L2A-3 + 三级 tsconfig 优先级：非 src 目录、references 多单元隔离、--tsconfig 落盘沿用（含 --recursive）与跨版本 @/* 别名保留', (t) => {
-  // 场景 1：solution-style tsconfig.json（references 指向 server + client 两个隔离单元）与非 src 目录（shims/、server/、client/）
+  // 场景 1：solution-style tsconfig.json（references 指向 server + client 文件形式及 sub-pkg 目录形式）与非 src 目录（shims/、server/、client/）
   const refDir = createPluginFixture(t, {
     files: {
       'tsconfig.json': JSON.stringify({
         files: [],
-        references: [{ path: './tsconfig.server.json' }, { path: './tsconfig.client.json' }],
+        references: [{ path: './tsconfig.server.json' }, { path: './tsconfig.client.json' }, { path: './sub-pkg' }],
       }),
+      'sub-pkg/tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'NodeNext',
+          moduleResolution: 'NodeNext',
+          strict: true,
+        },
+        include: ['./worker.ts'],
+      }),
+      'sub-pkg/worker.ts': `import type { Session } from '@deepseek-ai/dsh-session';
+export function workerTitle(s: Session): string {
+  return s.title;
+}
+`,
       'tsconfig.server.json': JSON.stringify({
         compilerOptions: {
           target: 'ES2022',
@@ -294,6 +308,7 @@ declare module '@deepseek-ai/cordis' { interface Context { sessions: SessionServ
   const rRefFail = runSeamCli(['verify', '--root', refDir, '--types-root', brokenV2]);
   assert.equal(rRefFail.code, 1, rRefFail.stderr + rRefFail.stdout);
   assert.match(rRefFail.stderr, /server\/index\.ts/);
+  assert.match(rRefFail.stderr, /sub-pkg\/worker\.ts/);
 
   // 场景 2：--tsconfig 隔离测试文件、scan --write 持久化 tsconfig、后续 scan --check / verify / --recursive 自动沿用
   const mono = mkdtempSync(join(tmpdir(), 'dsh-seam-tsconfig-mono-'));

@@ -6,13 +6,15 @@
 //   4. AST 遍历、修饰符读取与改名守卫；
 //   5. Type / Symbol / Signature / Declaration 在属性与方法形态之间的差异。
 //
-// 当前提供经典内核后端（classic）；后续接入 7.1.2+ 只需补齐 native 后端并在 ts-loader.mjs 分流。
+// 当前提供经典内核后端（classic，5.x / 6.x）与原生内核后端（native，>= 7.1.2）。
 
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { SCOPE } from './env.mjs';
 
 /** @typedef {typeof import('typescript')} TS */
-/** @typedef {'classic'} CompilerBackend */
+/** @typedef {import('./ts-loader.mjs').CompilerBackend} CompilerBackend */
+/** @typedef {import('./ts-loader.mjs').NativeTypeScriptBundle} NativeTypeScriptBundle */
+/** @typedef {import('./ts-loader.mjs').LoadedTypeScript} LoadedTypeScript */
 /**
  * @typedef {object} CompilerDiagnostic
  * @property {string | null} fileName 诊断所在文件绝对路径（全局/选项诊断为 null）
@@ -141,6 +143,18 @@ export function getNodeModifiers(ts, node) {
     /** @type {unknown} */ (ts)
   ).isModifier;
   return typeof isMod === 'function' ? mods.filter(isMod) : /** @type {readonly import('typescript').Modifier[]} */ (mods);
+}
+
+/**
+ * 判断属性签名是否带有可选 `?` 标记（兼容经典 `questionToken` 与原生 7.1 `postfixToken`）。
+ * @param {TS} ts
+ * @param {import('typescript').PropertySignature} node
+ * @returns {boolean}
+ */
+export function hasQuestionToken(ts, node) {
+  if (node.questionToken) return true;
+  const postfix = /** @type {{ postfixToken?: { kind: number } }} */ (/** @type {unknown} */ (node)).postfixToken;
+  return postfix?.kind === ts.SyntaxKind.QuestionToken;
 }
 
 /**
@@ -526,13 +540,11 @@ export function isCompilerSession(value) {
 }
 
 /**
- * 基于已加载的经典 TypeScript 内核（5.x / 6.x）构造统一 `CompilerSession`。
- * @param {TS | { ts: TS }} loadedOrTs
+ * 基于已加载的经典 TypeScript 内核（5.x / 6.x）构造 `CompilerSession`。
+ * @param {TS} ts
  * @returns {CompilerSession}
  */
-export function createCompilerSession(loadedOrTs) {
-  if (isCompilerSession(loadedOrTs)) return loadedOrTs;
-  const ts = /** @type {TS} */ ('ts' in loadedOrTs && loadedOrTs.ts ? loadedOrTs.ts : loadedOrTs);
+function createClassicCompilerSession(ts) {
   const majorVersion = Number((ts.versionMajorMinor ?? ts.version).split('.')[0]);
 
   return {
@@ -653,4 +665,496 @@ export function createCompilerSession(loadedOrTs) {
 
     dispose() {},
   };
+}
+
+/**
+ * 将原生 7.1.2+ 的 `typescript/ast` 与 `typescript/sync` 组合为与经典 `ts` 兼容的 AST 守卫与枚举视图，
+ * 并补齐 5 个在原生 AST 中改名的守卫别名。
+ * @param {NativeTypeScriptBundle} native
+ * @returns {TS}
+ */
+function buildNativeTsFacade(native) {
+  const { sync, ast, version } = native;
+  return /** @type {TS} */ (
+    /** @type {unknown} */ (
+      Object.assign({}, ast, sync, {
+        version,
+        versionMajorMinor: version.split('.').slice(0, 2).join('.'),
+        isMethodSignature: ast.isMethodSignatureDeclaration,
+        isParameter: ast.isParameterDeclaration,
+        isPropertySignature: ast.isPropertySignatureDeclaration,
+        isStringLiteralLike: ast.isStringLiteralLikeNode,
+        isTypeAssertionExpression: ast.isTypeAssertion,
+      })
+    )
+  );
+}
+
+/**
+ * 将相对路径的 `typeRoots` / `baseUrl` / `paths` 锚定到 `configDir`，避免跨 cwd 调用时相对路径漂移。
+ * @param {import('typescript').CompilerOptions} options
+ * @param {string | undefined} configDir
+ * @returns {Record<string, unknown>}
+ */
+function normalizeNativeCompilerOptions(options, configDir) {
+  /** @type {Record<string, unknown>} */
+  const out = { ...options };
+  if (configDir) {
+    if (Array.isArray(out.typeRoots)) {
+      out.typeRoots = out.typeRoots.map((r) => (typeof r === 'string' ? resolve(configDir, r) : r));
+    }
+    if (typeof out.baseUrl === 'string' && out.baseUrl !== '') {
+      out.baseUrl = resolve(configDir, out.baseUrl);
+    }
+    if (out.paths && typeof out.paths === 'object' && !out.pathsBasePath) {
+      out.pathsBasePath = configDir;
+    }
+  }
+  return out;
+}
+
+/**
+ * 顺序执行多个清理函数，单项异常不阻断其余资源回收。
+ * @param {...((() => void) | null | undefined)} fns
+ */
+function disposeAll(...fns) {
+  for (const fn of fns) {
+    if (!fn) continue;
+    try {
+      fn();
+    } catch {
+      // 清理阶段尽力而为
+    }
+  }
+}
+
+/**
+ * 将原生 7.1.2+ Diagnostic 归一化为统一的 `CompilerDiagnostic`。
+ * @param {Record<string, any>} sync
+ * @param {any} d
+ * @param {any} [raw]
+ * @param {import('typescript').SourceFile | null} [fallbackFile]
+ * @returns {CompilerDiagnostic}
+ */
+function normalizeNativeDiagnostic(sync, d, raw = null, fallbackFile = null) {
+  const fileName = typeof d.fileName === 'string' && d.fileName !== '' ? d.fileName : (fallbackFile?.fileName ?? null);
+  const file = fallbackFile ?? (fileName && raw ? (raw.getSourceFile(fileName) ?? null) : null);
+  const start = typeof d.pos === 'number' ? d.pos : undefined;
+  const line = d.startPosition && typeof d.startPosition.line === 'number' ? d.startPosition.line + 1 : 0;
+  return {
+    fileName,
+    file,
+    start,
+    line,
+    code: d.code,
+    category: d.category,
+    message: sync.flattenDiagnosticMessage(d, ' '),
+  };
+}
+
+/**
+ * 为跨版本模式（--upstream / --types-root）构造原生双根 ModuleResolver：
+ * `@deepseek-ai/*` 与临时环境树内的导入走 envResolver（保留符号链接）；
+ * 插件自身源码的其他导入与内部路径别名走 localResolver（剔除指向 `@deepseek-ai/*` 的 paths）。
+ * @param {any} api
+ * @param {Record<string, unknown>} normalizedOptions
+ * @param {import('./env.mjs').Environment} env
+ */
+function createNativeDualResolver(api, normalizedOptions, env) {
+  /** @type {Record<string, unknown>} */
+  const envOptions = { ...normalizedOptions, preserveSymlinks: true };
+  delete envOptions.paths;
+  delete envOptions.pathsBasePath;
+  delete envOptions.baseUrl;
+  delete envOptions.rootDirs;
+  delete envOptions.configFilePath;
+
+  /** @type {Record<string, unknown>} */
+  const localOptions = { ...normalizedOptions };
+  const strippedPaths = stripUpstreamPaths(/** @type {import('typescript').MapLike<string[]> | undefined} */ (normalizedOptions.paths));
+  if (strippedPaths) localOptions.paths = strippedPaths;
+  else {
+    delete localOptions.paths;
+    delete localOptions.pathsBasePath;
+  }
+
+  const envResolver = api.createModuleResolver(envOptions);
+  const localResolver = api.createModuleResolver(localOptions);
+  const dualResolver = api.createModuleResolver(localOptions, {
+    resolveModuleName(
+      /** @type {string} */ moduleName,
+      /** @type {string} */ containingDirectory,
+      /** @type {number | undefined} */ resolutionMode,
+      /** @type {{ snapshot?: unknown }} */ cbOpts,
+    ) {
+      let res;
+      if (moduleName.startsWith(`${SCOPE}/`)) {
+        res = envResolver.resolveModuleName(moduleName, env.envRoot, resolutionMode, cbOpts);
+      } else if (isWithinDir(containingDirectory, env.envRoot)) {
+        res = envResolver.resolveModuleName(moduleName, containingDirectory, resolutionMode, cbOpts);
+      } else {
+        res = localResolver.resolveModuleName(moduleName, containingDirectory, resolutionMode, cbOpts);
+      }
+      const rm = res?.resolvedModule;
+      if (!rm?.resolvedFileName) return {};
+      return {
+        resolvedFileName: rm.resolvedFileName,
+        originalPath: rm.originalPath,
+        packageId: rm.packageId,
+      };
+    },
+  });
+
+  let disposed = false;
+  return {
+    resolver: dualResolver,
+    programOptions: localOptions,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      disposeAll(
+        () => dualResolver.dispose(),
+        () => envResolver.dispose(),
+        () => localResolver.dispose(),
+      );
+    },
+  };
+}
+
+/**
+ * 包装原生 7.1.2+ `Program` 为统一的 `CompiledProgram` 接口。
+ * @param {any} api
+ * @param {Record<string, any>} sync
+ * @param {any} snapshot
+ * @param {any} raw
+ * @param {Record<string, unknown>} resolverOptions
+ * @param {{ resolver: any, dispose: () => void } | null} dual
+ * @returns {CompiledProgram}
+ */
+function wrapNativeProgram(api, sync, snapshot, raw, resolverOptions, dual) {
+  /** @type {import('typescript').TypeChecker | undefined} */
+  let cachedChecker;
+  /** @returns {import('typescript').TypeChecker} */
+  const getChecker = () => {
+    if (!cachedChecker) cachedChecker = /** @type {import('typescript').TypeChecker} */ (raw.getProject().checker);
+    return cachedChecker;
+  };
+
+  /** @type {any} */
+  let localFallbackResolver = null;
+  const getFallbackResolver = () => {
+    if (dual) return dual.resolver;
+    if (!localFallbackResolver) localFallbackResolver = api.createModuleResolver(resolverOptions);
+    return localFallbackResolver;
+  };
+
+  /**
+   * @param {string} spec
+   * @param {import('typescript').SourceFile} from
+   * @param {import('typescript').StringLiteralLike} [usage]
+   * @returns {string | undefined}
+   */
+  const resolveModuleFileName = (spec, from, usage) => {
+    if (usage) {
+      const direct = raw.getResolvedModuleFromModuleSpecifier(usage, from.fileName);
+      if (direct?.resolvedFileName) return direct.resolvedFileName;
+    }
+    const mode = usage ? raw.getModeForUsageLocation(from.fileName, usage) : sync.ModuleKind.ESNext;
+    const fromProg = raw.getResolvedModule(from.fileName, spec, mode);
+    if (fromProg?.resolvedFileName) return fromProg.resolvedFileName;
+    const res = getFallbackResolver().resolveModuleName(spec, dirname(from.fileName), mode, { snapshot });
+    return res?.resolvedModule?.resolvedFileName;
+  };
+
+  /**
+   * @param {string} fileName
+   * @returns {import('typescript').Symbol | undefined}
+   */
+  const symbolOfSourceFile = (fileName) => {
+    const sf = raw.getSourceFile(fileName);
+    if (!sf) return undefined;
+    return getChecker().getSymbolAtLocation(sf) ?? api.getSymbol(sf);
+  };
+
+  let disposed = false;
+  return {
+    raw,
+    get checker() {
+      return getChecker();
+    },
+    getSourceFile: (fileName) => raw.getSourceFile(fileName),
+    getCanonicalFileName: (fileName) => raw.getCanonicalFileName(fileName),
+    getSyntacticDiagnostics: (sf) =>
+      raw
+        .getSyntacticDiagnostics(sf.fileName)
+        .filter((/** @type {any} */ d) => d.category === sync.DiagnosticCategory.Error)
+        .map((/** @type {any} */ d) => normalizeNativeDiagnostic(sync, d, raw, sf)),
+    getVerifyDiagnostics: (codeFiles) =>
+      codeFiles.length === 0
+        ? []
+        : [
+            ...raw.getProgramDiagnostics(),
+            ...raw.getGlobalDiagnostics(),
+            ...raw.getSemanticDiagnostics(codeFiles.map((sf) => sf.fileName)),
+          ]
+            .filter((/** @type {any} */ d) => d.category === sync.DiagnosticCategory.Error)
+            .map((/** @type {any} */ d) => normalizeNativeDiagnostic(sync, d, raw)),
+    getPreEmitErrorDiagnostics: () =>
+      [...raw.getProgramDiagnostics(), ...raw.getSyntacticDiagnostics(), ...raw.getGlobalDiagnostics(), ...raw.getSemanticDiagnostics()]
+        .filter((/** @type {any} */ d) => d.category === sync.DiagnosticCategory.Error)
+        .map((/** @type {any} */ d) => normalizeNativeDiagnostic(sync, d, raw)),
+    resolveModuleFileName,
+    getModuleSymbol(spec, from, usage) {
+      if (usage) {
+        const direct = getChecker().getSymbolAtLocation(usage);
+        if (direct) return direct;
+      }
+      const resolvedFile = resolveModuleFileName(spec, from, usage);
+      return resolvedFile ? symbolOfSourceFile(resolvedFile) : undefined;
+    },
+    resolveRealModuleSymbol(spec, from) {
+      const resolvedFile = resolveModuleFileName(spec, from);
+      return resolvedFile ? symbolOfSourceFile(resolvedFile) : undefined;
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      disposeAll(
+        () => snapshot.dispose(),
+        () => localFallbackResolver?.dispose(),
+        () => dual?.dispose(),
+      );
+    },
+  };
+}
+
+/**
+ * 基于已加载的原生 TypeScript 7.1.2+ 内核构造 `CompilerSession`。
+ * 本地操作使用纯 OS 文件系统（零 JS 回调），跨版本操作按需惰性拉起带选择性 `realpath` 的独立 API 实例；
+ * 所有租约与 Go 进程均在 `dispose()` 时幂等回收。
+ * @param {NativeTypeScriptBundle} native
+ * @returns {CompilerSession}
+ */
+function createNativeCompilerSession(native) {
+  const { sync, fs: tsfs, version } = native;
+  const ts = buildNativeTsFacade(native);
+  const majorVersion = Number(version.split('.')[0]);
+
+  /** @type {any} */
+  let localApi = null;
+  /** @type {any} */
+  let crossEnvApi = null;
+  /** @type {string | null} */
+  let activeEnvScopeDir = null;
+  /** @type {Set<{ dispose: () => void }>} */
+  const retainedSourceFiles = new Set();
+  let disposed = false;
+
+  const getLocalApi = () => {
+    if (!localApi) localApi = new sync.API({ cwd: process.cwd() });
+    return localApi;
+  };
+
+  /** @param {string} envScopeDir */
+  const getCrossEnvApi = (envScopeDir) => {
+    activeEnvScopeDir = envScopeDir;
+    if (!crossEnvApi) {
+      const { serverFS } = tsfs;
+      crossEnvApi = new sync.API({
+        cwd: process.cwd(),
+        fs: {
+          directoryExists: serverFS.useOS,
+          fileExists: serverFS.useOS,
+          getAccessibleEntries: serverFS.useOS,
+          readFile: serverFS.useOS,
+          stat: serverFS.useOS,
+          writeFile: serverFS.noop,
+          removeFile: serverFS.noop,
+          realpath(/** @type {string} */ filePath) {
+            return activeEnvScopeDir && isWithinDir(filePath, activeEnvScopeDir) ? serverFS.identity : serverFS.useOS;
+          },
+        },
+      });
+    }
+    return crossEnvApi;
+  };
+
+  return {
+    __isCompilerSession: true,
+    backend: 'native',
+    version,
+    majorVersion,
+    ts,
+
+    readAndParseConfigFile(configPath) {
+      const api = getLocalApi();
+      const read = api.readConfigFile(configPath);
+      if (read.error) {
+        return {
+          options: {},
+          fileNames: [],
+          projectReferences: [],
+          error: { stage: 'read', message: sync.flattenDiagnosticMessage(read.error, ' ') },
+        };
+      }
+      const parsed = api.parseJsonConfigFileContent(read.config, { configFileName: configPath });
+      // TS18003（No inputs were found）允许存在：solution-style tsconfig.json（files: [] + references）或纯 manifest 插件合法
+      const errors = (parsed.errors ?? []).filter((/** @type {any} */ d) => d.code !== 18003);
+      if (errors.length > 0) {
+        return {
+          options: parsed.options ?? {},
+          fileNames: parsed.fileNames ?? [],
+          projectReferences: parsed.projectReferences ?? [],
+          error: { stage: 'parse', message: sync.flattenDiagnosticMessage(errors[0], ' ') },
+        };
+      }
+      return {
+        options: parsed.options ?? {},
+        fileNames: parsed.fileNames ?? [],
+        projectReferences: parsed.projectReferences ?? [],
+        error: null,
+      };
+    },
+
+    createSourceFile(fileName, text) {
+      const api = getLocalApi();
+      const retained = api.createSourceFile(fileName, text);
+      retainedSourceFiles.add(retained);
+      return retained.sourceFile;
+    },
+
+    checkSyntaxOnly(fileName, text) {
+      const api = getLocalApi();
+      const check = api.transpileModule(text, {
+        fileName,
+        reportDiagnostics: true,
+        compilerOptions: {
+          module: sync.ModuleKind.ESNext,
+          target: sync.ScriptTarget.ES2022,
+          jsx: sync.JsxEmit.Preserve,
+        },
+      });
+      return (check.diagnostics ?? [])
+        .filter((/** @type {any} */ d) => d.category === sync.DiagnosticCategory.Error)
+        .map((/** @type {any} */ d) => normalizeNativeDiagnostic(sync, d));
+    },
+
+    resolveUpstreamModuleFiles({ specs, configDir, options, anchorFile, env }) {
+      if (specs.length === 0) return [];
+      const isCrossEnv = Boolean(env && env.mode !== 'local');
+      const api = isCrossEnv && env ? getCrossEnvApi(join(env.envRoot, 'node_modules', SCOPE)) : getLocalApi();
+      const normalizedOptions = normalizeNativeCompilerOptions(options, configDir);
+      const dual = isCrossEnv && env ? createNativeDualResolver(api, normalizedOptions, env) : null;
+      const resolver = dual ? dual.resolver : api.createModuleResolver(normalizedOptions);
+      const containingDir = dirname(anchorFile);
+      try {
+        /** @type {Set<string>} */
+        const out = new Set();
+        for (const spec of specs) {
+          const res = resolver.resolveModuleName(spec, containingDir, sync.ModuleKind.ESNext);
+          const fileName = res?.resolvedModule?.resolvedFileName;
+          if (fileName && fileName.replace(/\\/g, '/').includes('/node_modules/@deepseek-ai/')) {
+            out.add(fileName);
+          }
+        }
+        return [...out].sort();
+      } finally {
+        if (dual) dual.dispose();
+        else resolver.dispose();
+      }
+    },
+
+    createProgram({ rootNames, options, configDir, env, virtualFiles }) {
+      const isCrossEnv = Boolean(env && env.mode !== 'local');
+      const api = isCrossEnv && env ? getCrossEnvApi(join(env.envRoot, 'node_modules', SCOPE)) : getLocalApi();
+      const normalizedOptions = normalizeNativeCompilerOptions(options, configDir);
+      const dual = isCrossEnv && env ? createNativeDualResolver(api, normalizedOptions, env) : null;
+      try {
+        const layer = virtualFiles && virtualFiles.size > 0 ? tsfs.createFileSystemLayer([...virtualFiles.entries()]) : undefined;
+        const snapshot = api.createSnapshot({
+          ...(layer ? { fileSystem: layer } : {}),
+          createPrograms: [
+            {
+              rootFiles: rootNames,
+              compilerOptions: dual ? dual.programOptions : normalizedOptions,
+              ...(dual ? { options: { moduleResolver: dual.resolver } } : {}),
+            },
+          ],
+        });
+        const raw = snapshot.operation.createdPrograms[0];
+        return wrapNativeProgram(api, sync, snapshot, raw, dual ? dual.programOptions : normalizedOptions, dual);
+      } catch (err) {
+        dual?.dispose();
+        throw err;
+      }
+    },
+
+    createWorldPrograms({ rootNames, options, configDir, shouldRewrite, rewriteText }) {
+      const api = getLocalApi();
+      const normalizedOptions = normalizeNativeCompilerOptions(options, configDir);
+      const snapReal = api.createSnapshot({
+        createPrograms: [{ rootFiles: rootNames, compilerOptions: normalizedOptions }],
+      });
+      const realRaw = snapReal.operation.createdPrograms[0];
+      const real = wrapNativeProgram(api, sync, snapReal, realRaw, normalizedOptions, null);
+      try {
+        /** @type {[string, string][]} */
+        const rewrittenEntries = [];
+        for (const fileName of realRaw.getSourceFileNames()) {
+          if (!shouldRewrite(fileName)) continue;
+          const sf = realRaw.getSourceFile(fileName);
+          if (!sf) continue;
+          rewrittenEntries.push([fileName, rewriteText(fileName, sf.text)]);
+        }
+        const layer = rewrittenEntries.length > 0 ? tsfs.createFileSystemLayer(rewrittenEntries) : undefined;
+        const snapNull = api.createSnapshot({
+          ...(layer ? { fileSystem: layer } : {}),
+          createPrograms: [{ rootFiles: rootNames, compilerOptions: normalizedOptions }],
+        });
+        const nullRaw = snapNull.operation.createdPrograms[0];
+        const nullable = wrapNativeProgram(api, sync, snapNull, nullRaw, normalizedOptions, null);
+        return {
+          real,
+          nullable,
+          dispose() {
+            disposeAll(
+              () => nullable.dispose(),
+              () => real.dispose(),
+            );
+          },
+        };
+      } catch (err) {
+        real.dispose();
+        throw err;
+      }
+    },
+
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      disposeAll(
+        ...[...retainedSourceFiles].map((r) => () => r.dispose()),
+        () => localApi?.close(),
+        () => crossEnvApi?.close(),
+      );
+      retainedSourceFiles.clear();
+      localApi = null;
+      crossEnvApi = null;
+      activeEnvScopeDir = null;
+    },
+  };
+}
+
+/**
+ * 基于已加载的 TypeScript 内核（5.x / 6.x 经典内核或 >= 7.1.2 原生内核）构造统一 `CompilerSession`。
+ * @param {TS | LoadedTypeScript | { ts: TS }} loadedOrTs
+ * @returns {CompilerSession}
+ */
+export function createCompilerSession(loadedOrTs) {
+  if (isCompilerSession(loadedOrTs)) return loadedOrTs;
+  if ('native' in loadedOrTs && loadedOrTs.native) {
+    return createNativeCompilerSession(loadedOrTs.native);
+  }
+  const ts = /** @type {TS} */ ('ts' in loadedOrTs && loadedOrTs.ts ? loadedOrTs.ts : loadedOrTs);
+  return createClassicCompilerSession(ts);
 }

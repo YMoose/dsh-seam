@@ -1381,6 +1381,7 @@ test('方案 10B：dts-check 未配置 tsconfig#types 时不覆写 options.types
   });
 
   const { ts } = loadTypeScript(dir);
+  assert.ok(ts);
   const manifest = readManifest(dir);
   const env = await prepareEnvironment({ root: dir, manifest, packages: ['@deepseek-ai/dsh-session'] });
   t.after(() => env.dispose());

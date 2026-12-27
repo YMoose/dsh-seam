@@ -5,7 +5,7 @@ import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path
 import { UnverifiedError } from './errors.mjs';
 import { findPackageDir, toPosix } from './locate.mjs';
 import { upstreamDependencies } from './package-json.mjs';
-import { forEachChildNode, getNodeModifiers, resolveProjectReferencePath } from './ts-compiler.mjs';
+import { forEachChildNode, getNodeModifiers, hasQuestionToken, resolveProjectReferencePath } from './ts-compiler.mjs';
 
 /** @typedef {import('./ts-compiler.mjs').CompilerSession} CompilerSession */
 /** @typedef {typeof import('typescript')} TS */
@@ -520,7 +520,7 @@ export function collectAugmentationsFromSourceFile(ts, sf, root, ambientModules)
         const n = m.name;
         if (!n || !(ts.isIdentifier(n) || ts.isStringLiteralLike(n) || ts.isNumericLiteral(n)) || !isSafeName(n.text)) continue;
         if (ts.isPropertySignature(m)) {
-          list.push(m.questionToken ? { kind: 'property', name: n.text, optional: true } : { kind: 'property', name: n.text });
+          list.push(hasQuestionToken(ts, m) ? { kind: 'property', name: n.text, optional: true } : { kind: 'property', name: n.text });
         } else if (ts.isMethodSignature(m)) {
           list.push({ kind: 'method', name: n.text });
         } else if (ts.isGetAccessorDeclaration(m) || ts.isSetAccessorDeclaration(m)) {
