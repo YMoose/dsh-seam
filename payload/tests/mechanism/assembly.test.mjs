@@ -2,11 +2,12 @@
 //   - 2A 严格同版对齐（本地依赖树、嵌套多版本副本、package.json 精确声明、忽略 +build、--types-root 内部对齐）
 //   - engines.dsh 准入范围校验（兼容 / 失配 / 非法语法 / 无 @deepseek-ai/dsh 时从对齐的 dsh-* 推断）
 //   - dsh.client.inject 离线格式校验（1）+ --upstream 按目标版本探测存在性（存在 0 / 目标版本或 registry 未找到仅提示 0 / 网络故障 2 / 本地路径提示）
+//   - dsh.client.external 离线声明合法性校验（格式非法与自引用→1）+ --upstream 按目标版本硬性拦截缺失 @deepseek-ai/dsh-*（1）/ 放行非 dsh-*（0）/ 网络故障（2）
 //   - 2B --upstream 缺失子包不回退（静态引用→1、仅 package.json 声明→提示跳过、宿主版本不存在→2、传递收盘拉取 + 临时目录清理）
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
@@ -373,6 +374,199 @@ test('装配层 dsh.client.inject：离线格式校验(1) 与 --upstream 按目�
   });
   const rNet = runSeamCli(['verify', '--root', netFailInject, '--upstream', '0.3.0-rc.1'], { env });
   assert.equal(rNet.code, 2, rNet.stderr + rNet.stdout);
+});
+
+test('装配层 dsh.client.external：离线声明合法性校验(1)（格式非法与自引用拦截）与合法声明零触网通过(0)', (t) => {
+  // 离线隔离假 npm：用于观测“离线模式不得发起任何 npm view 请求”
+  const logWork = mkdtempSync(join(tmpdir(), 'dsh-seam-ext-offline-'));
+  t.after(() => rmSync(logWork, { recursive: true, force: true }));
+  const logFile = join(logWork, 'npm.log');
+  const binDir = createFakeNpmBin(t, { logFile, views: {} });
+  const env = { PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` };
+
+  // 1. 格式非法（非数组 / 含非字符串或空白串 / 本地路径 / 残缺 @scope 包名）→ 必须判 exit 1 且归因 client.external
+  const invalidCases = [
+    { label: '非数组字符串', external: 'not-an-array' },
+    { label: '非数组对象', external: { '@deepseek-ai/dsh-client-store': true } },
+    { label: '含非字符串元素', external: ['react', 123] },
+    { label: '含纯空白元素', external: ['react', '   '] },
+    { label: '相对路径 ./', external: ['./local-client.js'] },
+    { label: '相对路径 ../', external: ['../sibling-client.js'] },
+    { label: '绝对路径 /', external: ['/abs/client.js'] },
+    { label: '残缺 @scope 包名（缺包名段）', external: ['@deepseek-ai'] },
+    { label: '残缺 @scope 包名（空 scope）', external: ['@/foo'] },
+  ];
+  for (const { label, external } of invalidCases) {
+    const dir = createPluginFixture(t, {
+      manifest: { name: 'bad-external', version: '1.0.0', dsh: { client: { platform: 'web', external } } },
+      withCordis: false,
+      upstreams: {},
+    });
+    const r = runSeamCli(['verify', '--root', dir], { env });
+    assert.equal(r.code, 1, `[${label}] 期望 exit 1，实际 ${r.code}\nstdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+    assert.match(r.stderr, /装配层\/client\.external/, `[${label}] 期望 stderr 归因 client.external\nstderr:\n${r.stderr}`);
+  }
+
+  // 2. 自引用拦截（与 dsh-client-modules#stripClientSuffix 语义对齐：裸包名与 <name>/client 均拒绝）
+  const selfCases = [
+    { label: '无 scope 裸包名自引用', name: 'my-plugin', external: ['my-plugin'] },
+    { label: '无 scope /client 子路径自引用', name: 'my-plugin', external: ['my-plugin/client'] },
+    { label: 'scoped 裸包名自引用', name: '@acme/my-plugin', external: ['@acme/my-plugin'] },
+    { label: 'scoped /client 子路径自引用', name: '@acme/my-plugin', external: ['@acme/my-plugin/client'] },
+  ];
+  for (const { label, name, external } of selfCases) {
+    const dir = createPluginFixture(t, {
+      manifest: { name, version: '1.0.0', dsh: { client: { platform: 'web', external } } },
+      withCordis: false,
+      upstreams: {},
+    });
+    const r = runSeamCli(['verify', '--root', dir], { env });
+    assert.equal(r.code, 1, `[${label}] 期望 exit 1，实际 ${r.code}\nstdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+    assert.match(r.stderr, /装配层\/client\.external/, `[${label}] 期望 stderr 归因 client.external\nstderr:\n${r.stderr}`);
+  }
+
+  // 3. 正向对照：空数组、合法 dsh-*（含 /client 子路径）、非 dsh-* 同仓/基座包、以及前缀相近但非自引用的包名 → exit 0 且零触网
+  const okCases = [
+    { label: '空数组', name: 'empty-ext', external: [] },
+    {
+      label: '合法混合声明 + 同前缀非自引用',
+      name: 'my-plugin',
+      external: [
+        '@deepseek-ai/dsh-client-store',
+        '@deepseek-ai/dsh-client-ui-primitives/client',
+        'dsh-plugin-wallpaper-engine',
+        'react',
+        'my-plugin-extra',
+      ],
+    },
+  ];
+  for (const { label, name, external } of okCases) {
+    const dir = createPluginFixture(t, {
+      manifest: { name, version: '1.0.0', dsh: { client: { platform: 'web', external } } },
+      withCordis: false,
+      upstreams: {},
+    });
+    const r = runSeamCli(['verify', '--root', dir], { env });
+    assert.equal(r.code, 0, `[${label}] 期望 exit 0，实际 ${r.code}\nstdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  }
+  const offlineNpmCalls = existsSync(logFile) ? readFileSync(logFile, 'utf8').trim() : '';
+  assert.equal(offlineNpmCalls, '', `离线模式不得触发 npm 调用，实际日志：\n${offlineNpmCalls}`);
+});
+
+test('装配层 dsh.client.external：--upstream 按目标版本硬性拦截缺失 @deepseek-ai/dsh-* (1)、放行非 dsh-* (0) 与网络故障归因(2)', (t) => {
+  const logWork = mkdtempSync(join(tmpdir(), 'dsh-seam-ext-upstream-'));
+  t.after(() => rmSync(logWork, { recursive: true, force: true }));
+  const logFile = join(logWork, 'npm.log');
+  const binDir = createFakeNpmBin(t, {
+    logFile,
+    views: {
+      '@deepseek-ai/dsh@0.4.0-rc.1': { status: 0, stdout: '"0.4.0-rc.1"\n' },
+      '@deepseek-ai/dsh-client-store@0.4.0-rc.1': { status: 0, stdout: '"@deepseek-ai/dsh-client-store"\n' },
+      // 模拟旧版仍在 registry，但目标版本 0.4.0-rc.1 已下架的 @deepseek-ai/dsh-* 前端包
+      '@deepseek-ai/dsh-client-retired': { status: 0, stdout: '"@deepseek-ai/dsh-client-retired"\n' },
+      '@deepseek-ai/dsh-client-retired@0.4.0-rc.1': { status: 1, stderr: 'npm error code ETARGET\n' },
+      // 网络故障（非 E404/ETARGET）→ 必须归因 exit 2
+      '@deepseek-ai/dsh-client-timeout@0.4.0-rc.1': { status: 1, stderr: 'npm error code ETIMEDOUT\n' },
+    },
+  });
+  const env = { PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` };
+
+  // 1. 目标版本存在（含 /client 子路径归一化）+ 非 @deepseek-ai/* 同仓/基座包 → exit 0，且非 dsh-* 不查 npm registry
+  const okDir = createPluginFixture(t, {
+    manifest: {
+      name: 'ok-external',
+      version: '1.0.0',
+      dsh: {
+        client: {
+          platform: 'web',
+          external: ['@deepseek-ai/dsh-client-store/client', 'dsh-plugin-wallpaper-engine', 'react'],
+        },
+      },
+    },
+    withCordis: false,
+    upstreams: {},
+  });
+  const rOk = runSeamCli(['verify', '--root', okDir, '--upstream', '0.4.0-rc.1'], { env });
+  assert.equal(rOk.code, 0, `[目标版本存在+非dsh放行] 期望 exit 0\nstdout:\n${rOk.stdout}\nstderr:\n${rOk.stderr}`);
+  assert.doesNotMatch(rOk.stdout, /未找到/, `[目标版本存在] 不应出现未找到提示\nstdout:\n${rOk.stdout}`);
+
+  const okViews = readFileSync(logFile, 'utf8')
+    .trim()
+    .split(/\r?\n/)
+    .filter((l) => l.startsWith('view '));
+  assert.ok(
+    okViews.includes('view @deepseek-ai/dsh-client-store@0.4.0-rc.1'),
+    `期望按目标版本查询根包 @deepseek-ai/dsh-client-store@0.4.0-rc.1，实际查询：\n${okViews.join('\n')}`,
+  );
+  assert.ok(
+    !okViews.some((l) => l.includes('dsh-plugin-wallpaper-engine') || l.includes('react')),
+    `非 @deepseek-ai/* external 条目不得触发 npm view 探测，实际查询：\n${okViews.join('\n')}`,
+  );
+
+  // 2. 目标版本已下架的 @deepseek-ai/dsh-*（裸包名与 /client 子路径）→ 必须判 exit 1（硬性阻断，区别于 inject 的 exit 0）
+  for (const spec of ['@deepseek-ai/dsh-client-retired', '@deepseek-ai/dsh-client-retired/client']) {
+    const goneDir = createPluginFixture(t, {
+      manifest: { name: 'gone-external', version: '1.0.0', dsh: { client: { platform: 'web', external: [spec] } } },
+      withCordis: false,
+      upstreams: {},
+    });
+    const rGone = runSeamCli(['verify', '--root', goneDir, '--upstream', '0.4.0-rc.1'], { env });
+    assert.equal(rGone.code, 1, `[已下架 ${spec}] 期望 exit 1，实际 ${rGone.code}\nstdout:\n${rGone.stdout}\nstderr:\n${rGone.stderr}`);
+    assert.match(rGone.stderr, /装配层\/client\.external/, `[已下架 ${spec}] 期望 stderr 归因 client.external\nstderr:\n${rGone.stderr}`);
+    assert.match(rGone.stderr, /@deepseek-ai\/dsh-client-retired.*0\.4\.0-rc\.1/, `[已下架 ${spec}] 期望 stderr 指明缺失包与目标版本\nstderr:\n${rGone.stderr}`);
+  }
+
+  // 3. 反例：同一已下架 @deepseek-ai/dsh-* 同时出现在 inject 与 external 中 → 绝不能因 inject 仅提示而吞掉 external 阻断（必须仍判 exit 1）
+  const bothDir = createPluginFixture(t, {
+    manifest: {
+      name: 'both-inject-external',
+      version: '1.0.0',
+      dsh: {
+        client: {
+          platform: 'web',
+          inject: ['@deepseek-ai/dsh-client-retired'],
+          external: ['@deepseek-ai/dsh-client-retired'],
+        },
+      },
+    },
+    withCordis: false,
+    upstreams: {},
+  });
+  const rBoth = runSeamCli(['verify', '--root', bothDir, '--upstream', '0.4.0-rc.1'], { env });
+  assert.equal(rBoth.code, 1, `[inject+external 共存] 期望 exit 1，实际 ${rBoth.code}\nstdout:\n${rBoth.stdout}\nstderr:\n${rBoth.stderr}`);
+  assert.match(rBoth.stderr, /装配层\/client\.external/, `[inject+external 共存] 期望 stderr 归因 client.external\nstderr:\n${rBoth.stderr}`);
+
+  // 4. 反例：--upstream 下若 external 声明非法（如引用自身包名），直接判 exit 1，不对其发起无效 npm 查询
+  const viewsBeforeBad = readFileSync(logFile, 'utf8').trim().split(/\r?\n/).filter(Boolean).length;
+  const badUpstreamDir = createPluginFixture(t, {
+    manifest: {
+      name: '@deepseek-ai/dsh-self-ext',
+      version: '1.0.0',
+      dsh: { client: { platform: 'web', external: ['@deepseek-ai/dsh-self-ext'] } },
+    },
+    withCordis: false,
+    upstreams: {},
+  });
+  const rBadUpstream = runSeamCli(['verify', '--root', badUpstreamDir, '--upstream', '0.4.0-rc.1'], { env });
+  assert.equal(rBadUpstream.code, 1, `[--upstream 自引用] 期望 exit 1\nstdout:\n${rBadUpstream.stdout}\nstderr:\n${rBadUpstream.stderr}`);
+  const viewsAfterBad = readFileSync(logFile, 'utf8').trim().split(/\r?\n/).filter(Boolean).slice(viewsBeforeBad);
+  assert.ok(
+    !viewsAfterBad.some((l) => l.includes('dsh-self-ext')),
+    `自引用非法时不得向 registry 查询自身包，实际新增日志：\n${viewsAfterBad.join('\n')}`,
+  );
+
+  // 5. 网络超时（非 E404/ETARGET）→ 必须归因未能完成验证 exit 2（不得栽赃为 exit 1 或放行 exit 0）
+  const netDir = createPluginFixture(t, {
+    manifest: {
+      name: 'net-external',
+      version: '1.0.0',
+      dsh: { client: { platform: 'web', external: ['@deepseek-ai/dsh-client-timeout'] } },
+    },
+    withCordis: false,
+    upstreams: {},
+  });
+  const rNet = runSeamCli(['verify', '--root', netDir, '--upstream', '0.4.0-rc.1'], { env });
+  assert.equal(rNet.code, 2, `[网络超时] 期望 exit 2，实际 ${rNet.code}\nstdout:\n${rNet.stdout}\nstderr:\n${rNet.stderr}`);
 });
 
 test('2B --upstream 严格同版：传递闭包拉取(1 检出破坏)、静态引用缺包判 exit 1（不回退）、仅 package.json 声明缺包提示跳过(0)、宿主缺版(2) 与零残留清理', (t) => {

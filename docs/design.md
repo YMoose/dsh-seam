@@ -180,9 +180,11 @@ digraph ConclusionSpace {
       - `@deepseek-ai/dsh-*` 依赖组：离线模式下校验插件 `package.json` 自身声明的 `@deepseek-ai/dsh` 与 `@deepseek-ai/dsh-*` 版本号是否一致（精确声明间不冲突，且与同包其他范围声明兼容）；本地 `node_modules` 不同步或跨版本混装已在环境准备阶段拒绝继续；
       - 目标宿主版本：校验 `engines.dsh` SemVer 范围语法合法性，并在离线模式下以本地已同步且同版对齐后的单一宿主版本（未单独安装 `@deepseek-ai/dsh` 主包时取同版对齐后的 `@deepseek-ai/dsh-*` 版本）作为当前被测目标宿主核对准入范围（与 `tsc` 编译层基于该单一本地版本验证类型兼容的口径一致）；跨版本预演（`--upstream` / `--types-root`）下目标版本超出当前 `engines.dsh` 区间时仅终端提示升级需同步调整 `engines.dsh`，不作阻断；
       - `package.json#dsh.client.inject` 字段格式合法性校验。因 DSH 前端加载器将 `package.json` 中 `dsh.client.inject` 视作提示性加载排序声明、运行时遇到缺项会跳过，目标版本或 registry 中未找到时仅在终端输出提示，不作阻断；
+      - `package.json#dsh.client.external` 声明合法性校验：核对字段必须为包名或包内子路径字符串数组（拒绝非字符串、空白项、本地路径与残缺 `@scope` 包名），且不得引用自身包名或 `<自身包名>/client`；
       - `package.json#dsh.bundle.patch` 字段格式与包内补丁文件存在性校验：核对字段必须为非空字符串或元素均为非空字符串的数组（相对路径不得越出插件包根目录），且指向的补丁文件在包内实际存在（不解析补丁文件内部的 YAML / `!!js` 语法，也不模拟宿主 profile 合并）。
    - 联网存在性探测（`verify --upstream` 显式触发）：
-      - 宿主注入模块存在性探测：向 npm 包仓库（npm registry）查询 `package.json#dsh.client.inject` 引用包是否存在——其中 `@deepseek-ai/dsh-*` 按目标宿主版本查询，其余外部包按根包名查询（带子路径的说明符均先提取根包名），本地相对/绝对路径输出提示并跳过 registry 探测。
+      - 宿主注入模块存在性探测：向 npm 包仓库（npm registry）查询 `package.json#dsh.client.inject` 引用包是否存在——其中 `@deepseek-ai/dsh-*` 按目标宿主版本查询，其余外部包按根包名查询（带子路径的说明符均先提取根包名），本地相对/绝对路径输出提示并跳过 registry 探测；
+      - 前端硬性外部模块存在性探测：对 `package.json#dsh.client.external` 中的 `@deepseek-ai/dsh-*` 条目提取根包名并按目标宿主版本查询 npm 包仓库（npm registry），目标版本不存在该包（`E404` / `ETARGET`）时直接判 `exit 1` 阻断；非 `@deepseek-ai/*` 条目（同仓插件或平台静态基座模块）跳过 registry 探测且不作阻断。
 
 **`tsc` 编译层检查机制（单独编译与参照基线核对）**
    直接基于插件自身的编译单元执行 `ts.Program` 单独编译，并补齐原生 `tsc` 的盲区（对应 [problem-scope.md §2.2.3](problem-scope.md#223-在插件仓直接跑原生-tsc无法覆盖的问题)）：
@@ -198,7 +200,7 @@ digraph ConclusionSpace {
    - 真实 `new Context()` 插件挂载与用户定义测试执行（DSH 耦合面测试库 `tests/seam/`）：在真实 Cordis `new Context()` 上协同插件仓已安装的官方测试包（如 `dsh-*-testkit`），为 `coupling.json` 的 `injectedServices` 与插件对象 `plugin.inject` 中尚未加载的其余依赖服务补齐测试 Mock 服务，挂载被测插件并运行用户定义测试（包括触发事件驱动插件回调、省略可选服务验证降级处理），同时校验每条用户定义测试至少执行过一次插件挂载或事件派发（拦截空函数 `() => {}` 假通过）。这项检查仅验证「标识关联 + 至少产生一次插件挂载或事件派发」，不校验目标隐含依赖所在的具体代码行是否被执行，也不强制用例必须接入真实上游服务（若用例完全基于手写 `stubs` 运行，仅能验证插件与手写 `stubs` 之间的内部自洽）；真实对象交互与业务断言质量由插件仓自身测试保证。浏览器端 UI 渲染（如 `@deepseek-ai/dsh-client-test-runtime` 与 React 组件测试）及无需挂载 Cordis 的独立纯函数，暂由插件仓自身的 DSH 与 React 测试直接覆盖。
 
 **未能完成验证（`exit 2`）的触发条件**
-   - 装配层执行联网探测（`verify --upstream` 探测 `package.json#dsh.client.inject` 模块存在性）时，宿主机无法启动 `npm` 子进程，或遇到 npm 包仓库（npm registry）网络超时及非 `E404` 故障；
+   - 装配层执行联网探测（`verify --upstream` 探测 `package.json#dsh.client.inject` / `dsh.client.external` 模块存在性）时，宿主机无法启动 `npm` 子进程，或遇到 npm 包仓库（npm registry）网络超时及非 `E404` 故障；
    - 单独编译或独立 `.d.ts` 检查发现源码存在语法错误；
    - `ts.Program` 编译或验证引擎运行期间触发未预期的工具内部异常。
 
@@ -206,7 +208,7 @@ digraph ConclusionSpace {
 
    上述 `exit 0 / 1 / 2` 三值退出码契约适用于 `dsh-seam` 自身 CLI 命令（`scan` / `verify` / `sync`）：
    - `不兼容 / 契约违约`（`exit 1`）：任一已执行层检出不兼容即阻断（`verify` 已完成源码编译但检出违约时，仍一并在终端输出下述按职责边界不作阻断的接触面披露，不因存在阻断报错而吞掉其余披露）：
-      - 装配层：`package.json` 中 `@deepseek-ai/dsh-*` 依赖声明版本冲突、`engines.dsh` 语法非法或离线准入失配、`package.json#dsh.client.inject` 字段格式非法、`package.json#dsh.bundle.patch` 字段格式非法/路径越界/补丁文件缺失，或 `verify --upstream` 目标版本缺失插件静态耦合面直接引用的 `@deepseek-ai/dsh-*` 子包；
+      - 装配层：`package.json` 中 `@deepseek-ai/dsh-*` 依赖声明版本冲突、`engines.dsh` 语法非法或离线准入失配、`package.json#dsh.client.inject` 字段格式非法、`package.json#dsh.client.external` 声明非法（格式错误或引用自身包名）或 `verify --upstream` 目标版本缺失所引用的 `@deepseek-ai/dsh-*` 根包、`package.json#dsh.bundle.patch` 字段格式非法/路径越界/补丁文件缺失，或 `verify --upstream` 目标版本缺失插件静态耦合面直接引用的 `@deepseek-ai/dsh-*` 子包；
       - `tsc` 编译层：单独编译出现类型错误（不含 `Context` 未声明属性）、参照基线标记为未受空值保护的直接读取字段在目标版本变为可空、参照基线中有上游声明锚定的本地 `declare module` 重声明成员在目标版本失去上游定义、包内独立 `.d.ts` 引用断裂或声明合并冲突，或 `coupling.json` 耦合面快照发生漂移；
       - Cordis 运行层：`scan --check --implicit` 检出未关联 `defineSeamTest` 的隐含依赖或已失效的测试条目。
    - `兼容`（`exit 0`）：当前模式承诺覆盖的闭合检查子集全部通过且具备非空正向证据（不担保子集之外的运行期或宿主启动风险），同时在终端披露静态层按职责边界不作阻断的接触面与提示：

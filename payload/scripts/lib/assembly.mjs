@@ -9,7 +9,8 @@
 //      - 离线模式以目标宿主版本（未装主包时取对齐后的 dsh-* 版本）比对，失配判 exit 1；
 //      - 跨版本预演（--upstream / --types-root）超出当前 engines.dsh 区间时仅给 ! 提示，不阻断。
 //   4. package.json#dsh.client.inject 字段格式校验（离线/跨版本非法均 exit 1）与按目标版本探测存在性（仅 --upstream；@deepseek-ai/dsh-* 按目标宿主版本查，其余外部包按根包名查，本地路径跳过，未找到仅给 ! 提示不阻断）。
-//   5. package.json#dsh.bundle.patch 字段格式（非空字符串或元素均为非空字符串的数组）、包内相对路径不越界与文件存在性校验（非法/缺失判 exit 1）。
+//   5. package.json#dsh.client.external 声明合法性校验（包名或包内子路径字符串数组且不得引用自身包，离线/跨版本非法均 exit 1）与按目标版本硬性探测 @deepseek-ai/dsh-* 存在性（仅 --upstream；按根包名+目标宿主版本查，缺失判 exit 1，网络故障判 exit 2，非 dsh-* 不查 registry 且不阻断）。
+//   6. package.json#dsh.bundle.patch 字段格式（非空字符串或元素均为非空字符串的数组）、包内相对路径不越界与文件存在性校验（非法/缺失判 exit 1）。
 
 import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
@@ -24,8 +25,8 @@ const SCOPE = '@deepseek-ai';
 const EXACT_VERSION_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
 /**
- * @typedef {{ category: 'lockstep' | 'engines' | 'client-inject' | 'bundle-patch', message: string }} AssemblyViolation
- * @typedef {{ violations: AssemblyViolation[], notices: string[], alignedVersion: string | null, checkedLockstep: number, checkedEngines: boolean, checkedClientInject: number, checkedBundlePatch: number }} AssemblyResult
+ * @typedef {{ category: 'lockstep' | 'engines' | 'client-inject' | 'client-external' | 'bundle-patch', message: string }} AssemblyViolation
+ * @typedef {{ violations: AssemblyViolation[], notices: string[], alignedVersion: string | null, checkedLockstep: number, checkedEngines: boolean, checkedClientInject: number, checkedClientExternal: number, checkedBundlePatch: number }} AssemblyResult
  */
 
 /**
@@ -382,9 +383,17 @@ function npmPackageNameOf(spec) {
   }
   const parts = spec.split('/');
   if (spec.startsWith('@')) {
-    return parts.length >= 2 && parts[1] ? `${parts[0]}/${parts[1]}` : null;
+    return parts[0].length > 1 && parts.length >= 2 && parts[1] ? `${parts[0]}/${parts[1]}` : null;
   }
   return parts[0] || null;
+}
+
+/**
+ * 剥离客户端模块说明符末尾的 `/client`（与 `@deepseek-ai/dsh-client-modules#stripClientSuffix` 对齐）。
+ * @param {string} spec
+ */
+function stripClientSuffix(spec) {
+  return spec.endsWith('/client') ? spec.slice(0, -7) : spec;
 }
 
 /**
@@ -465,6 +474,91 @@ export async function checkClientInject(manifest, probeRegistry, targetHostVersi
   }
 
   return { violations, notices, count: validEntries.length };
+}
+
+/**
+ * 校验 `package.json#dsh.client.external` 声明合法性（包名或包内子路径字符串数组且不得引用自身包，离线/跨版本非法均判 exit 1）；
+ * `--upstream` 模式下对 `@deepseek-ai/dsh-*` 条目按目标宿主版本 `<pkgName>@<targetHostVersion>` 探测存在性：
+ * - 目标版本不存在（E404/ETARGET）→ 判 exit 1（`dsh.client.external` 为硬性模块表请求，宿主组合阶段将拒绝加载）；
+ * - 网络超时或非 E404/ETARGET 故障 → 经 `npmView` 抛出 `UnverifiedError`（exit 2）；
+ * - 非 `@deepseek-ai/dsh-*` 条目（同仓插件或平台静态基座模块）跳过 registry 探测，不作阻断。
+ * @param {import('./package-json.mjs').Manifest} manifest
+ * @param {boolean} probeRegistry
+ * @param {string | null} [targetHostVersion]
+ * @returns {Promise<{ violations: AssemblyViolation[], notices: string[], count: number }>}
+ */
+export async function checkClientExternal(manifest, probeRegistry, targetHostVersion = null) {
+  const dsh = manifest.dsh;
+  if (!dsh || typeof dsh !== 'object' || Array.isArray(dsh)) {
+    return { violations: [], notices: [], count: 0 };
+  }
+  const client = /** @type {Record<string, unknown>} */ (dsh).client;
+  if (!client || typeof client !== 'object' || Array.isArray(client) || !Object.hasOwn(client, 'external')) {
+    return { violations: [], notices: [], count: 0 };
+  }
+  const rawExternal = /** @type {Record<string, unknown>} */ (client).external;
+  if (!Array.isArray(rawExternal)) {
+    return {
+      violations: [{ category: 'client-external', message: 'package.json#dsh.client.external 必须是字符串数组' }],
+      notices: [],
+      count: 1,
+    };
+  }
+
+  const selfName = typeof manifest.name === 'string' ? manifest.name.trim() : '';
+  /** @type {AssemblyViolation[]} */
+  const violations = [];
+  /** @type {{ entry: string, pkgName: string }[]} */
+  const validEntries = [];
+  for (let i = 0; i < rawExternal.length; i++) {
+    const item = rawExternal[i];
+    if (typeof item !== 'string' || item.trim() === '') {
+      violations.push({
+        category: 'client-external',
+        message: `package.json#dsh.client.external[${i}] 必须是非空字符串，实际为 ${JSON.stringify(item)}`,
+      });
+      continue;
+    }
+    const entry = item.trim();
+    const pkgName = npmPackageNameOf(entry);
+    if (pkgName === null) {
+      violations.push({
+        category: 'client-external',
+        message: `package.json#dsh.client.external[${i}] 必须是包名或包内子路径（不支持本地路径或残缺的 @scope 包名）：${JSON.stringify(entry)}`,
+      });
+      continue;
+    }
+    if (selfName !== '' && (entry === selfName || stripClientSuffix(entry) === selfName)) {
+      violations.push({
+        category: 'client-external',
+        message: `package.json#dsh.client.external[${i}] 不能引用自身包：${entry}`,
+      });
+      continue;
+    }
+    validEntries.push({ entry, pkgName });
+  }
+
+  if (violations.length > 0 || !probeRegistry || targetHostVersion === null) {
+    return { violations, notices: [], count: rawExternal.length };
+  }
+
+  /** @type {Set<string>} */
+  const checkedSpecs = new Set();
+  for (const { entry, pkgName } of validEntries) {
+    if (!isDshPackage(pkgName)) continue;
+    const querySpec = `${pkgName}@${targetHostVersion}`;
+    if (checkedSpecs.has(querySpec)) continue;
+    checkedSpecs.add(querySpec);
+    const res = await npmView(querySpec, ['name']);
+    if (!res.found) {
+      violations.push({
+        category: 'client-external',
+        message: `package.json#dsh.client.external 引用的 ${entry} 在目标版本 ${targetHostVersion} 中未找到（${querySpec}；宿主前端组合阶段将拒绝加载）`,
+      });
+    }
+  }
+
+  return { violations, notices: [], count: validEntries.length };
 }
 
 /** @param {string} child @param {string} parent */
@@ -594,15 +688,17 @@ export async function runAssemblyChecks(opts) {
     hasLockstepViolation: lockstep.violations.length > 0,
   });
   const clientInject = await checkClientInject(manifest, env.mode === 'upstream', env.hostVersion);
+  const clientExternal = await checkClientExternal(manifest, env.mode === 'upstream', env.hostVersion);
   const bundlePatch = checkBundlePatch(root, manifest);
 
   return {
-    violations: [...lockstep.violations, ...engines.violations, ...clientInject.violations, ...bundlePatch.violations],
-    notices: [...lockstep.notices, ...engines.notices, ...clientInject.notices, ...bundlePatch.notices],
+    violations: [...lockstep.violations, ...engines.violations, ...clientInject.violations, ...clientExternal.violations, ...bundlePatch.violations],
+    notices: [...lockstep.notices, ...engines.notices, ...clientInject.notices, ...clientExternal.notices, ...bundlePatch.notices],
     alignedVersion: targetHostVersion,
     checkedLockstep: lockstep.count,
     checkedEngines: engines.checked,
     checkedClientInject: clientInject.count,
+    checkedClientExternal: clientExternal.count,
     checkedBundlePatch: bundlePatch.count,
   };
 }

@@ -53,6 +53,8 @@ function assemblyTag(category) {
       return '装配层/engines.dsh';
     case 'client-inject':
       return '装配层/client.inject';
+    case 'client-external':
+      return '装配层/client.external';
     case 'bundle-patch':
       return '装配层/bundle.patch';
   }
@@ -97,10 +99,11 @@ function mergedUndeclaredContextProps(snap, runtimeDisclosed) {
  * @param {import('../package-json.mjs').Manifest} manifest
  */
 function printNonBlockingNotices(snap, scan, runtimeDisclosed, localOnlyAugmentations, manifest) {
-  const { clientInject, bundlePatch } = manifestAdvisory(manifest);
-  if (clientInject.length > 0 || bundlePatch !== undefined) {
+  const { clientInject, clientExternal, bundlePatch } = manifestAdvisory(manifest);
+  if (clientInject.length > 0 || clientExternal.length > 0 || bundlePatch !== undefined) {
     log.notice('manifest 声明面（运行期耦合，静态类型契约不覆盖）：');
     if (clientInject.length > 0) log.detail(`dsh.client.inject: ${clientInject.join(', ')}`, 1);
+    if (clientExternal.length > 0) log.detail(`dsh.client.external: ${clientExternal.join(', ')}`, 1);
     if (bundlePatch !== undefined) {
       log.detail(`dsh.bundle.patch: ${typeof bundlePatch === 'string' ? bundlePatch : JSON.stringify(bundlePatch)}`, 1);
     }
@@ -324,6 +327,7 @@ export async function runVerifyOnTarget(target, opts) {
       if (assembly.checkedLockstep > 0) assemblyParts.push(`lockstep ${assembly.alignedVersion ?? 'aligned'}`);
       if (assembly.checkedEngines) assemblyParts.push('engines.dsh');
       if (assembly.checkedClientInject > 0) assemblyParts.push(`client.inject(${assembly.checkedClientInject})`);
+      if (assembly.checkedClientExternal > 0) assemblyParts.push(`client.external(${assembly.checkedClientExternal})`);
       if (assembly.checkedBundlePatch > 0) assemblyParts.push(`bundle.patch(${assembly.checkedBundlePatch})`);
       if (assemblyParts.length > 0) {
         log.ok(`装配层检查通过（${assemblyParts.join('、')}）`);

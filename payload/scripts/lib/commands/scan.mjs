@@ -69,11 +69,14 @@ function formatTsconfigLabel(activeTsconfigs) {
  * @param {import('../package-json.mjs').Manifest} manifest
  */
 function printManifestAdvisory(manifest) {
-  const { clientInject, bundlePatch } = manifestAdvisory(manifest);
-  if (clientInject.length === 0 && bundlePatch === undefined) return;
+  const { clientInject, clientExternal, bundlePatch } = manifestAdvisory(manifest);
+  if (clientInject.length === 0 && clientExternal.length === 0 && bundlePatch === undefined) return;
   log.notice('manifest 声明面（运行期耦合，静态类型契约不覆盖）：');
   if (clientInject.length > 0) {
     log.detail(`dsh.client.inject: ${clientInject.join(', ')}`, 1);
+  }
+  if (clientExternal.length > 0) {
+    log.detail(`dsh.client.external: ${clientExternal.join(', ')}`, 1);
   }
   if (bundlePatch !== undefined) {
     log.detail(`dsh.bundle.patch: ${typeof bundlePatch === 'string' ? bundlePatch : JSON.stringify(bundlePatch)}`, 1);

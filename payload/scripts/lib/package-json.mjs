@@ -81,7 +81,7 @@ export function isPluginManifest(manifest) {
 /**
  * 提取 package.json 中的运行时 manifest 扩展提示信息（不写入 coupling.json，仅用于 scan 提示）。
  * @param {Manifest} manifest
- * @returns {{ clientInject: string[], bundlePatch: unknown }}
+ * @returns {{ clientInject: string[], clientExternal: string[], bundlePatch: unknown }}
  */
 export function manifestAdvisory(manifest) {
   const dsh = manifest.dsh && typeof manifest.dsh === 'object' && !Array.isArray(manifest.dsh)
@@ -94,11 +94,15 @@ export function manifestAdvisory(manifest) {
   const clientInject = Array.isArray(rawInject)
     ? [...new Set(rawInject.filter((x) => typeof x === 'string' && x.trim() !== '').map((x) => x.trim()))].sort()
     : [];
+  const rawExternal = client?.external;
+  const clientExternal = Array.isArray(rawExternal)
+    ? [...new Set(rawExternal.filter((x) => typeof x === 'string' && x.trim() !== '').map((x) => x.trim()))].sort()
+    : [];
   const bundle = dsh?.bundle && typeof dsh.bundle === 'object' && !Array.isArray(dsh.bundle)
     ? /** @type {Record<string, unknown>} */ (dsh.bundle)
     : null;
   const bundlePatch = bundle && Object.hasOwn(bundle, 'patch') ? bundle.patch : undefined;
-  return { clientInject, bundlePatch };
+  return { clientInject, clientExternal, bundlePatch };
 }
 
 /** @param {Manifest} manifest */
