@@ -88,8 +88,9 @@ interface HistoryCase {
   dshTo: string
 
   // 期望结论（默认 "detected"）：
-  //   "detected" = 存在真实兼容破坏（升级宿主后出现新增报错，且适配提交后全部消除）
-  //   "routine"  = 无破坏的例行升级（升级宿主后不出现任何新增报错）
+  //   "detected" = 宿主升级对旧代码耦合面引入了真实破坏（旧代码在 dshTo 下相对 dshFrom 出现新增报错，且在 to 提交上全部消除）
+  //   "routine"  = 宿主升级未破坏旧代码耦合面（旧代码在 dshTo 下相对 dshFrom 无新增报错，存量报错不变；
+  //                只看耦合面是否有新增破坏，与提交标题或版本跨度无关，例如仅适配新特性、改文案或更新依赖声明的提交也属于此类）
   expect?: 'detected' | 'routine'
 
   // 按错误特征精确锁定升级引入的新增报错分布（仅 "detected" 可用，非空数组）：

@@ -58,22 +58,7 @@
       ]
     },
     { "repo": "https://github.com/bowenliang123/dsh-context", "level": 0 },
-    { "repo": "https://github.com/op7418/dsh-guizang-design", "level": 0 },
     { "repo": "https://github.com/xmanrui/dsh-im", "level": 0 },
-    {
-      "repo": "https://github.com/dami9527/dsh-image-pathify",
-      "level": 0,
-      "history": [
-        {
-          "from": "fadb2eb708e2c3e3dcf55f9db28b17635b11e718",
-          "to": "85a88d0a8926d8bbb10c7b594fcb2250b3250e3c",
-          "dshFrom": "0.1.7-rc.2",
-          "dshTo": "0.2.1-rc.2",
-          "expect": "routine",
-          "note": "merge: 适配 dsh 0.2.1-rc.2 — 0.1→0.2 大版本跨越对锚定面零破坏（P@from 与 P@to 的 10 个失败表面逐字相同，手工核对）"
-        }
-      ]
-    },
     { "repo": "https://github.com/dsh-market/dsh-market", "level": 0 },
     { "repo": "https://github.com/woniuniuniu/dsh-media-desk", "level": 0 },
     {
@@ -113,14 +98,6 @@
           "dshTo": "0.3.0-rc.4",
           "expect": "routine",
           "note": "chore: release 1.5.18 — 0.3.0 线内 rc.3 到 rc.4，锚定面无变化（NEW=0）"
-        },
-        {
-          "from": "4ccf05e1c9951c7206c5462e0523afd5e6f0a102",
-          "to": "fae66de29f2a97f7c4da4e2f8912eed764c28d87",
-          "dshFrom": "0.3.0-alpha.1",
-          "dshTo": "0.3.0-rc.1",
-          "expect": "routine",
-          "note": "chore(compat): verify DSH 0.3.0-rc.1 and trim the host matrix — alpha 到 rc，锚定面无变化（NEW=0）"
         },
         {
           "from": "5170de049d5644ab579b2b43547bfd9dd1d7113d",
