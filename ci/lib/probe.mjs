@@ -1,6 +1,5 @@
-#!/usr/bin/env node
 /**
- * probe-loop.mjs — 按接入级别探测单个插件仓（真实 DSH 插件仓回归 dsh-seam 工具链）。
+ * lib/probe.mjs — 按接入级别探测单个插件仓（共享库模块，供 runner 引入）。
  *
  * 两个入口共用同一实现（单一事实源，断言语义不漂移）：
  *   - 本地：dsh-plugins/probe-dsh-seam.mjs（薄包装，readdir 发现本地克隆，永不进 Git）
@@ -24,8 +23,8 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { basename, join, relative, resolve, dirname } from 'node:path'
-import { expandWorkspaces, workspacePatterns } from '../payload/scripts/lib/locate.mjs'
-import { isPluginManifest, readManifest, upstreamDependencies } from '../payload/scripts/lib/package-json.mjs'
+import { expandWorkspaces, workspacePatterns } from '../../payload/scripts/lib/locate.mjs'
+import { isPluginManifest, readManifest, upstreamDependencies } from '../../payload/scripts/lib/package-json.mjs'
 
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/
 const PROVENANCE = /^(?:\d+\.\d+\.\d+(?:[-+].+)?|ref:[0-9a-f]{7,40}|unknown)$/

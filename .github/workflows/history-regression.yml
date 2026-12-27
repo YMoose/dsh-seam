@@ -17,7 +17,7 @@ on:
       - 'payload/**'
       - 'ci/plugins.json'
       - 'ci/probe-history.mjs'
-      - 'ci/probe-loop.mjs'
+      - 'ci/lib/probe.mjs'
       - '.github/workflows/history-regression.yml'
   pull_request:
     paths:
@@ -27,7 +27,7 @@ on:
       - 'payload/**'
       - 'ci/plugins.json'
       - 'ci/probe-history.mjs'
-      - 'ci/probe-loop.mjs'
+      - 'ci/lib/probe.mjs'
       - '.github/workflows/history-regression.yml'
   workflow_dispatch:
     inputs:

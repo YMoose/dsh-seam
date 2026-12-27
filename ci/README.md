@@ -1,74 +1,147 @@
-# ci/ — 真实插件语料回归
+# dsh-seam 测试
 
-对 `ci/plugins.json` 列出的真实第三方 DSH 插件仓做工具链回归：clone → 按锁文件安装依赖（一律 `--ignore-scripts`，第三方 install 脚本禁止执行）→ 逐仓跑六步探测闭环。
+## 1. 测试思路
 
-## 文件
+### 1.1. 回归测试
 
-| 文件 | 职责 |
-| --- | --- |
-| `plugins.json` | 语料列表。条目为 `{ repo, level, history? }`（字符串条目兼容、默认 level 0）；clone 失败视为列表失效、CI 判红，需要及时修剪 |
-| `probe-loop.mjs` | 按级别探测（单一事实源，本地与 CI 共用）：L0 六步闭环 / L1 接入者只读断言 / L2 测试套件同步仓完整性门禁 |
-| `probe-corpus.mjs` | 语料 runner：clone → install → 探测 → 汇总报告（`--report` 写文件供 artifact 上传） |
-| `probe-history.mjs` | 历史适配回放（`--check`）：用插件仓版本迭代提交当 ground truth，断言工具的检测能力；`--discover`（离线填表）：在本地克隆上自动发现适配提交对并跑三点矩阵 |
+#### 1.1.1. 自身测试
 
-## 历史适配回放（history 数组）
+`platform-test.yml`
 
-`plugins.json` 条目可带 `history` 数组，每项是**一个真实适配事件**的四字段断言
-（英文键，另加可选 `expect` 与 `note`）：
+#### 1.1.2. 真实项目历史回归 
 
-```json
-{ "repo": "https://github.com/…/dsh-foo", "level": 0,
-  "history": [
-    { "from": "<适配前 commit 全哈希>", "to": "<适配后 commit 全哈希>",
-      "dshFrom": "0.1.7-rc.2", "dshTo": "0.2.1-rc.2",
-      "expect": "detected", "note": "上游删 X 契约，被迫改用宿主 Y" }
-  ] }
+`history-regression.yml`
+
+以真实插件仓历史上固定的「适配宿主新版本」提交与对应宿主版本号为输入，检验工具能否稳定识别真实升级中的兼容破坏。每条用例会为提交前代码与提交后代码分别创建独立工作树并安装依赖，各自执行 `verify --upstream`：
+
+1. 提交前代码 + 旧宿主版本：记录该仓库原本就存在的报错（对照基线，排除仓库存量问题）。
+2. 提交前代码 + 新宿主版本：对比第 1 步，多出来的报错即为本次宿主升级引入的新破坏。
+3. 提交后代码 + 新宿主版本：核对第 2 步多出来的报错在作者适配后是否全部消失。
+
+对于存在真实破坏的升级，要求第 2 步检出新增报错且第 3 步全部消除
+对于无破坏的例行升级，要求第 2 步与第 1 步相比不出现任何新增报错。
+若历史提交缺失、目标宿主版本从 npm 包仓库下架或依赖安装失败导致无法完成三次验证，直接判失败以便及时修剪失效用例。
+
+### 1.2. 定时巡检
+
+`corpus-probe.yml`
+
+以清单中全部真实插件仓不断更新的最新提交（`HEAD`）为输入，检验项目面对真实外部生态时不崩溃、各接入模式裁决一致。
+由于输入随外部仓库持续浮动，该测试与固定输入的回归测试分离，避免外部改动干扰对工具自身改动的判断。
+第三方插件仓通常未接入 `dsh-seam`，默认以零配置模式执行。
+
+1. 零配置 `verify` 留存基线
+2. 首次 `scan --write` 写入 `coupling.json` 耦合面快照并核对版本溯源元数据
+3. 再次 `scan --write` 确认幂等且字节不变
+4. `scan --check` 通过
+5. 读取快照再次 `verify` 并核对裁决与零配置基线一致
+6. 最后删除新建快照将工作区复原
+
+若清单中收录了已接入其他模式的插件仓库，则改为只读校验仓内已提交的快照、同步文件与 `scan --check`（测试套件模式追加 `--implicit`），不改动仓内文件。
+第三方仓库自身的兼容性违约（`exit 1`）与依赖安装失败只作生态观测记录。只有工具链断言失败、工作区未复原、`verify` 返回未能完成验证（`exit 2`）或子进程被中止，以及仓库无法克隆时才判失败。
+
+## 2. 相关文件
+
+- `plugins.json`：真实插件仓库清单与历史回归用例配置列表。
+- `lib/`：测试脚本共享模块。
+- `probe-corpus.mjs`：定时巡检入口，批量拉取清单中的插件仓库并执行最新提交探测。
+- `probe-history.mjs`：历史回归入口，负责历史适配提交的回归验证与本地候选发现。
+
+### 2.1. `plugins.json`
+
+`plugins.json` 是定时巡检与历史回归共用的配置文件，具体示例直接见同目录下的 `plugins.json`，结构定义如下：
+
+```ts
+interface PluginsFile {
+  // 真实插件仓库列表（也兼容直接写仓库 URL 字符串，等价于 { repo, level: 0 }）
+  plugins: Array<PluginEntry | string>
+}
+
+interface PluginEntry {
+  // 插件仓库的 Git 克隆地址
+  repo: string
+
+  // 接入 dsh-seam 的级别（对应主文档三种使用模式，声明与仓内实际状态不符直接判失败）：
+  //   0 = 零配置模式
+  //   1 = 单文件契约模式
+  //   2 = 测试套件模式
+  level?: 0 | 1 | 2
+
+  // 显式覆盖是否以 --recursive 多包模式扫描，默认自动判断（存在非根插件子包即多包）。
+  // 当根目录本身是发布的插件、同时 pnpm-workspace.yaml 含内部子包（如 dsh-TUI）时设 false
+  recursive?: boolean
+
+  // 单包模式下显式指定多份 tsconfig 路径（非空数组，用于未挂入 references 的独立配置），与 recursive: true 互斥
+  tsconfigs?: string[]
+
+  // 历史回归用例列表，未配置则仅参与定时巡检
+  history?: HistoryCase[]
+}
+
+interface HistoryCase {
+  // 适配前 / 适配后的完整 Git commit 哈希，分别对应回放的两份工作树
+  from: string
+  to: string
+
+  // 升级前 / 升级后的目标 DSH 宿主版本号，传给 verify --upstream
+  dshFrom: string
+  dshTo: string
+
+  // 期望结论（默认 "detected"）：
+  //   "detected" = 存在真实兼容破坏（升级宿主后出现新增报错，且适配提交后全部消除）
+  //   "routine"  = 无破坏的例行升级（升级宿主后不出现任何新增报错）
+  expect?: 'detected' | 'routine'
+
+  // 按错误特征精确锁定升级引入的新增报错分布（仅 "detected" 可用，非空数组）：
+  //   match 为非空子串（如 TS 错误码或下架包名）且组内互不重复，count 为正整数；
+  //   要求每条新增报错恰好归属一项且各组条数严格一致（无未列出的多余报错、无多规则重叠命中）
+  expectErrors?: Array<{ match: string; count: number }>
+
+  // 人工可读备注：记录对应 PR / 提交背景、实际破坏点与适配方式
+  note?: string
+}
 ```
 
-- **三点矩阵**：P=适配前提交，C=适配后提交，F(code,V)=该代码对版本 V 的失败
-  表面集合。`NEW = F(P,dshTo) − F(P,dshFrom)`（工具检测到的升级新增破坏），
-  `FIXED = NEW ∩ F(C,dshTo)`（其中适配后仍未修复的）。存量红脸天然被差集排除。
-- **`expect: "detected"`**：断言 NEW≠∅ ∧ FIXED=∅——工具预言了作者真实遇到的
-  破坏且作者的适配确实修好（战果）；**`expect: "routine"`**：断言 NEW=∅——
-  例行升级未破坏锚定面，工具正确判兼容（未来若突然报 NEW≠∅ 即误报回归）。
-  两类都是对工具行为的回归锚，偏离判红。
-- **腐烂判红**：commit 哈希找不到（上游 rebase/force-push）或版本从 npm 包仓库
-  （npm registry）下架导致装配失败，与「列表失效」同语义——需要及时修剪。
-- 入库战例先用 `--discover` 离线验证（只把跑过的对填进 JSON）：
+### 2.2. `probe-corpus.mjs`
 
 ```sh
-node ci/probe-history.mjs --discover --only dsh-image-pathify   # 本地克隆填表
-node ci/probe-history.mjs --check --only dsh-image-pathify      # 单仓断言
-node ci/probe-history.mjs --check --report history-report.txt   # CI 全量（全量 clone）
+node ci/probe-corpus.mjs                                 # 全量巡检（逐仓浅克隆并安装依赖）
+node ci/probe-corpus.mjs --only dsh-ops,dsh-TUI          # 定向跑指定仓库
+node ci/probe-corpus.mjs --report corpus-report.txt      # 额外将汇总报告写入文件
 ```
 
-CI（`real-plugin-probe` workflow 的 `history` job）与语料探测并行运行；需要全量
-clone（探测 job 的 `--depth 1` 拿不到历史提交）。
+常用参数：
 
-## 级别语义（与工具链 Level 0/1/2 同构）
+- `--only <name1,name2>`：按仓库名（逗号分隔）定向筛选，未命中任何仓库直接报 `exit 2`。
+- `--list <file>`：指定插件清单路径，默认 `ci/plugins.json`。
+- `--workspace <dir>`：指定克隆工作目录，默认使用系统临时目录。
+- `--report <file>`：将汇总报告同步写入指定文件（供 CI 上传产物）。
 
-| level | 含义 | 断言 |
-| --- | --- | --- |
-| 0 | 零接入第三方仓 | 六步闭环：补戳元数据齐全 → 幂等 → 漂移门禁 → 戳记前后 verify 基线一致 → 复原零残留 |
-| 1 | 已提交 `coupling.json` | 契约在案 + 戳记齐全 + `scan --check` 只读门禁绿（不写不复原）；verify 结果为观测 |
-| 2 | 测试套件同步仓 | L1 全部 + `scan --check --implicit` 隐含依赖门禁绿 + `scripts/dsh-seam.mjs` 与 `tests/seam/index.mjs` 同步文件在案 |
+### 2.3. `probe-history.mjs`
 
-声明级别与实际状态不符（如声明 L≥1 却无提交契约）计为 failure——配置诚实性检查。
+```sh
+node ci/probe-history.mjs --check                                            # 全量历史回归（完整克隆）
+node ci/probe-history.mjs --check --only dsh-TUI                             # 单仓历史回归
+node ci/probe-history.mjs --check --workspace ../dsh-plugins --only dsh-TUI  # 复用本地克隆加速回放
+node ci/probe-history.mjs --discover --only dsh-TUI                          # 扫描 ../dsh-plugins/ 发现候选提交
+```
 
-## 运行
+常用参数：
 
-- GitHub Actions：`real-plugin-probe` workflow——每日定时（UTC 19:30 / 北京时间 03:30）+ 手动触发；报告上传 artifact
-- 本地全量：`node ci/probe-corpus.mjs`（需网络；逐仓 clone + install，约 10–20 分钟）
-- 本地小范围干跑：`node ci/probe-corpus.mjs --only agentero-dsh-plugin,dsh-ops`
-- 本地对常驻克隆秒级回归：`node <dsh-plugins>/probe-dsh-seam.mjs`（本地薄包装，不进 Git）
+- `--check`（默认模式）：按清单中的 `history` 用例执行回放并校验断言；支持 `--only`、`--list`、`--workspace`、`--report`（含义同 `probe-corpus.mjs`，其中 `--workspace` 下已存在同名仓库时会直接复用而非重新克隆）。
+- `--discover`：遍历 `../dsh-plugins/` 中的本地克隆，自动筛选锁文件中 DSH 版本发生变化的提交并试跑，输出可填入 `plugins.json` 的候选 JSON；支持 `--only`、`--list` 与 `--max <N>`（最多回溯的提交数，默认 `400`）。
 
-> 定时跑的价值：第三方插件仓每天都在变（升级依赖、改源码、push 新仓），每日一轮能在
-> 我们发布前发现工具链对真实生态的回归，也能积累生态观测数据（如 pin `typescript@^7`）。
-> 注意 GitHub 会在仓库 60 天无活动后自动停用定时 workflow——快速迭代期不会遇到。
+## 3. 测试运行
 
-> **工具链依赖自愈**：runner 启动时若 dsh-seam 自身缺 `node_modules/typescript`，会自动 `npm ci`。这不是可选项——插件生态里已有 pin `typescript@^7`（Go 原生重写，无经典 Compiler API）与不含 typescript 的仓，payload 脚本一旦回退到插件仓的版本就会崩（首轮 CI 的真实教训）。
+### 3.1. GitHub Actions
 
-## 失败语义（区分语料探测与历史回放）
+三个 workflow 均支持手动触发（`workflow_dispatch`）；`history-regression.yml` 与 `corpus-probe.yml` 支持可选输入 `only`（逗号分隔仓名，留空跑全量），按仓拆成 `matrix` 并行执行，最后由 `summary` 汇总写入 Step Summary 并上传合并报告产物：
 
-- **语料探测（`probe-corpus.mjs`）**：第三方仓的兼容性违约（`verify` 返回 `exit 1`）与依赖安装失败记为**观测记录**，不直接令 CI 判红；只有 `dsh-seam` 自身断言（`schemaVersion`/`generator`/`generatedAt` 齐全、幂等字节不变、漂移/隐含依赖门禁绿、戳记前后 `verify` 基线一致、工作区零残留复原、`verify` 报 `exit 2` 前置失守）或语料列表失效（clone 失败）才判红。
-- **历史回放（`probe-history.mjs`）**：依赖安装失败、commit 丢失或目标版本装配失败视为历史战例腐烂，直接判红以便及时修剪。
+- `platform-test.yml`：`push` 或手动触发，在 Linux 与 Windows 上运行 `npm run check`。
+- `history-regression.yml`：修改核心代码（`cli.mjs`、`payload/**`、`package*.json`）或历史回归配置/脚本（`ci/plugins.json`、`ci/probe-history.mjs`、`ci/lib/probe.mjs`）的 `push` / `pull_request` 自动触发，或手动触发。
+- `corpus-probe.yml`：每日定时（UTC 19:30 / 北京时间 03:30）自动触发，或手动触发。
+
+### 3.2. 本地运行
+
+- 自身测试：运行 `npm run check`（离线执行类型检查、全部机制单测与 `ci/` 脚本语法检查）。
+- 真实项目巡检与历史回归：直接运行第 2.2、2.3 节的 `probe-corpus.mjs` 与 `probe-history.mjs` 命令（需联网；脚本启动时若本仓缺少 `node_modules/typescript` 会自动 `npm ci`）。

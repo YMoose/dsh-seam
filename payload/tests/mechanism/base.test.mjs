@@ -3,12 +3,12 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import test from 'node:test';
 import { parseArgs } from '../../scripts/lib/args.mjs';
 import { SCHEMA_VERSION, checkSchemaVersion, validateSnapshot } from '../../scripts/lib/coupling.mjs';
 import { UnverifiedError, UsageError, worstExitCode } from '../../scripts/lib/errors.mjs';
-import { locatePlugin, locateWorkspacePlugins, parsePnpmWorkspacePackages } from '../../scripts/lib/locate.mjs';
+import { locatePlugin, locateWorkspacePlugins, parsePnpmWorkspacePackages, toPosix } from '../../scripts/lib/locate.mjs';
 import { isPluginManifest } from '../../scripts/lib/package-json.mjs';
 import { compareVersions, isValidRange, parseVersion, satisfies } from '../../scripts/lib/semver.mjs';
 import { TOOL_VERSION } from '../../scripts/lib/version.mjs';
@@ -139,6 +139,38 @@ test('isPluginManifest 与 locate 识别插件包、monorepo 引导提示与 wor
     ['packages/*', '!packages/ignored'],
   );
   assert.throws(() => parsePnpmWorkspacePackages('packages:\n-\n', 'x'), UnverifiedError);
+
+  // 复杂 workspace 展开：** / 中间通配 / !排除 / 流式 YAML / 去重
+  const complexMono = join(dir, 'complex-mono');
+  mkdirSync(complexMono, { recursive: true });
+  writeFileSync(
+    join(complexMono, 'package.json'),
+    JSON.stringify({ name: 'complex-mono', private: true, workspaces: ['packages/**', 'apps/*/plugin'] }, null, 2),
+  );
+  writeFileSync(
+    join(complexMono, 'pnpm-workspace.yaml'),
+    'packages: ["packages/**", "!packages/ignored-plugin", "./packages/nested/p-alpha"]\n',
+  );
+  const mkPkg = (/** @type {string} */ rel, /** @type {Record<string, unknown>} */ pkg) => {
+    const pkgDir = join(complexMono, ...rel.split('/'));
+    mkdirSync(pkgDir, { recursive: true });
+    writeFileSync(join(pkgDir, 'package.json'), JSON.stringify(pkg, null, 2));
+  };
+  mkPkg('packages/nested/p-alpha', { name: 'p-alpha', devDependencies: { '@deepseek-ai/dsh-session': '0.2.2-rc.5' } });
+  mkPkg('packages/p-manifest', { name: 'p-manifest', dsh: { client: { inject: ['@deepseek-ai/dsh-client-ui-layout'] } } });
+  mkPkg('apps/web/plugin', { name: 'p-web', engines: { dsh: '>=0.2.0' } });
+  mkPkg('packages/shared-util', { name: 'shared-util', version: '1.0.0' });
+  mkPkg('packages/ignored-plugin', { name: 'p-ignored', dsh: {} });
+
+  const complexWs = locateWorkspacePlugins(complexMono);
+  assert.deepEqual(
+    complexWs.plugins.map((p) => toPosix(relative(complexMono, p.root))),
+    ['apps/web/plugin', 'packages/nested/p-alpha', 'packages/p-manifest'],
+  );
+  assert.deepEqual(
+    complexWs.skipped.map((s) => toPosix(relative(complexMono, s))),
+    ['packages/shared-util'],
+  );
 });
 
 test('coupling v2 白名单与 schemaVersion 校验（旧版拒绝校验但允许 --write 迁移，新版对称拒绝）', () => {

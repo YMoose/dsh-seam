@@ -1,5 +1,4 @@
 {
-  "note": "真实插件语料回归列表（ci/probe-corpus.mjs 逐仓 clone → 安装(--ignore-scripts) → 按级别探测）。level 与工具链接入级别同构：0=零接入第三方仓（六步闭环：补戳→幂等→门禁→基线一致→复原）；1=已提交 coupling.json（戳记断言+只读漂移门禁，verify 为观测）；2=测试套件同步仓（L1 全部 + scan --check --implicit 隐含依赖门禁 + scripts/dsh-seam.mjs 与 tests/seam/index.mjs 同步文件在案）。声明级别与实际状态不符计为 failure。语料探测中第三方仓的 verify exit 1 与安装失败记为观测记录；历史回放（probe-history.mjs）中安装失败计为战例腐烂判红。",
   "plugins": [
     { "repo": "https://github.com/poco-ai/agentero-dsh-plugin", "level": 0 },
     { "repo": "https://github.com/ranxianglei/billion-context", "level": 0 },
@@ -13,8 +12,9 @@
           "dshFrom": "0.2.3-alpha.4",
           "dshTo": "0.3.0-rc.1",
           "expect": "detected",
-          "expectNew": 1,
-          "expectMatch": ["TS2554"],
+          "expectErrors": [
+            { "match": "TS2554", "count": 1 }
+          ],
           "note": "Merge pull request #1387 from omdsh-dev/dev — 0.2.3-alpha.4 到 0.3.0-rc.1 新增 1 处单独编译违约 TS2554（tests/helpers/session-fixture.ts，调用少 1 个实参），适配后消失（NEW=1 FIXED=0）"
         }
       ]
@@ -38,8 +38,9 @@
           "dshFrom": "0.2.2-rc.5",
           "dshTo": "0.3.0-rc.1",
           "expect": "detected",
-          "expectNew": 1,
-          "expectMatch": ["@deepseek-ai/dsh-client-ui-settings-plugins"],
+          "expectErrors": [
+            { "match": "@deepseek-ai/dsh-client-ui-settings-plugins", "count": 1 }
+          ],
           "note": "Merge pull request #51 — 0.2.2-rc.5 到 0.3.0-rc.1 下架 client 子包 @deepseek-ai/dsh-client-ui-settings-plugins（需经 tsconfig.client.json 扫描），适配后改用新设置 API（NEW=1 FIXED=0）"
         },
         {
@@ -48,8 +49,10 @@
           "dshFrom": "0.1.7-rc.1",
           "dshTo": "0.2.2-rc.2",
           "expect": "detected",
-          "expectNew": 2,
-          "expectMatch": ["TS2322", "TS2739"],
+          "expectErrors": [
+            { "match": "TS2322", "count": 1 },
+            { "match": "TS2739", "count": 1 }
+          ],
           "note": "feat: upgrade to dsh 0.2.2-rc.2 — 0.1→0.2 新增 2 处单独编译违约（LlmModelBadge.text 改 LocalizedText 触发 TS2322，ResolvedPiAiProviderProfile 新增必填字段触发 TS2739），适配后全部消除（NEW=2 FIXED=0）"
         }
       ]
@@ -83,8 +86,9 @@
           "dshFrom": "0.2.3-alpha.2",
           "dshTo": "0.3.0-rc.2",
           "expect": "detected",
-          "expectNew": 1,
-          "expectMatch": ["@deepseek-ai/dsh-tool-executor-ptc"],
+          "expectErrors": [
+            { "match": "@deepseek-ai/dsh-tool-executor-ptc", "count": 1 }
+          ],
           "note": "Merge pull request #1185 from T-Auto/release/rc.1 — 目标版本 0.3.0-rc.2 不含静态耦合面引用的子包 @deepseek-ai/dsh-tool-executor-ptc（装配层/上游缺包），适配后不再引用（NEW=1 FIXED=0）"
         }
       ]
@@ -139,8 +143,12 @@
           "dshFrom": "0.2.2-rc.5",
           "dshTo": "0.3.0-alpha.1",
           "expect": "detected",
-          "expectNew": 4,
-          "expectMatch": ["TS2345", "TS2353", "TS2693", "TS2741"],
+          "expectErrors": [
+            { "match": "TS2345", "count": 1 },
+            { "match": "TS2353", "count": 1 },
+            { "match": "TS2693", "count": 1 },
+            { "match": "TS2741", "count": 1 }
+          ],
           "note": "feat: upgrade to dsh 0.3.0-alpha.1 — 根为已发布插件且含 vendor workspace 子包需 recursive=false；0.2→0.3 新增 4 处单独编译违约（PromptAssembly 缺 systemUpdates TS2345、ProfileContext 去 overlays TS2353、Session 仅导出类型 TS2693、ResolvedPiAiProviderProfile 缺 requestImageBudgetCount TS2741），适配后全部消除（NEW=4 FIXED=0）"
         },
         {
@@ -164,8 +172,12 @@
           "dshFrom": "0.2.3-alpha.4",
           "dshTo": "0.3.0-alpha.1",
           "expect": "detected",
-          "expectNew": 40,
-          "note": "fix: support Harness 0.3 execution hosts — 0.2→0.3 多包 workspace 编译层真实破坏（DefineToolOptions/ToolDefinition 移除 environment 改用 host 等 40 处，NEW=40 FIXED=0）"
+          "expectErrors": [
+            { "match": "TS2353", "count": 36 },
+            { "match": "TS2339", "count": 2 },
+            { "match": "TS2614", "count": 2 }
+          ],
+          "note": "fix: support Harness 0.3 execution hosts — 0.2→0.3 多包 workspace 编译层真实破坏（DefineToolOptions 去 environment 触发 36 处 TS2353，ToolDefinition/ToolRunContext 去 environment 触发 2 处 TS2339，dsh-tools 移除 EnvironmentUnavailableError/ToolEnvironmentTarget 触发 2 处 TS2614，NEW=40 FIXED=0）"
         }
       ]
     }

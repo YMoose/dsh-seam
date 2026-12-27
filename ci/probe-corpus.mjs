@@ -7,7 +7,7 @@
  *
  * 流程：按 ci/plugins.json 逐仓 `git clone --depth 1` → 按锁文件识别包管理器并以
  * `--ignore-scripts` 安装依赖（第三方仓的 install 脚本禁止在我们的 runner 上执行）
- * → 复用 ci/probe-loop.mjs 的六步探测闭环。
+ * → 复用 ci/lib/probe.mjs 的六步探测闭环。
  *
  * 失败语义：
  *   - clone 失败 = 语料列表失效 → 计为 failure（列表必须保持健康）
@@ -20,7 +20,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { installCommand, probeRepo } from './probe-loop.mjs'
+import { installCommand, probeRepo } from './lib/probe.mjs'
 
 const DSH_SEAM = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const CLI = join(DSH_SEAM, 'cli.mjs')
@@ -77,7 +77,7 @@ console.log(`workspace: ${workspace}`)
 console.log(`dsh-seam: ${DSH_SEAM} (node ${process.version})\n`)
 
 /** 按锁文件识别包管理器；无锁文件但有 package.json 时按 npm 尝试。
- *  （installCommand 定义在 probe-loop.mjs，corpus 与 probe-history 共用同一逻辑。） */
+ *  （installCommand 定义在 ci/lib/probe.mjs，corpus 与 probe-history 共用同一逻辑。） */
 
 const failures = []
 const rows = []

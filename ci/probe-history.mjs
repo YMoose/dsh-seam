@@ -30,11 +30,11 @@
  * 或 curated 断言偏离 → failure；第三方仓自身的红脸一律是观测。
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { installCommand, workspacePluginDirs } from './probe-loop.mjs'
+import { installCommand, workspacePluginDirs } from './lib/probe.mjs'
 
 const DSH_SEAM = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const CLI = join(DSH_SEAM, 'cli.mjs')
@@ -122,19 +122,11 @@ function verifyAt(worktree, version, opts = {}) {
   return { exit: result.status, surfaces, output }
 }
 
-/** 给 worktree 挂 ref 并准备独立依赖环境：
- *  - 默认（完全隔离）：在每个 worktree 自身按锁文件执行 `--ignore-scripts` 安装，
- *    避免主克隆 HEAD 的 node_modules 把新版新增包污染给历史提交；
- *  - `--reuse-node-modules`（仅供离线合成测试 fixture）：软链主仓预置 node_modules。 */
-function attachWorktree(repo, ref, dir, { reuseNodeModules = false } = {}) {
+/** 给 worktree 挂 ref 并按锁文件执行 `--ignore-scripts` 独立安装依赖，
+ *  避免主克隆 HEAD 的 node_modules 把新版新增包污染给历史提交。 */
+function attachWorktree(repo, ref, dir) {
   const added = git(repo, ['worktree', 'add', '--detach', dir, ref])
   if (added.status !== 0) throw new Error(`worktree add ${ref} failed: ${String(added.stderr).trim().slice(0, 160)}`)
-  if (reuseNodeModules) {
-    if (existsSync(join(repo, 'node_modules')) && !existsSync(join(dir, 'node_modules'))) {
-      symlinkSync(join(repo, 'node_modules'), join(dir, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir')
-    }
-    return
-  }
   const commands = installCommand(dir)
   if (commands.length === 0) return
   const notes = []
@@ -160,8 +152,8 @@ function runCase(repo, from, to, dshFrom, dshTo, opts = {}) {
   try {
     const pDir = join(workspace, 'P')
     const cDir = join(workspace, 'C')
-    attachWorktree(repo, from, pDir, opts)
-    attachWorktree(repo, to, cDir, opts)
+    attachWorktree(repo, from, pDir)
+    attachWorktree(repo, to, cDir)
     const verifyOpts = { recursive: opts.recursive, tsconfigs: opts.tsconfigs }
     const pAtFrom = verifyAt(pDir, dshFrom, verifyOpts)
     const pAtTo = verifyAt(pDir, dshTo, verifyOpts)
@@ -274,7 +266,6 @@ function check() {
   const listPath = resolve(argValue('--list') ?? join(DSH_SEAM, 'ci', 'plugins.json'))
   const reportPath = argValue('--report') === undefined ? null : resolve(argValue('--report'))
   const only = argValue('--only')?.split(',').map(s => s.trim()).filter(Boolean)
-  const reuseNodeModules = process.argv.includes('--reuse-node-modules')
   const workspaceParent = existsSync('/tmp/opencode') ? '/tmp/opencode' : tmpdir()
   const workspace = resolve(argValue('--workspace') ?? mkdtempSync(join(workspaceParent, 'dsh-histci-')))
   const { plugins } = JSON.parse(readFileSync(listPath, 'utf8'))
@@ -284,6 +275,20 @@ function check() {
     if (typeof entry === 'string' || entry.history === undefined) continue
     const name = basename(entry.repo.replace(/\.git$/, ''))
     if (only !== undefined && !only.includes(name)) continue
+    const recursive = entry.recursive
+    if (recursive !== undefined && typeof recursive !== 'boolean') {
+      failures.push(`${name}: invalid recursive ${JSON.stringify(recursive)}`)
+      continue
+    }
+    const tsconfigs = entry.tsconfigs
+    if (tsconfigs !== undefined && (!Array.isArray(tsconfigs) || tsconfigs.length === 0 || tsconfigs.some(t => typeof t !== 'string' || !t.trim()))) {
+      failures.push(`${name}: invalid tsconfigs ${JSON.stringify(tsconfigs)}`)
+      continue
+    }
+    if (recursive === true && tsconfigs !== undefined) {
+      failures.push(`${name}: recursive=true and tsconfigs are mutually exclusive`)
+      continue
+    }
     const repo = join(workspace, name)
     if (!existsSync(repo)) {
       mkdirSync(workspace, { recursive: true })
@@ -302,41 +307,35 @@ function check() {
         failures.push(`${name}#${index}: unknown expect "${expect}" (use "detected" or "routine")`)
         continue
       }
-      const expectNew = testCase.expectNew
-      if (expectNew !== undefined && (!Number.isInteger(expectNew) || expectNew < 0)) {
-        failures.push(`${name}#${index}: invalid expectNew ${JSON.stringify(expectNew)} (must be a non-negative integer)`)
-        continue
-      }
-      if (expectNew !== undefined && expect === 'routine' && expectNew !== 0) {
-        failures.push(`${name}#${index}: routine case cannot set expectNew=${expectNew}`)
-        continue
-      }
-      if (expectNew !== undefined && expect === 'detected' && expectNew === 0) {
-        failures.push(`${name}#${index}: detected case cannot set expectNew=0`)
-        continue
-      }
-      const expectMatch = testCase.expectMatch
-      if (expectMatch !== undefined && (!Array.isArray(expectMatch) || expectMatch.length === 0 || expectMatch.some(m => typeof m !== 'string' || !m.trim()))) {
-        failures.push(`${name}#${index}: invalid expectMatch (must be a non-empty array of non-empty strings)`)
-        continue
-      }
-      if (expectMatch !== undefined && expect === 'routine') {
-        failures.push(`${name}#${index}: routine case cannot set expectMatch`)
-        continue
-      }
-      const recursive = testCase.recursive !== undefined ? testCase.recursive : entry.recursive
-      if (recursive !== undefined && typeof recursive !== 'boolean') {
-        failures.push(`${name}#${index}: invalid recursive ${JSON.stringify(recursive)}`)
-        continue
-      }
-      const tsconfigs = testCase.tsconfigs !== undefined ? testCase.tsconfigs : entry.tsconfigs
-      if (tsconfigs !== undefined && (!Array.isArray(tsconfigs) || tsconfigs.length === 0 || tsconfigs.some(t => typeof t !== 'string' || !t.trim()))) {
-        failures.push(`${name}#${index}: invalid tsconfigs ${JSON.stringify(tsconfigs)}`)
-        continue
-      }
-      if (recursive === true && tsconfigs !== undefined) {
-        failures.push(`${name}#${index}: recursive=true and tsconfigs are mutually exclusive`)
-        continue
+      const expectErrors = testCase.expectErrors
+      if (expectErrors !== undefined) {
+        if (expect === 'routine') {
+          failures.push(`${name}#${index}: routine case cannot set expectErrors`)
+          continue
+        }
+        const validArray = Array.isArray(expectErrors)
+          && expectErrors.length > 0
+          && expectErrors.every(rule => rule !== null
+            && typeof rule === 'object'
+            && !Array.isArray(rule)
+            && typeof rule.match === 'string'
+            && rule.match.trim() !== ''
+            && Number.isInteger(rule.count)
+            && rule.count > 0)
+        if (!validArray) {
+          failures.push(`${name}#${index}: invalid expectErrors ${JSON.stringify(expectErrors)} (must be a non-empty array of { match: non-empty string, count: positive integer })`)
+          continue
+        }
+        const seenMatches = new Set()
+        let duplicateMatch = null
+        for (const rule of expectErrors) {
+          if (seenMatches.has(rule.match)) { duplicateMatch = rule.match; break }
+          seenMatches.add(rule.match)
+        }
+        if (duplicateMatch !== null) {
+          failures.push(`${name}#${index}: duplicate match "${duplicateMatch}" in expectErrors`)
+          continue
+        }
       }
       const label = `${name}#${index} ${testCase.dshFrom} -> ${testCase.dshTo} [${expect}]`
       for (const ref of [testCase.from, testCase.to]) {
@@ -346,13 +345,33 @@ function check() {
       }
       if (failures.some(f => f.startsWith(`${label}:`))) { rows.push([label, 'ROT', 'commit missing', '✖']); continue }
       try {
-        const outcome = runCase(repo, testCase.from, testCase.to, testCase.dshFrom, testCase.dshTo, { reuseNodeModules, recursive, tsconfigs })
+        const outcome = runCase(repo, testCase.from, testCase.to, testCase.dshFrom, testCase.dshTo, { recursive, tsconfigs })
         const baseOk = expect === 'detected' ? outcome.verdict === 'validated' : outcome.verdict === 'routine'
-        const countOk = expectNew === undefined || outcome.newSurfaces.length === expectNew
-        const missingMatches = expectMatch === undefined
-          ? []
-          : expectMatch.filter(kw => !outcome.newSurfaces.some(surface => surface.includes(kw)))
-        const ok = baseOk && countOk && missingMatches.length === 0
+        const errorMismatches = []
+        if (expectErrors !== undefined) {
+          const counts = new Map(expectErrors.map(rule => [rule.match, 0]))
+          const unmatched = []
+          const ambiguous = []
+          for (const surface of outcome.newSurfaces) {
+            const matched = expectErrors.filter(rule => surface.includes(rule.match)).map(rule => rule.match)
+            if (matched.length === 0) unmatched.push(surface)
+            else if (matched.length > 1) ambiguous.push({ surface, matched })
+            else counts.set(matched[0], (counts.get(matched[0]) ?? 0) + 1)
+          }
+          for (const rule of expectErrors) {
+            const actual = counts.get(rule.match) ?? 0
+            if (actual !== rule.count) {
+              errorMismatches.push(`expected "${rule.match}" x${rule.count}, got x${actual}`)
+            }
+          }
+          for (const surface of unmatched) {
+            errorMismatches.push(`unmatched NEW surface: ${surface.slice(0, 140)}`)
+          }
+          for (const { surface, matched } of ambiguous) {
+            errorMismatches.push(`ambiguous NEW surface (matched ${matched.join(', ')}): ${surface.slice(0, 140)}`)
+          }
+        }
+        const ok = baseOk && errorMismatches.length === 0
         rows.push([label, ok ? 'PASS' : outcome.verdict.toUpperCase(),
           `NEW=${outcome.newSurfaces.length} FIXED=${outcome.fixed.length}`, ok ? '✓' : '✖'])
         if (!baseOk) {
@@ -360,12 +379,8 @@ function check() {
             + ` (NEW=${outcome.newSurfaces.length}, FIXED=${outcome.fixed.length})`)
           for (const surface of outcome.fixed) failures.push(`${label}: still broken after the fix: ${surface.slice(0, 120)}`)
         }
-        if (!countOk) {
-          failures.push(`${label}: expected NEW=${expectNew}, got NEW=${outcome.newSurfaces.length}`)
-          for (const surface of outcome.newSurfaces) failures.push(`${label}: actual NEW: ${surface.slice(0, 140)}`)
-        }
-        if (missingMatches.length > 0) {
-          failures.push(`${label}: missing expected match(es) in NEW: ${missingMatches.join(', ')}`)
+        if (errorMismatches.length > 0) {
+          for (const mismatch of errorMismatches) failures.push(`${label}: ${mismatch}`)
           for (const surface of outcome.newSurfaces) failures.push(`${label}: actual NEW: ${surface.slice(0, 140)}`)
         }
       } catch (error) {
