@@ -5,8 +5,24 @@
 import { dirname, join } from 'node:path';
 import { IDENT_RE, NAME_RE, isSafeLiteral, isSafeName } from './coupling.mjs';
 import { MODULE_RE, collectDeclaredUpstreamModules, relPath } from './sources.mjs';
+import {
+  booleanLiteralValue,
+  declarationFileName,
+  forEachChildNode,
+  getUnionOrIntersectionTypes,
+  isZeroBigIntLiteral,
+  resolveDeclaration,
+  typeAliasSymbol,
+  typeIsClassOrInterface,
+  typeIsError,
+  typeIsIntersection,
+  typeMembers,
+  typeSymbol,
+  typeTarget,
+} from './ts-compiler.mjs';
 
-/** @typedef {typeof import('typescript')} TS */
+/** @typedef {import('./ts-compiler.mjs').CompilerSession} CompilerSession */
+/** @typedef {import('./ts-compiler.mjs').CompiledProgram} CompiledProgram */
 /** @typedef {import('./coupling.mjs').Anchor} Anchor */
 /** @typedef {import('./coupling.mjs').Narrow} Narrow */
 /** @typedef {import('./coupling.mjs').Step} Step */
@@ -20,37 +36,21 @@ export const CORDIS = '@deepseek-ai/cordis';
 
 /**
  * 为编译单元中无顶层 `import`/`export` 的独立 `.d.ts` 针对真实 `@deepseek-ai/*` 包编写的 `declare module`
- * 预解析真实上游 `.d.ts` 文件路径，供构建 `ts.Program` 时一并载入（避免源码未显式 `import` 时丢失上游声明锚定）。
- * @param {TS} ts
- * @param {import('typescript').CompilerHost} host
+ * 预解析真实上游 `.d.ts` 文件路径，供构建 Program 时一并载入（避免源码未显式 `import` 时丢失上游声明锚定）。
+ * @param {CompilerSession} compiler
  * @param {import('typescript').CompilerOptions} options
  * @param {string} configDir
  * @param {string[]} declarationFiles
  * @param {ReadonlySet<string>} ambientModules
+ * @param {import('./env.mjs').Environment} [env]
  * @returns {string[]}
  */
-export function resolveScriptDeclaredUpstreamFiles(ts, host, options, configDir, declarationFiles, ambientModules) {
+export function resolveScriptDeclaredUpstreamFiles(compiler, options, configDir, declarationFiles, ambientModules, env) {
   if (declarationFiles.length === 0) return [];
-  const specs = collectDeclaredUpstreamModules(ts, declarationFiles, ambientModules, { scriptOnly: true });
+  const specs = collectDeclaredUpstreamModules(compiler, declarationFiles, ambientModules, { scriptOnly: true });
   if (specs.length === 0) return [];
   const anchorFile = declarationFiles[0] ?? join(configDir, '__dsh_seam_anchor__.mts');
-  const dummySf = ts.createSourceFile(anchorFile, '', ts.ScriptTarget.Latest, true);
-  /** @type {Set<string>} */
-  const out = new Set();
-  for (const spec of specs) {
-    /** @type {import('typescript').ResolvedModuleFull | undefined} */
-    let resolved;
-    if (typeof host.resolveModuleNameLiterals === 'function') {
-      const lit = ts.factory.createStringLiteral(spec);
-      resolved = host.resolveModuleNameLiterals([lit], anchorFile, undefined, options, dummySf, undefined)[0]?.resolvedModule;
-    } else {
-      resolved = ts.resolveModuleName(spec, anchorFile, options, host, undefined, undefined, ts.ModuleKind.ESNext).resolvedModule;
-    }
-    if (resolved?.resolvedFileName && resolved.resolvedFileName.replace(/\\/g, '/').includes('/node_modules/@deepseek-ai/')) {
-      out.add(resolved.resolvedFileName);
-    }
-  }
-  return [...out].sort();
+  return compiler.resolveUpstreamModuleFiles({ specs, configDir, options, anchorFile, env });
 }
 
 /**
@@ -127,16 +127,15 @@ export function formatLocalOnlyAugmentationGroup(group, injectedSet) {
 /**
  * 在已有 Program 上解析上游模块导出符号、Context / Events 类型、AST 路径推导与空值宽容位置判定。
  * @param {object} api
- * @param {TS} api.ts
- * @param {import('typescript').Program} api.program
- * @param {import('typescript').CompilerHost} api.host
- * @param {import('typescript').CompilerOptions} api.options
+ * @param {CompilerSession} api.compiler
+ * @param {CompiledProgram} api.program
  * @param {import('typescript').SourceFile[]} api.files
  * @param {ReadonlySet<string>} api.ambientModules
  */
 export function createPathModel(api) {
-  const { ts, program, host, options, files, ambientModules } = api;
-  const checker = program.getTypeChecker();
+  const { compiler, program, files, ambientModules } = api;
+  const { ts } = compiler;
+  const checker = program.checker;
   const SK = ts.SyntaxKind;
   const TF = ts.TypeFlags;
 
@@ -158,30 +157,12 @@ export function createPathModel(api) {
   // ---------- 显式上游导入与导出符号映射 ----------
 
   /**
-   * 通过 Program 自身的模块解析获取模块符号（兼容跨版本 CompilerHost.resolveModuleNameLiterals）。
+   * 通过 Program 自身的模块解析获取模块符号（兼容本地与跨版本双根解析）。
    * @param {string} spec
    * @param {import('typescript').SourceFile} from
    * @param {import('typescript').StringLiteralLike} [usage]
    */
-  function moduleSymbolOf(spec, from, usage) {
-    if (usage) {
-      const direct = checker.getSymbolAtLocation(usage);
-      if (direct) return direct;
-    }
-    /** @type {import('typescript').ResolvedModuleFull | undefined} */
-    let resolved;
-    if (typeof host.resolveModuleNameLiterals === 'function') {
-      const lit = usage ?? ts.factory.createStringLiteral(spec);
-      resolved = host.resolveModuleNameLiterals([lit], from.fileName, undefined, options, from, undefined)[0]?.resolvedModule;
-    } else {
-      const mode = usage ? program.getModeForUsageLocation(from, usage) : ts.ModuleKind.ESNext;
-      resolved = ts.resolveModuleName(spec, from.fileName, options, host, undefined, undefined, mode).resolvedModule;
-    }
-    if (!resolved) return undefined;
-    const sf = program.getSourceFile(resolved.resolvedFileName);
-    if (!sf) return undefined;
-    return checker.getSymbolAtLocation(sf) ?? /** @type {{ symbol?: import('typescript').Symbol }} */ (/** @type {unknown} */ (sf)).symbol;
-  }
+  const moduleSymbolOf = (spec, from, usage) => program.getModuleSymbol(spec, from, usage);
 
   /** @type {Map<string, { from: import('typescript').SourceFile, usage: import('typescript').StringLiteralLike }>} */
   const importUsages = new Map();
@@ -197,7 +178,7 @@ export function createPathModel(api) {
       if (spec && ts.isStringLiteralLike(spec) && spec.text.startsWith('@deepseek-ai/') && MODULE_RE.test(spec.text)) {
         if (!ambientModules.has(spec.text) && !importUsages.has(spec.text)) importUsages.set(spec.text, { from: sf, usage: spec });
       }
-      ts.forEachChild(node, visit);
+      forEachChildNode(ts, node, visit);
     };
     visit(sf);
   }
@@ -237,18 +218,16 @@ export function createPathModel(api) {
   const lookup = (sym) => exportMap.get(sym) ?? (sym.flags & ts.SymbolFlags.Alias ? exportMap.get(checker.getAliasedSymbol(sym)) : undefined);
 
   /** @param {import('typescript').Type} t */
-  const targetOf = (t) => {
-    const ot = /** @type {import('typescript').ObjectType} */ (t);
-    return t.flags & TF.Object && ot.objectFlags & ts.ObjectFlags.Reference ? /** @type {import('typescript').TypeReference} */ (t).target : t;
-  };
+  const targetOf = (t) => typeTarget(ts, t);
 
   /** @type {TypeNamer} */
   function nameType(type) {
-    if (type.aliasSymbol) {
-      const hit = lookup(type.aliasSymbol);
+    const alias = typeAliasSymbol(type);
+    if (alias) {
+      const hit = lookup(alias);
       if (hit) return hit;
     }
-    const sym = type.getSymbol();
+    const sym = typeSymbol(type);
     if (!sym) return null;
     if (!(sym.flags & (ts.SymbolFlags.Interface | ts.SymbolFlags.Class | ts.SymbolFlags.Enum))) return null;
     const hit = lookup(sym);
@@ -269,10 +248,10 @@ export function createPathModel(api) {
   const isContext = (type) => {
     const n = nameType(type);
     if (n && n.module === CORDIS && n.name === 'Context') return true;
-    const sym = type.getSymbol();
+    const sym = typeSymbol(type);
     if (
       sym?.name === 'Context' &&
-      (sym.declarations ?? []).some((d) => d.getSourceFile().fileName.replace(/\\/g, '/').includes('/node_modules/@deepseek-ai/cordis/'))
+      (sym.declarations ?? []).some((d) => declarationFileName(d).replace(/\\/g, '/').includes('/node_modules/@deepseek-ai/cordis/'))
     ) {
       return true;
     }
@@ -282,7 +261,7 @@ export function createPathModel(api) {
   // ---------- 类型工具 ----------
 
   /** @param {import('typescript').Type} t */
-  const members = (t) => (t.isUnion() ? t.types : [t]);
+  const members = (t) => typeMembers(t);
   /** @param {import('typescript').Type} t */
   const isNullish = (t) => !!(t.flags & (TF.Null | TF.Undefined | TF.Void));
   /** @param {import('typescript').Type} t */
@@ -301,12 +280,12 @@ export function createPathModel(api) {
   };
   /** @param {import('typescript').Type} t */
   const isFalsyLiteral = (t) => {
-    if (t.flags & TF.BooleanLiteral) return /** @type {{ intrinsicName?: string }} */ (t).intrinsicName === 'false';
+    if (t.flags & TF.BooleanLiteral) return !booleanLiteralValue(t);
     if (t.flags & (TF.StringLiteral | TF.NumberLiteral)) {
       const v = /** @type {import('typescript').LiteralType} */ (t).value;
       return v === '' || v === 0;
     }
-    if (t.flags & TF.BigIntLiteral) return /** @type {import('typescript').BigIntLiteralType} */ (t).value.base10Value === '0';
+    if (t.flags & TF.BigIntLiteral) return isZeroBigIntLiteral(t);
     return false;
   };
   /** @param {import('typescript').Type} t */
@@ -321,7 +300,7 @@ export function createPathModel(api) {
   };
   /** @param {import('typescript').Type} t @returns {string | number | boolean | undefined} */
   const literalValue = (t) => {
-    if (t.flags & TF.BooleanLiteral) return /** @type {{ intrinsicName?: string }} */ (t).intrinsicName === 'true';
+    if (t.flags & TF.BooleanLiteral) return booleanLiteralValue(t);
     if (t.flags & (TF.StringLiteral | TF.NumberLiteral)) {
       const v = /** @type {import('typescript').LiteralType} */ (t).value;
       return typeof v === 'string' || typeof v === 'number' ? v : undefined;
@@ -329,7 +308,7 @@ export function createPathModel(api) {
     return undefined;
   };
   /** @param {import('typescript').Type} t */
-  const isErrorType = (t) => !!(t.flags & TF.Any) && /** @type {{ intrinsicName?: string }} */ (t).intrinsicName === 'error';
+  const isErrorType = (t) => typeIsError(ts, t);
 
   /** @param {import('typescript').Expression} e */
   const literalOf = (e) => {
@@ -575,7 +554,7 @@ export function createPathModel(api) {
     );
     if (typeof c.isArrayType === 'function' && c.isArrayType(nonNull)) return true;
     if (typeof c.isTupleType === 'function' && c.isTupleType(nonNull)) return true;
-    const name = nonNull.getSymbol()?.name;
+    const name = typeSymbol(nonNull)?.name;
     return name === 'Array' || name === 'ReadonlyArray';
   };
 
@@ -606,7 +585,7 @@ export function createPathModel(api) {
   function identifierRoot(id) {
     const sym = checker.getSymbolAtLocation(id);
     if (!sym) return null;
-    const decl = sym.valueDeclaration ?? sym.declarations?.[0];
+    const decl = resolveDeclaration(sym.valueDeclaration ?? sym.declarations?.[0]);
     if (!decl) return null;
     if (ts.isParameter(decl) && ts.isIdentifier(decl.name)) {
       const ev = listenerAnchor(decl);
@@ -741,7 +720,7 @@ export function createPathModel(api) {
           map.set(s, list);
         }
       }
-      ts.forEachChild(n, visit);
+      forEachChildNode(ts, n, visit);
     };
     visit(sf);
     refIndex.set(sf, map);
@@ -880,23 +859,10 @@ export function createPathModel(api) {
    * @param {string} spec
    * @param {import('typescript').SourceFile} from
    */
-  function resolveRealModuleSymbol(spec, from) {
-    /** @type {import('typescript').ResolvedModuleFull | undefined} */
-    let resolved;
-    if (typeof host.resolveModuleNameLiterals === 'function') {
-      const lit = ts.factory.createStringLiteral(spec);
-      resolved = host.resolveModuleNameLiterals([lit], from.fileName, undefined, options, from, undefined)[0]?.resolvedModule;
-    } else {
-      resolved = ts.resolveModuleName(spec, from.fileName, options, host, undefined, undefined, ts.ModuleKind.ESNext).resolvedModule;
-    }
-    if (!resolved) return undefined;
-    const sf = program.getSourceFile(resolved.resolvedFileName);
-    if (!sf) return undefined;
-    return checker.getSymbolAtLocation(sf) ?? /** @type {{ symbol?: import('typescript').Symbol }} */ (/** @type {unknown} */ (sf)).symbol;
-  }
+  const resolveRealModuleSymbol = (spec, from) => program.resolveRealModuleSymbol(spec, from);
 
   /** @param {import('typescript').Declaration} d */
-  const isUpstreamDeclaration = (d) => d.getSourceFile().fileName.replace(/\\/g, '/').includes('/node_modules/@deepseek-ai/');
+  const isUpstreamDeclaration = (d) => declarationFileName(d).replace(/\\/g, '/').includes('/node_modules/@deepseek-ai/');
 
   /**
    * 检查接口类型自身及其继承的父接口链（含多层继承、泛型基接口与交叉基类型）上是否存在来自
@@ -916,18 +882,14 @@ export function createPathModel(api) {
       visited.add(cur);
       const propSym = checker.getPropertyOfType(cur, memberName);
       if ((propSym?.declarations ?? []).some(isUpstreamDeclaration)) return true;
-      const target =
-        cur.flags & ts.TypeFlags.Object &&
-        /** @type {import('typescript').ObjectType} */ (cur).objectFlags & ts.ObjectFlags.Reference
-          ? /** @type {import('typescript').TypeReference} */ (cur).target
-          : cur;
+      const target = targetOf(cur);
       if (target !== cur && !visited.has(target)) queue.push(target);
-      if (target.isClassOrInterface()) {
+      if (typeIsClassOrInterface(target)) {
         for (const base of checker.getBaseTypes(target)) {
           if (!visited.has(base)) queue.push(base);
         }
-      } else if (cur.isIntersection()) {
-        for (const part of cur.types) {
+      } else if (typeIsIntersection(cur)) {
+        for (const part of getUnionOrIntersectionTypes(cur)) {
           if (!visited.has(part)) queue.push(part);
         }
       }

@@ -5,7 +5,9 @@ import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path
 import { UnverifiedError } from './errors.mjs';
 import { findPackageDir, toPosix } from './locate.mjs';
 import { upstreamDependencies } from './package-json.mjs';
+import { forEachChildNode, getNodeModifiers, resolveProjectReferencePath } from './ts-compiler.mjs';
 
+/** @typedef {import('./ts-compiler.mjs').CompilerSession} CompilerSession */
 /** @typedef {typeof import('typescript')} TS */
 /** @typedef {{ module: string, pkg: string, file: string, line: number }} AmbientModuleDecl */
 /**
@@ -128,23 +130,18 @@ function resolveConfigFileInRoot(root, rootReal, rawPath, sourceLabel) {
 
 /**
  * 解析单个 tsconfig 文件，剔除构建产物目录、带同名 .js 的编译产物 .d.ts 及 `dsh-seam sync` 同步文件。
- * @param {TS} ts
+ * @param {CompilerSession} compiler
  * @param {string} root
  * @param {{ abs: string, rel: string }} cfg
  * @returns {{ unit: CompileUnit, projectReferences: readonly import('typescript').ProjectReference[] }}
  */
-function parseTsconfigUnit(ts, root, cfg) {
-  const read = ts.readConfigFile(cfg.abs, ts.sys.readFile);
-  if (read.error) {
-    throw new UnverifiedError(`${cfg.rel} 无法解析：${ts.flattenDiagnosticMessageText(read.error.messageText, ' ')}`);
+function parseTsconfigUnit(compiler, root, cfg) {
+  const parsed = compiler.readAndParseConfigFile(cfg.abs);
+  if (parsed.error) {
+    const label = parsed.error.stage === 'read' ? '无法解析' : '配置错误';
+    throw new UnverifiedError(`${cfg.rel} ${label}：${parsed.error.message}`);
   }
   const configDir = dirname(cfg.abs);
-  const parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, configDir, undefined, cfg.abs);
-  // TS18003（No inputs were found）允许存在：solution-style tsconfig.json（files: [] + references）或纯 manifest 插件合法
-  const errors = parsed.errors.filter((d) => d.code !== 18003);
-  if (errors.length > 0) {
-    throw new UnverifiedError(`${cfg.rel} 配置错误：${ts.flattenDiagnosticMessageText(errors[0].messageText, ' ')}`);
-  }
 
   const options = parsed.options;
   const buildDirs = [options.outDir, options.declarationDir]
@@ -186,12 +183,13 @@ function parseTsconfigUnit(ts, root, cfg) {
  *   3. 无 `tsconfig.json` 时回退默认编译选项，扫描根目录 `*.d.ts`、`src/`、`types/`。
  *
  * 每个编译单元仅剔除 `outDir` / `declarationDir` 构建产物、带同名 `.js` 的生成 `.d.ts` 与 `dsh-seam sync` 同步文件，不做测试/脚本路径猜测。
- * @param {TS} ts
+ * @param {CompilerSession} compiler
  * @param {string} root
  * @param {readonly string[] | null} [explicitTsconfigs]
  * @returns {CompilePlan}
  */
-export function collectCompileUnits(ts, root, explicitTsconfigs = null) {
+export function collectCompileUnits(compiler, root, explicitTsconfigs = null) {
+  const { ts } = compiler;
   const rootAbs = resolve(root);
   const rootReal = realpathSync(rootAbs);
 
@@ -233,7 +231,7 @@ export function collectCompileUnits(ts, root, explicitTsconfigs = null) {
       if (visited.has(key)) return;
       visited.add(key);
 
-      const { unit, projectReferences } = parseTsconfigUnit(ts, rootAbs, cfg);
+      const { unit, projectReferences } = parseTsconfigUnit(compiler, rootAbs, cfg);
       const isSolutionOnly = unit.files.length === 0 && projectReferences.length > 0;
       if (!isSolutionOnly) {
         if (unit.files.length > 0) units.push(unit);
@@ -241,7 +239,7 @@ export function collectCompileUnits(ts, root, explicitTsconfigs = null) {
       }
 
       for (const ref of projectReferences) {
-        const resolvedRefPath = ts.resolveProjectReferencePath(ref);
+        const resolvedRefPath = resolveProjectReferencePath(ref.path);
         const refCfg = resolveConfigFileInRoot(rootAbs, rootReal, resolvedRefPath, `${cfg.rel} 的 references 配置`);
         visitConfig(refCfg);
       }
@@ -336,7 +334,7 @@ function isExternalModuleFile(ts, sf) {
     ) {
       return true;
     }
-    if (ts.canHaveModifiers(stmt) && (ts.getModifiers(stmt) ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
+    if (getNodeModifiers(ts, stmt).some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
       return true;
     }
   }
@@ -349,14 +347,15 @@ function isExternalModuleFile(ts, sf) {
  * - 未在 `package.json` 声明但本地 `node_modules`（含父级 workspace）已存在该包时，
  *   因归类结果会随依赖树提升状态漂移，直接抛出 `UnverifiedError`（exit 2）；
  * - 既未在 `package.json` 声明也未在本地 `node_modules` 安装时，归入本地自定义模块声明。
- * @param {TS} ts
+ * @param {CompilerSession} compiler
  * @param {string} root
  * @param {string[]} declarationFiles 绝对路径
  * @param {import('./package-json.mjs').Manifest} manifest
  * @param {readonly string[]} [knownUpstreamPackages]
  * @returns {{ decls: AmbientModuleDecl[], modules: Set<string> }}
  */
-export function collectLocalAmbientModules(ts, root, declarationFiles, manifest, knownUpstreamPackages = []) {
+export function collectLocalAmbientModules(compiler, root, declarationFiles, manifest, knownUpstreamPackages = []) {
+  const { ts } = compiler;
   const manifestUp = upstreamDependencies(manifest);
   const knownSet = new Set(knownUpstreamPackages);
   /** @type {AmbientModuleDecl[]} */
@@ -365,7 +364,7 @@ export function collectLocalAmbientModules(ts, root, declarationFiles, manifest,
   const modules = new Set();
 
   for (const file of declarationFiles) {
-    const sf = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+    const sf = compiler.createSourceFile(file, readFileSync(file, 'utf8'));
     if (isExternalModuleFile(ts, sf)) continue;
     const rel = relPath(root, file);
     for (const stmt of sf.statements) {
@@ -394,17 +393,18 @@ export function collectLocalAmbientModules(ts, root, declarationFiles, manifest,
 
 /**
  * 提取文件中顶层 `declare module '@deepseek-ai/...'` 声明的真实上游模块说明符（排除本地自定义模块声明）。
- * @param {TS} ts
+ * @param {CompilerSession} compiler
  * @param {string[]} files
  * @param {ReadonlySet<string>} [excludedModules]
  * @param {{ scriptOnly?: boolean }} [opts]
  * @returns {string[]}
  */
-export function collectDeclaredUpstreamModules(ts, files, excludedModules, opts = {}) {
+export function collectDeclaredUpstreamModules(compiler, files, excludedModules, opts = {}) {
+  const { ts } = compiler;
   /** @type {Set<string>} */
   const out = new Set();
   for (const file of files) {
-    const sf = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+    const sf = compiler.createSourceFile(file, readFileSync(file, 'utf8'));
     if (opts.scriptOnly && isExternalModuleFile(ts, sf)) continue;
     for (const stmt of sf.statements) {
       if (!ts.isModuleDeclaration(stmt) || !ts.isStringLiteral(stmt.name)) continue;
@@ -417,26 +417,44 @@ export function collectDeclaredUpstreamModules(ts, files, excludedModules, opts 
 }
 
 /**
- * 提取文件中通过静态 import/export/import() 或顶层真实 `declare module` 引用的 `@deepseek-ai/*` 包名（去掉子路径；可选排除本地自定义模块说明符）。
- * @param {TS} ts
+ * 提取文件中通过静态 import/export/import()/require() 或顶层真实 `declare module` 引用的 `@deepseek-ai/*` 包名（去掉子路径；可选排除本地自定义模块说明符）。
+ * @param {CompilerSession} compiler
  * @param {string[]} files
  * @param {ReadonlySet<string>} [excludedModules]
  * @returns {string[]}
  */
-export function collectImportedPackages(ts, files, excludedModules) {
+export function collectImportedPackages(compiler, files, excludedModules) {
+  const { ts } = compiler;
+  const SK = ts.SyntaxKind;
   /** @type {Set<string>} */
   const out = new Set();
   for (const file of files) {
-    const info = ts.preProcessFile(readFileSync(file, 'utf8'), true, true);
-    for (const ref of info.importedFiles) {
-      if (excludedModules?.has(ref.fileName)) continue;
-      const pkg = packageOfModule(ref.fileName);
+    const sf = compiler.createSourceFile(file, readFileSync(file, 'utf8'));
+    /** @param {import('typescript').Node} node */
+    const visit = (node) => {
+      /** @type {import('typescript').Expression | undefined} */
+      let spec;
+      if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) spec = node.moduleSpecifier;
+      else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) spec = node.moduleReference.expression;
+      else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) spec = /** @type {import('typescript').Expression} */ (node.argument.literal);
+      else if (ts.isCallExpression(node)) {
+        if (node.expression.kind === SK.ImportKeyword) spec = node.arguments[0];
+        else if (ts.isIdentifier(node.expression) && node.expression.text === 'require' && node.arguments.length === 1) spec = node.arguments[0];
+      }
+      if (spec && ts.isStringLiteralLike(spec) && !excludedModules?.has(spec.text)) {
+        const pkg = packageOfModule(spec.text);
+        if (pkg) out.add(pkg);
+      }
+      forEachChildNode(ts, node, visit);
+    };
+    visit(sf);
+    for (const stmt of sf.statements) {
+      if (!ts.isModuleDeclaration(stmt) || !ts.isStringLiteral(stmt.name)) continue;
+      const moduleName = stmt.name.text;
+      if (!MODULE_RE.test(moduleName) || excludedModules?.has(moduleName)) continue;
+      const pkg = packageOfModule(moduleName);
       if (pkg) out.add(pkg);
     }
-  }
-  for (const mod of collectDeclaredUpstreamModules(ts, files, excludedModules)) {
-    const pkg = packageOfModule(mod);
-    if (pkg) out.add(pkg);
   }
   return [...out].sort(cmp);
 }
@@ -472,7 +490,7 @@ export function collectImportsFromSourceFile(ts, sf, ambientModules) {
     if (spec && ts.isStringLiteralLike(spec) && spec.text.startsWith('@deepseek-ai/') && MODULE_RE.test(spec.text)) {
       if (!ambientModules?.has(spec.text)) out.add(spec.text);
     }
-    ts.forEachChild(node, visit);
+    forEachChildNode(ts, node, visit);
   };
   visit(sf);
   return [...out].sort(cmp);
@@ -518,20 +536,21 @@ export function collectAugmentationsFromSourceFile(ts, sf, root, ambientModules)
 /**
  * 仅基于纯源码 AST（不构造 Program、不读取 node_modules）提取与上游版本无关的源码结构清单，
  * 供快照模式 `verify` 在前置阶段拦截相对 `coupling.json` 的结构漂移。
- * @param {TS} ts
+ * @param {CompilerSession} compiler
  * @param {string} root
  * @param {readonly string[]} files 全部编译单元的源码与独立 .d.ts 绝对路径
  * @param {readonly string[]} declarationFiles 全部编译单元的独立 .d.ts 绝对路径
  * @param {ReadonlySet<string>} [ambientModules]
  * @returns {{ declarationFiles: string[], imports: string[], augmentations: { module: string, interface: string, members: { kind: 'property' | 'method', name: string, optional?: true }[], file: string }[] }}
  */
-export function collectSourceStructure(ts, root, files, declarationFiles, ambientModules) {
+export function collectSourceStructure(compiler, root, files, declarationFiles, ambientModules) {
+  const { ts } = compiler;
   /** @type {Set<string>} */
   const imports = new Set();
   /** @type {{ module: string, interface: string, members: { kind: 'property' | 'method', name: string, optional?: true }[], file: string }[]} */
   const augmentations = [];
   for (const file of files) {
-    const sf = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+    const sf = compiler.createSourceFile(file, readFileSync(file, 'utf8'));
     for (const m of collectImportsFromSourceFile(ts, sf, ambientModules)) imports.add(m);
     for (const a of collectAugmentationsFromSourceFile(ts, sf, root, ambientModules)) augmentations.push(a);
   }

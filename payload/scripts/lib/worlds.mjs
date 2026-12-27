@@ -3,8 +3,9 @@
 // 插件自身源码的 SourceFile 在两个世界间共享（同一节点对象），从而可以在同一节点上对比两个 checker 的结论。
 
 import { isDeclarationFile } from './sources.mjs';
+import { forEachChildNode } from './ts-compiler.mjs';
 
-/** @typedef {typeof import('typescript')} TS */
+/** @typedef {import('./ts-compiler.mjs').CompilerSession} CompilerSession */
 
 /** @param {string} fileName */
 export function isUpstreamDeclaration(fileName) {
@@ -13,12 +14,13 @@ export function isUpstreamDeclaration(fileName) {
 
 /**
  * 把属性签名、属性声明与 getter 的类型套上 `(T) | undefined | null`。
- * @param {TS} ts
+ * @param {CompilerSession} compiler
  * @param {string} fileName
  * @param {string} text
  */
-export function rewriteNullable(ts, fileName, text) {
-  const sf = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true);
+export function rewriteNullable(compiler, fileName, text) {
+  const { ts } = compiler;
+  const sf = compiler.createSourceFile(fileName, text);
   /** @type {{ pos: number, text: string, order: number }[]} */
   const edits = [];
   let order = 0;
@@ -33,7 +35,7 @@ export function rewriteNullable(ts, fileName, text) {
     if ((ts.isPropertySignature(node) || ts.isPropertyDeclaration(node) || ts.isGetAccessorDeclaration(node)) && node.type) {
       wrap(node.type);
     }
-    ts.forEachChild(node, visit);
+    forEachChildNode(ts, node, visit);
   };
   visit(sf);
   edits.sort((a, b) => b.pos - a.pos || b.order - a.order);
@@ -43,37 +45,18 @@ export function rewriteNullable(ts, fileName, text) {
 }
 
 /**
- * @param {TS} ts
+ * @param {CompilerSession} compiler
  * @param {string[]} rootNames
  * @param {import('typescript').CompilerOptions} options
  * @param {string} [configDir]
- * @returns {{ real: import('typescript').Program, nullable: import('typescript').Program, host: import('typescript').CompilerHost }}
+ * @returns {{ real: import('./ts-compiler.mjs').CompiledProgram, nullable: import('./ts-compiler.mjs').CompiledProgram, dispose: () => void }}
  */
-export function createWorldPrograms(ts, rootNames, options, configDir) {
-  const baseHost = ts.createCompilerHost(options, true);
-  const host = configDir ? Object.assign(Object.create(baseHost), { getCurrentDirectory: () => configDir }) : baseHost;
-  const baseGet = host.getSourceFile.bind(host);
-  /** @type {Map<string, import('typescript').SourceFile | undefined>} */
-  const shared = new Map();
-  /** @type {import('typescript').CompilerHost['getSourceFile']} */
-  const getShared = (fileName, langOrOptions, onError, shouldCreate) => {
-    const fmt = typeof langOrOptions === 'object' ? String(langOrOptions.impliedNodeFormat) : '';
-    const key = `${fileName}\0${fmt}`;
-    if (shared.has(key)) return shared.get(key);
-    const sf = baseGet(fileName, langOrOptions, onError, shouldCreate);
-    shared.set(key, sf);
-    return sf;
-  };
-  /** @type {import('typescript').CompilerHost['getSourceFile']} */
-  const getNullable = (fileName, langOrOptions, onError, shouldCreate) => {
-    if (!isUpstreamDeclaration(fileName)) return getShared(fileName, langOrOptions, onError, shouldCreate);
-    const text = host.readFile(fileName);
-    if (text === undefined) return undefined;
-    return ts.createSourceFile(fileName, rewriteNullable(ts, fileName, text), langOrOptions);
-  };
-  const realHost = Object.assign(Object.create(host), { getSourceFile: getShared });
-  const nullableHost = Object.assign(Object.create(host), { getSourceFile: getNullable });
-  const real = ts.createProgram({ rootNames, options, host: realHost });
-  const nullable = ts.createProgram({ rootNames, options, host: nullableHost });
-  return { real, nullable, host };
+export function createWorldPrograms(compiler, rootNames, options, configDir) {
+  return compiler.createWorldPrograms({
+    rootNames,
+    options,
+    configDir,
+    shouldRewrite: isUpstreamDeclaration,
+    rewriteText: (fileName, text) => rewriteNullable(compiler, fileName, text),
+  });
 }

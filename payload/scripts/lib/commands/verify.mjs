@@ -23,6 +23,7 @@ import {
   collectLocalAmbientModules,
   collectSourceStructure,
 } from '../sources.mjs';
+import { createCompilerSession } from '../ts-compiler.mjs';
 import { loadTypeScript, typescriptFallbackNotice } from '../ts-loader.mjs';
 import { verifyCompileUnits } from '../verify-source.mjs';
 
@@ -149,195 +150,201 @@ function printNonBlockingNotices(snap, scan, runtimeDisclosed, localOnlyAugmenta
 export async function runVerifyOnTarget(target, opts) {
   // 1. 先校验已有 coupling.json（在环境检查之前完成输入/Schema 校验）
   const disk = loadSnapshot(target.root);
-  const { ts, source: tsSource, fallbackReason, pluginVersion } = loadTypeScript(target.root);
-  const explicitTsconfigs = opts.tsconfigs ?? disk?.tsconfig ?? null;
-  const plan = collectCompileUnits(ts, target.root, explicitTsconfigs);
+  const loaded = loadTypeScript(target.root);
+  const { source: tsSource, fallbackReason, pluginVersion } = loaded;
+  const compiler = createCompilerSession(loaded);
+  try {
+    const explicitTsconfigs = opts.tsconfigs ?? disk?.tsconfig ?? null;
+    const plan = collectCompileUnits(compiler, target.root, explicitTsconfigs);
 
-  /** @type {'snapshot' | 'scan'} */
-  let dataMode;
-  /** @type {import('../coupling.mjs').Snapshot} */
-  let snapshot;
-  /** @type {import('../extract.mjs').ScanResult | null} */
-  let memoryScan = null;
+    /** @type {'snapshot' | 'scan'} */
+    let dataMode;
+    /** @type {import('../coupling.mjs').Snapshot} */
+    let snapshot;
+    /** @type {import('../extract.mjs').ScanResult | null} */
+    let memoryScan = null;
 
-  if (disk !== null) {
-    dataMode = 'snapshot';
-    snapshot = disk;
-    for (const rel of snapshot.declarationFiles) {
-      if (!existsSync(join(target.root, rel))) {
-        throw new UnverifiedError(`${COUPLING_FILE} 中记录的独立声明文件不存在：${rel}`, {
-          hint: '请运行 scan --write 更新 coupling.json',
+    if (disk !== null) {
+      dataMode = 'snapshot';
+      snapshot = disk;
+      for (const rel of snapshot.declarationFiles) {
+        if (!existsSync(join(target.root, rel))) {
+          throw new UnverifiedError(`${COUPLING_FILE} 中记录的独立声明文件不存在：${rel}`, {
+            hint: '请运行 scan --write 更新 coupling.json',
+          });
+        }
+      }
+    } else {
+      dataMode = 'scan';
+      memoryScan = scanPlugin(target, { explicitTsconfigs, compiler, loadedTs: loaded });
+      snapshot = buildSnapshot(memoryScan);
+    }
+
+    // 合并编译单元发现的与快照记录的独立 .d.ts，用于识别本地自定义模块声明与所需上游包
+    const allDeclSet = new Set(plan.allDeclarationFiles);
+    for (const rel of snapshot.declarationFiles) allDeclSet.add(join(target.root, rel));
+    const allDeclFiles = [...allDeclSet].sort();
+
+    const ambient =
+      allDeclFiles.length > 0
+        ? collectLocalAmbientModules(compiler, target.root, allDeclFiles, target.manifest, snapshot.upstream.packages)
+        : { decls: [], modules: new Set() };
+
+    // 快照模式下基于纯源码 AST 核对 declarationFiles / imports / augmentations 未相对 coupling.json 发生结构漂移
+    // （不依赖本地 node_modules 类型，因此仅升级本地依赖而不改源码时不会误判漂移）
+    if (dataMode === 'snapshot') {
+      const structure = collectSourceStructure(compiler, target.root, plan.allFiles, plan.allDeclarationFiles, ambient.modules);
+      const drift = diffSourceStructure(snapshot, structure);
+      if (drift.length > 0) {
+        const sections = drift.map((d) => d.section).join('、');
+        const details = drift
+          .flatMap((d) => [...d.added.map((x) => `+ [${d.section}] ${x}`), ...d.removed.map((x) => `- [${d.section}] ${x}`)])
+          .join('\n  ');
+        throw new UnverifiedError(`${COUPLING_FILE} 与当前源码结构不同步（${sections}）：\n  ${details}`, {
+          hint: `请先运行 scan --write 更新 ${COUPLING_FILE}`,
         });
       }
     }
-  } else {
-    dataMode = 'scan';
-    memoryScan = scanPlugin(target, { explicitTsconfigs });
-    snapshot = buildSnapshot(memoryScan);
-  }
 
-  // 合并编译单元发现的与快照记录的独立 .d.ts，用于识别本地自定义模块声明与所需上游包
-  const allDeclSet = new Set(plan.allDeclarationFiles);
-  for (const rel of snapshot.declarationFiles) allDeclSet.add(join(target.root, rel));
-  const allDeclFiles = [...allDeclSet].sort();
+    const extraDeclPackages = allDeclFiles.length > 0 ? collectImportedPackages(compiler, allDeclFiles, ambient.modules) : [];
+    const packages = requiredPackages(snapshot, extraDeclPackages);
 
-  const ambient =
-    allDeclFiles.length > 0
-      ? collectLocalAmbientModules(ts, target.root, allDeclFiles, target.manifest, snapshot.upstream.packages)
-      : { decls: [], modules: new Set() };
+    const env = await prepareEnvironment({
+      root: target.root,
+      manifest: target.manifest,
+      packages,
+      upstream: opts.upstream,
+      resolvedHostVersion: opts.resolvedHostVersion,
+      upstreamCache: opts.upstreamCache,
+      typesRoot: opts.typesRoot,
+    });
 
-  // 快照模式下基于纯源码 AST 核对 declarationFiles / imports / augmentations 未相对 coupling.json 发生结构漂移
-  // （不依赖本地 node_modules 类型，因此仅升级本地依赖而不改源码时不会误判漂移）
-  if (dataMode === 'snapshot') {
-    const structure = collectSourceStructure(ts, target.root, plan.allFiles, plan.allDeclarationFiles, ambient.modules);
-    const drift = diffSourceStructure(snapshot, structure);
-    if (drift.length > 0) {
-      const sections = drift.map((d) => d.section).join('、');
-      const details = drift
-        .flatMap((d) => [...d.added.map((x) => `+ [${d.section}] ${x}`), ...d.removed.map((x) => `- [${d.section}] ${x}`)])
-        .join('\n  ');
-      throw new UnverifiedError(`${COUPLING_FILE} 与当前源码结构不同步（${sections}）：\n  ${details}`, {
-        hint: `请先运行 scan --write 更新 ${COUPLING_FILE}`,
-      });
-    }
-  }
-
-  const extraDeclPackages = allDeclFiles.length > 0 ? collectImportedPackages(ts, allDeclFiles, ambient.modules) : [];
-  const packages = requiredPackages(snapshot, extraDeclPackages);
-
-  const env = await prepareEnvironment({
-    root: target.root,
-    manifest: target.manifest,
-    packages,
-    upstream: opts.upstream,
-    resolvedHostVersion: opts.resolvedHostVersion,
-    upstreamCache: opts.upstreamCache,
-    typesRoot: opts.typesRoot,
-  });
-
-  try {
-    log.info(
-      `包：${snapshot.package}（数据：${dataMode === 'snapshot' ? COUPLING_FILE : '内存扫描'}；配置：${formatUnitsLabel(plan.units)}；环境：${env.label}；TypeScript ${ts.version} / ${tsSource}）`,
-    );
-    const tsFallback = typescriptFallbackNotice({ version: ts.version, source: tsSource, fallbackReason, pluginVersion });
-    if (tsFallback) log.notice(tsFallback);
-    for (const notice of env.notices) log.notice(notice);
-
-    const assembly = await runAssemblyChecks({ root: target.root, manifest: target.manifest, env });
-    for (const notice of assembly.notices) log.notice(notice);
-
-    /** @type {import('../verify-source.mjs').SourceVerifyResult} */
-    let sourceResult = {
-      unitCount: 0,
-      compiledFiles: 0,
-      nonNullBaselineCount: 0,
-      compileViolations: [],
-      nonNullViolations: [],
-      lostAugmentationAnchorViolations: [],
-      undeclaredContextProps: [],
-      localOnlyAugmentations: [],
-      unitImports: new Map(),
-    };
-    /** @type {import('../dts-check.mjs').DtsViolation[]} */
-    const dtsViolations = [];
-    /** @type {Set<string>} */
-    const dtsCheckedFiles = new Set();
-    /** @type {Set<string>} */
-    const dtsSeen = new Set();
-
-    if (env.missingUpstreamPackages.length === 0) {
-      sourceResult = verifyCompileUnits({
-        ts,
-        tsSource,
-        env,
-        root: target.root,
-        units: plan.units,
-        snapshot,
-        ambientModules: ambient.modules,
-      });
-
-      /** @type {Set<string>} */
-      const globalCompileSeen = new Set(
-        sourceResult.compileViolations.filter((v) => v.line === 0).map((v) => `${v.code}\0${v.message}`),
+    try {
+      log.info(
+        `包：${snapshot.package}（数据：${dataMode === 'snapshot' ? COUPLING_FILE : '内存扫描'}；配置：${formatUnitsLabel(plan.units)}；环境：${env.label}；TypeScript ${compiler.version} / ${tsSource}）`,
       );
-      for (const unit of plan.units) {
-        if (unit.declarationFiles.length === 0) continue;
-        const unitKey = unit.tsconfigPath ?? '<default>';
-        const baseImp = sourceResult.unitImports.get(unitKey) ?? snapshot.imports;
-        const declMods = collectDeclaredUpstreamModules(ts, unit.declarationFiles, ambient.modules);
-        const unitImp = declMods.length > 0 ? [...new Set([...baseImp, ...declMods])] : baseImp;
-        const r = runDtsCheck(ts, env, target.root, unit.configDir, unitImp, unit.declarationFiles, unit.options, tsSource, unit.tsconfigRel);
-        for (const f of unit.declarationFiles) dtsCheckedFiles.add(f);
-        for (const v of r.violations) {
-          if (v.line === 0 && globalCompileSeen.has(`${v.code}\0${v.message}`)) continue;
-          const key = `${v.file}:${v.line}\0${v.code}\0${v.message}`;
-          if (!dtsSeen.has(key)) {
-            dtsSeen.add(key);
-            dtsViolations.push(v);
+      const tsFallback = typescriptFallbackNotice({ version: compiler.version, source: tsSource, fallbackReason, pluginVersion });
+      if (tsFallback) log.notice(tsFallback);
+      for (const notice of env.notices) log.notice(notice);
+
+      const assembly = await runAssemblyChecks({ root: target.root, manifest: target.manifest, env });
+      for (const notice of assembly.notices) log.notice(notice);
+
+      /** @type {import('../verify-source.mjs').SourceVerifyResult} */
+      let sourceResult = {
+        unitCount: 0,
+        compiledFiles: 0,
+        nonNullBaselineCount: 0,
+        compileViolations: [],
+        nonNullViolations: [],
+        lostAugmentationAnchorViolations: [],
+        undeclaredContextProps: [],
+        localOnlyAugmentations: [],
+        unitImports: new Map(),
+      };
+      /** @type {import('../dts-check.mjs').DtsViolation[]} */
+      const dtsViolations = [];
+      /** @type {Set<string>} */
+      const dtsCheckedFiles = new Set();
+      /** @type {Set<string>} */
+      const dtsSeen = new Set();
+
+      if (env.missingUpstreamPackages.length === 0) {
+        sourceResult = verifyCompileUnits({
+          compiler,
+          tsSource,
+          env,
+          root: target.root,
+          units: plan.units,
+          snapshot,
+          ambientModules: ambient.modules,
+        });
+
+        /** @type {Set<string>} */
+        const globalCompileSeen = new Set(
+          sourceResult.compileViolations.filter((v) => v.line === 0).map((v) => `${v.code}\0${v.message}`),
+        );
+        for (const unit of plan.units) {
+          if (unit.declarationFiles.length === 0) continue;
+          const unitKey = unit.tsconfigPath ?? '<default>';
+          const baseImp = sourceResult.unitImports.get(unitKey) ?? snapshot.imports;
+          const declMods = collectDeclaredUpstreamModules(compiler, unit.declarationFiles, ambient.modules);
+          const unitImp = declMods.length > 0 ? [...new Set([...baseImp, ...declMods])] : baseImp;
+          const r = runDtsCheck(compiler, env, target.root, unit.configDir, unitImp, unit.declarationFiles, unit.options, tsSource, unit.tsconfigRel);
+          for (const f of unit.declarationFiles) dtsCheckedFiles.add(f);
+          for (const v of r.violations) {
+            if (v.line === 0 && globalCompileSeen.has(`${v.code}\0${v.message}`)) continue;
+            const key = `${v.file}:${v.line}\0${v.code}\0${v.message}`;
+            if (!dtsSeen.has(key)) {
+              dtsSeen.add(key);
+              dtsViolations.push(v);
+            }
           }
         }
       }
-    }
 
-    const totalViolations =
-      assembly.violations.length +
-      env.missingUpstreamPackages.length +
-      sourceResult.compileViolations.length +
-      sourceResult.nonNullViolations.length +
-      sourceResult.lostAugmentationAnchorViolations.length +
-      dtsViolations.length;
+      const totalViolations =
+        assembly.violations.length +
+        env.missingUpstreamPackages.length +
+        sourceResult.compileViolations.length +
+        sourceResult.nonNullViolations.length +
+        sourceResult.lostAugmentationAnchorViolations.length +
+        dtsViolations.length;
 
-    if (totalViolations > 0) {
-      for (const v of assembly.violations) {
-        log.violation(`[${assemblyTag(v.category)}] ${v.message}`);
+      if (totalViolations > 0) {
+        for (const v of assembly.violations) {
+          log.violation(`[${assemblyTag(v.category)}] ${v.message}`);
+        }
+        for (const pkg of env.missingUpstreamPackages) {
+          log.violation(`[装配层/上游缺包] 目标上游版本 ${env.hostVersion ?? opts.upstream} 中不存在静态耦合面引用的子包：${pkg}`);
+        }
+        for (const v of sourceResult.compileViolations) {
+          const at = v.line > 0 ? ` @ ${v.file}:${v.line}` : ` @ ${v.file}`;
+          log.violation(`[单独编译] TS${v.code}: ${v.message}${at}`);
+        }
+        for (const v of sourceResult.nonNullViolations) {
+          log.violation(`[非空约束] ${v.label} 在目标版本变为可空（${v.targetType}） @ ${v.file}:${v.line}`);
+        }
+        for (const v of sourceResult.lostAugmentationAnchorViolations) {
+          log.violation(
+            `[重声明锚定] 上游已删除插件本地重声明的成员 ${v.module}#${v.interface}.${v.member}（参照基线存在上游定义，目标版本仅剩本地声明） @ ${v.file}:${v.line}`,
+          );
+        }
+        for (const v of dtsViolations) {
+          const at = v.line > 0 ? ` @ ${v.file}:${v.line}` : ` @ ${v.file}`;
+          log.violation(`[独立 .d.ts] TS${v.code}: ${v.message}${at}`);
+        }
+        if (env.missingUpstreamPackages.length === 0) {
+          printNonBlockingNotices(snapshot, memoryScan, sourceResult.undeclaredContextProps, sourceResult.localOnlyAugmentations, target.manifest);
+        }
+        return EXIT_VIOLATION;
       }
-      for (const pkg of env.missingUpstreamPackages) {
-        log.violation(`[装配层/上游缺包] 目标上游版本 ${env.hostVersion ?? opts.upstream} 中不存在静态耦合面引用的子包：${pkg}`);
-      }
-      for (const v of sourceResult.compileViolations) {
-        const at = v.line > 0 ? ` @ ${v.file}:${v.line}` : ` @ ${v.file}`;
-        log.violation(`[单独编译] TS${v.code}: ${v.message}${at}`);
-      }
-      for (const v of sourceResult.nonNullViolations) {
-        log.violation(`[非空约束] ${v.label} 在目标版本变为可空（${v.targetType}） @ ${v.file}:${v.line}`);
-      }
-      for (const v of sourceResult.lostAugmentationAnchorViolations) {
-        log.violation(
-          `[重声明锚定] 上游已删除插件本地重声明的成员 ${v.module}#${v.interface}.${v.member}（参照基线存在上游定义，目标版本仅剩本地声明） @ ${v.file}:${v.line}`,
-        );
-      }
-      for (const v of dtsViolations) {
-        const at = v.line > 0 ? ` @ ${v.file}:${v.line}` : ` @ ${v.file}`;
-        log.violation(`[独立 .d.ts] TS${v.code}: ${v.message}${at}`);
-      }
-      if (env.missingUpstreamPackages.length === 0) {
-        printNonBlockingNotices(snapshot, memoryScan, sourceResult.undeclaredContextProps, sourceResult.localOnlyAugmentations, target.manifest);
-      }
-      return EXIT_VIOLATION;
-    }
 
-    const assemblyParts = [];
-    if (assembly.checkedLockstep > 0) assemblyParts.push(`lockstep ${assembly.alignedVersion ?? 'aligned'}`);
-    if (assembly.checkedEngines) assemblyParts.push('engines.dsh');
-    if (assembly.checkedClientInject > 0) assemblyParts.push(`client.inject(${assembly.checkedClientInject})`);
-    if (assembly.checkedBundlePatch > 0) assemblyParts.push(`bundle.patch(${assembly.checkedBundlePatch})`);
-    if (assemblyParts.length > 0) {
-      log.ok(`装配层检查通过（${assemblyParts.join('、')}）`);
-    }
+      const assemblyParts = [];
+      if (assembly.checkedLockstep > 0) assemblyParts.push(`lockstep ${assembly.alignedVersion ?? 'aligned'}`);
+      if (assembly.checkedEngines) assemblyParts.push('engines.dsh');
+      if (assembly.checkedClientInject > 0) assemblyParts.push(`client.inject(${assembly.checkedClientInject})`);
+      if (assembly.checkedBundlePatch > 0) assemblyParts.push(`bundle.patch(${assembly.checkedBundlePatch})`);
+      if (assemblyParts.length > 0) {
+        log.ok(`装配层检查通过（${assemblyParts.join('、')}）`);
+      }
 
-    if (sourceResult.compiledFiles > 0) {
-      const nnPart = sourceResult.nonNullBaselineCount > 0 ? `，非空基线 ${sourceResult.nonNullBaselineCount} 条` : '';
-      log.ok(`单独编译通过（${sourceResult.unitCount} 个编译单元，${sourceResult.compiledFiles} 个源文件${nnPart}）`);
-    } else {
-      log.notice('无 TypeScript 源码耦合面（耦合面位于 package.json、独立 .d.ts 或运行层，静态类型契约不覆盖运行期行为）');
+      if (sourceResult.compiledFiles > 0) {
+        const nnPart = sourceResult.nonNullBaselineCount > 0 ? `，非空基线 ${sourceResult.nonNullBaselineCount} 条` : '';
+        log.ok(`单独编译通过（${sourceResult.unitCount} 个编译单元，${sourceResult.compiledFiles} 个源文件${nnPart}）`);
+      } else {
+        log.notice('无 TypeScript 源码耦合面（耦合面位于 package.json、独立 .d.ts 或运行层，静态类型契约不覆盖运行期行为）');
+      }
+      if (dtsCheckedFiles.size > 0) {
+        log.ok(`独立 .d.ts 检查通过（${dtsCheckedFiles.size} 个文件）`);
+      }
+      printNonBlockingNotices(snapshot, memoryScan, sourceResult.undeclaredContextProps, sourceResult.localOnlyAugmentations, target.manifest);
+      return EXIT_OK;
+    } finally {
+      await env.dispose();
     }
-    if (dtsCheckedFiles.size > 0) {
-      log.ok(`独立 .d.ts 检查通过（${dtsCheckedFiles.size} 个文件）`);
-    }
-    printNonBlockingNotices(snapshot, memoryScan, sourceResult.undeclaredContextProps, sourceResult.localOnlyAugmentations, target.manifest);
-    return EXIT_OK;
   } finally {
-    await env.dispose();
+    compiler.dispose();
   }
 }
 

@@ -18,7 +18,18 @@ import { readFileSync } from 'node:fs';
 import { IDENT_RE } from './coupling.mjs';
 import { UnverifiedError } from './errors.mjs';
 import { relPath } from './sources.mjs';
+import {
+  declarationFileName,
+  forEachChildNode,
+  getUnionOrIntersectionTypes,
+  signatureParameters,
+  typeAliasSymbol,
+  typeIsUnionOrIntersection,
+  typeMembers,
+  typeSymbol,
+} from './ts-compiler.mjs';
 
+/** @typedef {import('./ts-compiler.mjs').CompilerSession} CompilerSession */
 /** @typedef {typeof import('typescript')} TS */
 /** @typedef {import('./extract.mjs').ImplicitDep} ImplicitDep */
 
@@ -51,15 +62,15 @@ export function detectImplicit(api) {
   const TF = ts.TypeFlags;
 
   /** @param {import('typescript').Declaration} d */
-  const inUpstream = (d) => d.getSourceFile().fileName.replace(/\\/g, '/').includes('/node_modules/@deepseek-ai/');
+  const inUpstream = (d) => declarationFileName(d).replace(/\\/g, '/').includes('/node_modules/@deepseek-ai/');
 
   /** @param {import('typescript').Type} type @param {number} [depth] @returns {boolean} */
   function involvesUpstream(type, depth = 0) {
     if (depth > 4) return false;
     if (nameType(type)) return true;
-    const syms = [type.aliasSymbol, type.getSymbol()].filter((s) => s !== undefined);
+    const syms = [typeAliasSymbol(type), typeSymbol(type)].filter((s) => s !== undefined);
     if (syms.some((s) => (s.declarations ?? []).some(inUpstream))) return true;
-    if (type.isUnionOrIntersection()) return type.types.some((t) => involvesUpstream(t, depth + 1));
+    if (typeIsUnionOrIntersection(type)) return getUnionOrIntersectionTypes(type).some((t) => involvesUpstream(t, depth + 1));
     if (type.flags & TF.Object && /** @type {import('typescript').ObjectType} */ (type).objectFlags & ts.ObjectFlags.Reference) {
       return checker.getTypeArguments(/** @type {import('typescript').TypeReference} */ (type)).some((t) => involvesUpstream(t, depth + 1));
     }
@@ -71,7 +82,7 @@ export function detectImplicit(api) {
     const c = /** @type {{ isArrayType?: (x: import('typescript').Type) => boolean, isTupleType?: (x: import('typescript').Type) => boolean }} */ (/** @type {unknown} */ (checker));
     if (typeof c.isArrayType === 'function' && c.isArrayType(t)) return true;
     if (typeof c.isTupleType === 'function' && c.isTupleType(t)) return true;
-    const name = t.getSymbol()?.name;
+    const name = typeSymbol(t)?.name;
     return name === 'Array' || name === 'ReadonlyArray';
   };
 
@@ -124,7 +135,7 @@ export function detectImplicit(api) {
     if (!ctxType) return false;
     const index = fn.parameters.indexOf(param);
     for (const sig of checker.getSignaturesOfType(ctxType, ts.SignatureKind.Call)) {
-      const ps = sig.getParameters();
+      const ps = signatureParameters(sig);
       if (index < ps.length && involvesUpstream(checker.getTypeOfSymbol(ps[index]))) return true;
     }
     return false;
@@ -132,7 +143,7 @@ export function detectImplicit(api) {
 
   /** @param {import('typescript').Type} t */
   const isLiteralUnion = (t) => {
-    const ms = t.isUnion() ? t.types : [t];
+    const ms = typeMembers(t);
     return ms.length > 0 && ms.every((m) => !!(m.flags & (TF.StringLiteral | TF.NumberLiteral)));
   };
 
@@ -203,7 +214,7 @@ export function detectImplicit(api) {
       if (ts.isNonNullExpression(node) && (anchored(node.expression) || involvesUpstream(checker.getTypeAtLocation(node.expression)))) {
         add('nonnull', node, node.getText(sf));
       }
-      ts.forEachChild(node, visit);
+      forEachChildNode(ts, node, visit);
     };
     visit(sf);
   }
@@ -281,12 +292,13 @@ export function localContextInjectImplicitDeps(sites, excludedNames) {
 /**
  * 在测试文件中收集 `defineSeamTest('id', ...)` 的 ID 及用户定义测试文件列表。
  * 语法错误或第一个参数不是字符串字面量 → exit 2。
- * @param {TS} ts
+ * @param {CompilerSession} compiler
  * @param {string} root
  * @param {string[]} files
  * @returns {{ ids: Map<string, string[]>, seamTestFiles: string[] }}
  */
-export function collectSeamTestIds(ts, root, files) {
+export function collectSeamTestIds(compiler, root, files) {
+  const { ts } = compiler;
   /** @type {Map<string, string[]>} */
   const ids = new Map();
   /** @type {string[]} */
@@ -296,18 +308,13 @@ export function collectSeamTestIds(ts, root, files) {
     if (!text.includes('defineSeamTest') && !text.includes('runSeamTests')) continue;
     const rel = relPath(root, file);
     seamTestFiles.push(rel);
-    const check = ts.transpileModule(text, {
-      fileName: file,
-      reportDiagnostics: true,
-      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.Preserve },
-    });
-    const syntax = (check.diagnostics ?? []).filter((d) => d.category === ts.DiagnosticCategory.Error);
+    const syntax = compiler.checkSyntaxOnly(file, text);
     if (syntax.length > 0) {
       const d = syntax[0];
-      const line = d.file && d.start !== undefined ? d.file.getLineAndCharacterOfPosition(d.start).line + 1 : 0;
-      throw new UnverifiedError(`测试文件语法错误：${rel}:${line}（${ts.flattenDiagnosticMessageText(d.messageText, ' ')}）`);
+      const line = d.file && d.start !== undefined ? d.line : 0;
+      throw new UnverifiedError(`测试文件语法错误：${rel}:${line}（${d.message}）`);
     }
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+    const sf = compiler.createSourceFile(file, text);
     /** @param {import('typescript').Node} node */
     const visit = (node) => {
       if (ts.isCallExpression(node)) {
@@ -324,7 +331,7 @@ export function collectSeamTestIds(ts, root, files) {
           ids.set(first.text, list);
         }
       }
-      ts.forEachChild(node, visit);
+      forEachChildNode(ts, node, visit);
     };
     visit(sf);
   }

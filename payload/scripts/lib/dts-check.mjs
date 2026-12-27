@@ -4,10 +4,12 @@
 
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { createVirtualHost, findPackageDir, isPluginSourcePath } from './env.mjs';
+import { findPackageDir, isPluginSourcePath } from './env.mjs';
 import { UnverifiedError } from './errors.mjs';
 import { MODULE_RE, isDeclarationFile, relPath } from './sources.mjs';
+import { createCompilerSession, isCompilerSession } from './ts-compiler.mjs';
 
+/** @typedef {import('./ts-compiler.mjs').CompilerSession} CompilerSession */
 /** @typedef {typeof import('typescript')} TS */
 /** @typedef {{ file: string, line: number, code: number, message: string }} DtsViolation */
 /** @typedef {{ checked: number, violations: DtsViolation[] }} DtsCheckResult */
@@ -51,7 +53,7 @@ function availableTypes(configDir, envRoot, configured, typeRoots) {
 
 /**
  * 检查单个编译单元内插件手写独立 .d.ts 的语法正确性、引用完整性与声明合并冲突。
- * @param {TS} ts
+ * @param {CompilerSession | TS} compilerOrTs
  * @param {import('./env.mjs').Environment} env
  * @param {string} pluginRoot
  * @param {string} configDir
@@ -62,113 +64,125 @@ function availableTypes(configDir, envRoot, configured, typeRoots) {
  * @param {string | null} [tsconfigRel]
  * @returns {DtsCheckResult}
  */
-export function runDtsCheck(ts, env, pluginRoot, configDir, imports, declarationFiles, pluginOptions, tsSource = 'plugin', tsconfigRel = null) {
+export function runDtsCheck(compilerOrTs, env, pluginRoot, configDir, imports, declarationFiles, pluginOptions, tsSource = 'plugin', tsconfigRel = null) {
   if (declarationFiles.length === 0) {
     return { checked: 0, violations: [] };
   }
-  for (const file of declarationFiles) {
-    if (!existsSync(file)) {
-      throw new UnverifiedError(`coupling.json 中记录的独立声明文件不存在：${relPath(pluginRoot, file)}`, {
-        hint: '请运行 scan --write 更新 coupling.json',
-      });
+  const ownSession = isCompilerSession(compilerOrTs) ? null : createCompilerSession(compilerOrTs);
+  const compiler = ownSession ?? /** @type {CompilerSession} */ (compilerOrTs);
+  const { ts } = compiler;
+  try {
+    for (const file of declarationFiles) {
+      if (!existsSync(file)) {
+        throw new UnverifiedError(`coupling.json 中记录的独立声明文件不存在：${relPath(pluginRoot, file)}`, {
+          hint: '请运行 scan --write 更新 coupling.json',
+        });
+      }
     }
-  }
 
-  /** @type {string[]} */
-  const entryLines = [];
-  const emitted = new Set();
-  const hasCordis = imports.includes(CORDIS) || findPackageDir(env.envRoot, CORDIS) !== null || findPackageDir(configDir, CORDIS) !== null;
-  if (hasCordis) {
-    entryLines.push(`import type {} from ${JSON.stringify(CORDIS)};`);
-    emitted.add(CORDIS);
-  }
-  for (const mod of imports) {
-    if (!MODULE_RE.test(mod) || emitted.has(mod)) continue;
-    emitted.add(mod);
-    entryLines.push(`import type {} from ${JSON.stringify(mod)};`);
-  }
-  const virtualFile = join(env.mode === 'local' ? configDir : env.envRoot, DTS_ENTRY_BASENAME);
-  const virtualContent = (entryLines.length > 0 ? entryLines.join('\n') : 'export {};') + '\n';
-
-  /** @type {import('typescript').CompilerOptions} */
-  const options = {
-    target: pluginOptions.target ?? ts.ScriptTarget.ES2022,
-    module: pluginOptions.module ?? ts.ModuleKind.NodeNext,
-    moduleResolution: pluginOptions.moduleResolution ?? ts.ModuleResolutionKind.NodeNext,
-    strict: pluginOptions.strict ?? true,
-    skipLibCheck: false,
-    noEmit: true,
-  };
-  if (pluginOptions.types !== undefined) {
-    options.types = availableTypes(configDir, env.envRoot, pluginOptions.types, pluginOptions.typeRoots);
-  }
-  if (pluginOptions.typeRoots !== undefined) options.typeRoots = pluginOptions.typeRoots;
-  if (pluginOptions.lib) options.lib = pluginOptions.lib;
-  if (pluginOptions.jsx !== undefined) options.jsx = pluginOptions.jsx;
-  if (pluginOptions.baseUrl) options.baseUrl = pluginOptions.baseUrl;
-  if (pluginOptions.paths) {
-    options.paths = pluginOptions.paths;
-    const basePath = /** @type {{ pathsBasePath?: string }} */ (pluginOptions).pathsBasePath;
-    if (basePath) /** @type {{ pathsBasePath?: string }} */ (options).pathsBasePath = basePath;
-  }
-  if (pluginOptions.ignoreDeprecations) {
-    options.ignoreDeprecations = pluginOptions.ignoreDeprecations;
-  } else {
-    const major = Number(ts.versionMajorMinor.split('.')[0]);
-    if (tsSource === 'tool' && major >= 6) options.ignoreDeprecations = '6.0';
-  }
-  if (pluginOptions.exactOptionalPropertyTypes) options.exactOptionalPropertyTypes = true;
-  if (pluginOptions.noUncheckedIndexedAccess) options.noUncheckedIndexedAccess = true;
-
-  const host = createVirtualHost(ts, env, configDir, options, virtualFile, virtualContent);
-  const canon = (/** @type {string} */ f) => host.getCanonicalFileName(resolve(f));
-  const virtualCanon = canon(virtualFile);
-  // 虚拟显式导入入口放在最前面，保证上游模块声明先于插件独立 .d.ts 加载
-  const program = ts.createProgram({ rootNames: [virtualFile, ...declarationFiles], options, host });
-
-  // 先检查独立 .d.ts 语法错误（exit 2）
-  for (const file of declarationFiles) {
-    const sf = program.getSourceFile(file);
-    if (!sf) continue;
-    const syn = program.getSyntacticDiagnostics(sf).filter((d) => d.category === ts.DiagnosticCategory.Error);
-    if (syn.length > 0) {
-      const d = syn[0];
-      const line = d.start !== undefined ? sf.getLineAndCharacterOfPosition(d.start).line + 1 : 0;
-      const msg = ts.flattenDiagnosticMessageText(d.messageText, ' ');
-      throw new UnverifiedError(`独立声明文件语法错误：${relPath(pluginRoot, sf.fileName)}:${line}（TS${d.code}: ${msg}）`, {
-        hint: '请先修复独立 .d.ts 语法错误后再运行 verify',
-      });
+    /** @type {string[]} */
+    const entryLines = [];
+    const emitted = new Set();
+    const hasCordis = imports.includes(CORDIS) || findPackageDir(env.envRoot, CORDIS) !== null || findPackageDir(configDir, CORDIS) !== null;
+    if (hasCordis) {
+      entryLines.push(`import type {} from ${JSON.stringify(CORDIS)};`);
+      emitted.add(CORDIS);
     }
-  }
-
-  const diagnostics = ts.getPreEmitDiagnostics(program).filter((d) => d.category === ts.DiagnosticCategory.Error);
-
-  /** @type {DtsViolation[]} */
-  const violations = [];
-  /** @type {Set<string>} */
-  const seen = new Set();
-
-  for (const d of diagnostics) {
-    const message = ts.flattenDiagnosticMessageText(d.messageText, ' ');
-    if (!d.file) {
-      const file = tsconfigRel ?? 'tsconfig.json';
-      const dedup = `<global>\0${d.code}\0${message}`;
-      if (seen.has(dedup)) continue;
-      seen.add(dedup);
-      violations.push({ file, line: 0, code: d.code, message });
-      continue;
+    for (const mod of imports) {
+      if (!MODULE_RE.test(mod) || emitted.has(mod)) continue;
+      emitted.add(mod);
+      entryLines.push(`import type {} from ${JSON.stringify(mod)};`);
     }
-    if (canon(d.file.fileName) === virtualCanon) continue;
-    if (!isPluginSourcePath(d.file.fileName, pluginRoot)) continue;
-    if (!isDeclarationFile(d.file.fileName)) continue;
+    const virtualFile = join(env.mode === 'local' ? configDir : env.envRoot, DTS_ENTRY_BASENAME);
+    const virtualContent = (entryLines.length > 0 ? entryLines.join('\n') : 'export {};') + '\n';
 
-    const line = d.file.getLineAndCharacterOfPosition(d.start ?? 0).line + 1;
-    const rel = relPath(pluginRoot, d.file.fileName);
-    const dedup = `${rel}:${line}\0${d.code}\0${message}`;
-    if (seen.has(dedup)) continue;
-    seen.add(dedup);
-    violations.push({ file: rel, line, code: d.code, message });
+    /** @type {import('typescript').CompilerOptions} */
+    const options = {
+      target: pluginOptions.target ?? ts.ScriptTarget.ES2022,
+      module: pluginOptions.module ?? ts.ModuleKind.NodeNext,
+      moduleResolution: pluginOptions.moduleResolution ?? ts.ModuleResolutionKind.NodeNext,
+      strict: pluginOptions.strict ?? true,
+      skipLibCheck: false,
+      noEmit: true,
+    };
+    if (pluginOptions.types !== undefined) {
+      options.types = availableTypes(configDir, env.envRoot, pluginOptions.types, pluginOptions.typeRoots);
+    }
+    if (pluginOptions.typeRoots !== undefined) options.typeRoots = pluginOptions.typeRoots;
+    if (pluginOptions.lib) options.lib = pluginOptions.lib;
+    if (pluginOptions.jsx !== undefined) options.jsx = pluginOptions.jsx;
+    if (pluginOptions.baseUrl) options.baseUrl = pluginOptions.baseUrl;
+    if (pluginOptions.paths) {
+      options.paths = pluginOptions.paths;
+      const basePath = /** @type {{ pathsBasePath?: string }} */ (pluginOptions).pathsBasePath;
+      if (basePath) /** @type {{ pathsBasePath?: string }} */ (options).pathsBasePath = basePath;
+    }
+    if (pluginOptions.ignoreDeprecations) {
+      options.ignoreDeprecations = pluginOptions.ignoreDeprecations;
+    } else if (tsSource === 'tool' && compiler.majorVersion >= 6) {
+      options.ignoreDeprecations = '6.0';
+    }
+    if (pluginOptions.exactOptionalPropertyTypes) options.exactOptionalPropertyTypes = true;
+    if (pluginOptions.noUncheckedIndexedAccess) options.noUncheckedIndexedAccess = true;
+
+    // 虚拟显式导入入口放在最前面，保证上游模块声明先于插件独立 .d.ts 加载
+    const program = compiler.createProgram({
+      rootNames: [virtualFile, ...declarationFiles],
+      options,
+      configDir,
+      env,
+      virtualFiles: new Map([[virtualFile, virtualContent]]),
+    });
+    try {
+      const canon = (/** @type {string} */ f) => program.getCanonicalFileName(resolve(f));
+      const virtualCanon = canon(virtualFile);
+
+      // 先检查独立 .d.ts 语法错误（exit 2）
+      for (const file of declarationFiles) {
+        const sf = program.getSourceFile(file);
+        if (!sf) continue;
+        const syn = program.getSyntacticDiagnostics(sf);
+        if (syn.length > 0) {
+          const d = syn[0];
+          const line = d.start !== undefined ? d.line : 0;
+          throw new UnverifiedError(`独立声明文件语法错误：${relPath(pluginRoot, sf.fileName)}:${line}（TS${d.code}: ${d.message}）`, {
+            hint: '请先修复独立 .d.ts 语法错误后再运行 verify',
+          });
+        }
+      }
+
+      const diagnostics = program.getPreEmitErrorDiagnostics();
+
+      /** @type {DtsViolation[]} */
+      const violations = [];
+      /** @type {Set<string>} */
+      const seen = new Set();
+
+      for (const d of diagnostics) {
+        if (!d.fileName) {
+          const file = tsconfigRel ?? 'tsconfig.json';
+          const dedup = `<global>\0${d.code}\0${d.message}`;
+          if (seen.has(dedup)) continue;
+          seen.add(dedup);
+          violations.push({ file, line: 0, code: d.code, message: d.message });
+          continue;
+        }
+        if (canon(d.fileName) === virtualCanon) continue;
+        if (!isPluginSourcePath(d.fileName, pluginRoot)) continue;
+        if (!isDeclarationFile(d.fileName)) continue;
+
+        const rel = relPath(pluginRoot, d.fileName);
+        const dedup = `${rel}:${d.line}\0${d.code}\0${d.message}`;
+        if (seen.has(dedup)) continue;
+        seen.add(dedup);
+        violations.push({ file: rel, line: d.line, code: d.code, message: d.message });
+      }
+
+      return { checked: declarationFiles.length, violations };
+    } finally {
+      program.dispose();
+    }
+  } finally {
+    ownSession?.dispose();
   }
-
-  return { checked: declarationFiles.length, violations };
 }

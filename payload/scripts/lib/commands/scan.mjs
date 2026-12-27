@@ -22,6 +22,7 @@ import { log } from '../log.mjs';
 import { manifestAdvisory } from '../package-json.mjs';
 import { formatLocalOnlyAugmentationGroup, groupLocalOnlyAugmentations } from '../path-model.mjs';
 import { discoverWorkspacePlugins, runRecursiveOnPlugins } from '../recursive.mjs';
+import { createCompilerSession } from '../ts-compiler.mjs';
 import { loadTypeScript, typescriptFallbackNotice } from '../ts-loader.mjs';
 
 /** @type {import('../args.mjs').CommandSpec} */
@@ -196,57 +197,62 @@ export function runScanOnTarget(target, opts) {
         hint: '请先运行 scan --write 生成 coupling.json',
       });
     }
-    const explicitTsconfigs = opts.tsconfigs ?? disk.tsconfig ?? null;
-    const scan = scanPlugin(target, { explicitTsconfigs });
-    const fresh = buildSnapshot(scan);
-    printTsFallbackNotice(scan.typescript);
-    const diffs = diffSnapshots(disk, fresh);
-    let code = EXIT_OK;
-    if (diffs.length > 0) {
-      code = EXIT_VIOLATION;
-      log.violation(`${COUPLING_FILE} 与源码不同步：`);
-      for (const d of diffs) {
-        log.violationDetail(`[${d.section}]`, 1);
-        for (const a of d.added) log.violationDetail(`+ ${a}`, 2);
-        for (const r of d.removed) log.violationDetail(`- ${r}`, 2);
+    const loaded = loadTypeScript(target.root);
+    const compiler = createCompilerSession(loaded);
+    try {
+      const explicitTsconfigs = opts.tsconfigs ?? disk.tsconfig ?? null;
+      const scan = scanPlugin(target, { explicitTsconfigs, compiler, loadedTs: loaded });
+      const fresh = buildSnapshot(scan);
+      printTsFallbackNotice(scan.typescript);
+      const diffs = diffSnapshots(disk, fresh);
+      let code = EXIT_OK;
+      if (diffs.length > 0) {
+        code = EXIT_VIOLATION;
+        log.violation(`${COUPLING_FILE} 与源码不同步：`);
+        for (const d of diffs) {
+          log.violationDetail(`[${d.section}]`, 1);
+          for (const a of d.added) log.violationDetail(`+ ${a}`, 2);
+          for (const r of d.removed) log.violationDetail(`- ${r}`, 2);
+        }
+      } else {
+        log.ok(`${COUPLING_FILE} 与源码同步（TypeScript ${scan.typescript.version} / ${scan.typescript.source}）`);
       }
-    } else {
-      log.ok(`${COUPLING_FILE} 与源码同步（TypeScript ${scan.typescript.version} / ${scan.typescript.source}）`);
-    }
-    printLocalOnlyAugmentations(scan.localOnlyAugmentations, fresh.injectedServices);
+      printLocalOnlyAugmentations(scan.localOnlyAugmentations, fresh.injectedServices);
 
-    if (!opts.implicit) {
-      if (scan.implicit.length > 0) {
-        log.notice(`检测到 ${scan.implicit.length} 处隐含依赖（--check 默认仅提示，加 --implicit 开启门禁）：`);
-        for (const item of scan.implicit) log.detail(`${item.id}  (${item.file}:${item.line})`, 1);
+      if (!opts.implicit) {
+        if (scan.implicit.length > 0) {
+          log.notice(`检测到 ${scan.implicit.length} 处隐含依赖（--check 默认仅提示，加 --implicit 开启门禁）：`);
+          for (const item of scan.implicit) log.detail(`${item.id}  (${item.file}:${item.line})`, 1);
+        }
+        return code;
+      }
+
+      const { ids: testIds, seamTestFiles } = collectSeamTestIds(compiler, target.root, scan.seamTestFiles);
+      if (seamTestFiles.length === 0) {
+        throw new UnverifiedError('开启 --implicit 门禁但未找到用户定义测试文件（需包含 runSeamTests 或 defineSeamTest）', {
+          hint: '请在 tests/ 下编写用户定义测试，并使用 defineSeamTest(id, fn) 覆盖隐含依赖',
+        });
+      }
+      const implicitSet = new Set(scan.implicit.map((x) => x.id));
+      const uncovered = scan.implicit.filter((x) => !testIds.has(x.id));
+      const stale = [...testIds.entries()].filter(([id]) => !implicitSet.has(id));
+      if (uncovered.length > 0) {
+        code = EXIT_VIOLATION;
+        log.violation(`存在 ${uncovered.length} 处未被 defineSeamTest 覆盖的隐含依赖：`);
+        for (const u of uncovered) log.violationDetail(`${u.id}  (${u.file}:${u.line})`, 1);
+      }
+      if (stale.length > 0) {
+        code = EXIT_VIOLATION;
+        log.violation(`存在 ${stale.length} 条已失效的 defineSeamTest 条目：`);
+        for (const [id, sites] of stale) log.violationDetail(`${id}  (${sites.join(', ')})`, 1);
+      }
+      if (uncovered.length === 0 && stale.length === 0) {
+        log.ok(`隐含依赖覆盖校验通过（${scan.implicit.length} 处）`);
       }
       return code;
+    } finally {
+      compiler.dispose();
     }
-
-    const { ts } = loadTypeScript(target.root);
-    const { ids: testIds, seamTestFiles } = collectSeamTestIds(ts, target.root, scan.seamTestFiles);
-    if (seamTestFiles.length === 0) {
-      throw new UnverifiedError('开启 --implicit 门禁但未找到用户定义测试文件（需包含 runSeamTests 或 defineSeamTest）', {
-        hint: '请在 tests/ 下编写用户定义测试，并使用 defineSeamTest(id, fn) 覆盖隐含依赖',
-      });
-    }
-    const implicitSet = new Set(scan.implicit.map((x) => x.id));
-    const uncovered = scan.implicit.filter((x) => !testIds.has(x.id));
-    const stale = [...testIds.entries()].filter(([id]) => !implicitSet.has(id));
-    if (uncovered.length > 0) {
-      code = EXIT_VIOLATION;
-      log.violation(`存在 ${uncovered.length} 处未被 defineSeamTest 覆盖的隐含依赖：`);
-      for (const u of uncovered) log.violationDetail(`${u.id}  (${u.file}:${u.line})`, 1);
-    }
-    if (stale.length > 0) {
-      code = EXIT_VIOLATION;
-      log.violation(`存在 ${stale.length} 条已失效的 defineSeamTest 条目：`);
-      for (const [id, sites] of stale) log.violationDetail(`${id}  (${sites.join(', ')})`, 1);
-    }
-    if (uncovered.length === 0 && stale.length === 0) {
-      log.ok(`隐含依赖覆盖校验通过（${scan.implicit.length} 处）`);
-    }
-    return code;
   }
 
   // 默认：只打印摘要

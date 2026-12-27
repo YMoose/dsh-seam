@@ -7,8 +7,9 @@ import { UnverifiedError } from './errors.mjs';
 
 /**
  * @typedef {typeof import('typescript')} TS
+ * @typedef {'classic'} CompilerBackend
  * @typedef {'not-installed' | 'unsupported-version'} TsFallbackReason
- * @typedef {{ ts: TS, source: 'plugin' | 'tool', fallbackReason: TsFallbackReason | null, pluginVersion: string | null }} LoadedTypeScript
+ * @typedef {{ ts: TS, backend: CompilerBackend, source: 'plugin' | 'tool', fallbackReason: TsFallbackReason | null, pluginVersion: string | null }} LoadedTypeScript
  */
 
 /**
@@ -54,12 +55,13 @@ export function loadTypeScript(pluginRoot) {
   /** @type {LoadedTypeScript | undefined} */
   let result;
   if (fromPlugin.ts) {
-    result = { ts: fromPlugin.ts, source: 'plugin', fallbackReason: null, pluginVersion: fromPlugin.pluginVersion };
+    result = { ts: fromPlugin.ts, backend: 'classic', source: 'plugin', fallbackReason: null, pluginVersion: fromPlugin.pluginVersion };
   } else {
     const fromTool = tryLoadDetailed(import.meta.url);
     if (fromTool.ts) {
       result = {
         ts: fromTool.ts,
+        backend: 'classic',
         source: 'tool',
         fallbackReason: fromPlugin.reason,
         pluginVersion: fromPlugin.pluginVersion,

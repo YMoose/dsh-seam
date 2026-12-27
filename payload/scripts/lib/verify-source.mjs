@@ -5,11 +5,14 @@
 //   3. 对照参照基线中的 nonNull 约束，在目标版本 ts.Program 上按精确 file:line 拦截上游非空字段变可空。
 
 import { fieldPathKey, pathLabel } from './coupling.mjs';
-import { createSourceVerifyHost, isPluginSourcePath } from './env.mjs';
+import { isPluginSourcePath } from './env.mjs';
 import { UnverifiedError } from './errors.mjs';
 import { createPathModel, resolveScriptDeclaredUpstreamFiles } from './path-model.mjs';
 import { isDeclarationFile, relPath } from './sources.mjs';
+import { forEachChildNode } from './ts-compiler.mjs';
 
+/** @typedef {import('./ts-compiler.mjs').CompilerSession} CompilerSession */
+/** @typedef {import('./ts-compiler.mjs').CompilerDiagnostic} CompilerDiagnostic */
 /** @typedef {typeof import('typescript')} TS */
 /** @typedef {{ file: string, line: number, code: number, message: string, tsconfig: string | null }} CompileViolation */
 /** @typedef {{ label: string, targetType: string, file: string, line: number }} NonNullViolation */
@@ -30,19 +33,18 @@ import { isDeclarationFile, relPath } from './sources.mjs';
 
 /**
  * 构造验证期编译选项：保留编译单元自身的严格度与环境选项，强制 noEmit 与 skipLibCheck，移除构建/增量产物标志。
- * @param {TS} ts
+ * @param {CompilerSession} compiler
  * @param {'plugin' | 'tool'} tsSource
  * @param {import('typescript').CompilerOptions} base
  * @returns {import('typescript').CompilerOptions}
  */
-function verifyCompilerOptionsFor(ts, tsSource, base) {
+function verifyCompilerOptionsFor(compiler, tsSource, base) {
   /** @type {import('typescript').CompilerOptions} */
   const opts = { ...base };
   opts.noEmit = true;
   opts.skipLibCheck = true;
   // 回退至工具侧 TS 6.x 检查旧版 TS 5.x 配置（如 baseUrl）时，避免因工具侧内核升级引入 TS5101/TS5107 误报
-  const major = Number(ts.versionMajorMinor.split('.')[0]);
-  if (tsSource === 'tool' && major >= 6 && opts.ignoreDeprecations === undefined) {
+  if (tsSource === 'tool' && compiler.majorVersion >= 6 && opts.ignoreDeprecations === undefined) {
     opts.ignoreDeprecations = '6.0';
   }
   delete opts.composite;
@@ -76,7 +78,7 @@ function findNodeAtPosition(ts, sf, pos) {
   const visit = (node) => {
     if (pos < node.getStart(sf) || pos >= node.end) return;
     best = node;
-    ts.forEachChild(node, visit);
+    forEachChildNode(ts, node, visit);
   };
   visit(sf);
   return best;
@@ -87,7 +89,7 @@ function findNodeAtPosition(ts, sf, pos) {
  * 若是则返回被访问的属性名，否则返回 null。
  * @param {TS} ts
  * @param {ReturnType<typeof createPathModel>} model
- * @param {import('typescript').Diagnostic} diag
+ * @param {CompilerDiagnostic} diag
  * @returns {string | null}
  */
 function extractContextMissingProp(ts, model, diag) {
@@ -254,7 +256,7 @@ function checkNonNullBaseline(ts, model, root, codeFiles, nonNullKeys, effective
           }
         }
       }
-      ts.forEachChild(node, visit);
+      forEachChildNode(ts, node, visit);
     };
     visit(sf);
   }
@@ -265,7 +267,7 @@ function checkNonNullBaseline(ts, model, root, codeFiles, nonNullKeys, effective
 /**
  * 对插件包的全部编译单元分别执行源码单独编译、Context TS2339 归因与 nonNull 基线核对。
  * @param {object} params
- * @param {TS} params.ts
+ * @param {CompilerSession} params.compiler
  * @param {'plugin' | 'tool'} [params.tsSource]
  * @param {import('./env.mjs').Environment} params.env
  * @param {string} params.root
@@ -275,7 +277,8 @@ function checkNonNullBaseline(ts, model, root, codeFiles, nonNullKeys, effective
  * @returns {SourceVerifyResult}
  */
 export function verifyCompileUnits(params) {
-  const { ts, tsSource = 'plugin', env, root, units, snapshot, ambientModules } = params;
+  const { compiler, tsSource = 'plugin', env, root, units, snapshot, ambientModules } = params;
+  const { ts } = compiler;
   const declaredContextProps = new Set(snapshot.contextProperties.declared);
   const nonNullKeys = collectNonNullBaselineKeys(snapshot);
   /** @type {Set<string>} */
@@ -319,138 +322,131 @@ export function verifyCompileUnits(params) {
       continue;
     }
 
-    const options = verifyCompilerOptionsFor(ts, tsSource, unit.options);
-    const host = createSourceVerifyHost(ts, env, unit.configDir, options);
+    const options = verifyCompilerOptionsFor(compiler, tsSource, unit.options);
     const extraUpstreamFiles = resolveScriptDeclaredUpstreamFiles(
-      ts,
-      host,
+      compiler,
       options,
       unit.configDir,
       unit.declarationFiles,
       ambientModules,
+      env,
     );
     const rootNames = extraUpstreamFiles.length > 0 ? [...unit.files, ...extraUpstreamFiles] : unit.files;
-    const program = ts.createProgram({ rootNames, options, host });
-
-    /** @type {import('typescript').SourceFile[]} */
-    const sourceFiles = [];
-    for (const file of unit.files) {
-      const sf = program.getSourceFile(file);
-      if (!sf) throw new UnverifiedError(`源码未能载入单独编译 Program：${relPath(root, file)}`);
-      sourceFiles.push(sf);
-    }
-
-    // 1. 语法错误前置门禁（exit 2），先于任何语义诊断
-    for (const sf of sourceFiles) {
-      const syn = program.getSyntacticDiagnostics(sf).filter((d) => d.category === ts.DiagnosticCategory.Error);
-      if (syn.length > 0) {
-        const d = syn[0];
-        const line = d.start !== undefined ? sf.getLineAndCharacterOfPosition(d.start).line + 1 : 0;
-        const msg = ts.flattenDiagnosticMessageText(d.messageText, ' ');
-        throw new UnverifiedError(`源码语法错误：${relPath(root, sf.fileName)}:${line}（TS${d.code}: ${msg}）`, {
-          hint: '请先修复源码语法错误后再运行 verify',
-        });
+    const program = compiler.createProgram({ rootNames, options, configDir: unit.configDir, env });
+    try {
+      /** @type {import('typescript').SourceFile[]} */
+      const sourceFiles = [];
+      for (const file of unit.files) {
+        const sf = program.getSourceFile(file);
+        if (!sf) throw new UnverifiedError(`源码未能载入单独编译 Program：${relPath(root, file)}`);
+        sourceFiles.push(sf);
       }
-    }
 
-    const codeFiles = sourceFiles.filter((sf) => !isDeclarationFile(sf.fileName));
+      // 1. 语法错误前置门禁（exit 2），先于任何语义诊断
+      for (const sf of sourceFiles) {
+        const syn = program.getSyntacticDiagnostics(sf);
+        if (syn.length > 0) {
+          const d = syn[0];
+          const line = d.start !== undefined ? d.line : 0;
+          throw new UnverifiedError(`源码语法错误：${relPath(root, sf.fileName)}:${line}（TS${d.code}: ${d.message}）`, {
+            hint: '请先修复源码语法错误后再运行 verify',
+          });
+        }
+      }
 
-    // 2. 先在干净 Program 上采集语义与全局诊断（与 tsc --noEmit 顺序一致，避免先查 TypeChecker 触发 TS 顺序副作用）
-    /** @type {import('typescript').Diagnostic[]} */
-    const diagnostics =
-      codeFiles.length === 0
-        ? []
-        : [
-            ...program.getOptionsDiagnostics(),
-            ...program.getGlobalDiagnostics(),
-            ...codeFiles.flatMap((sf) => program.getSemanticDiagnostics(sf)),
-          ].filter((d) => d.category === ts.DiagnosticCategory.Error);
+      const codeFiles = sourceFiles.filter((sf) => !isDeclarationFile(sf.fileName));
 
-    const model = createPathModel({
-      ts,
-      program,
-      host,
-      options,
-      files: sourceFiles,
-      ambientModules,
-    });
-    unitImports.set(unitKey, model.imports);
-    const augMembers = model.collectAugmentationMembers(root);
-    for (const item of augMembers.anchored) {
-      targetAnchoredKeys.add(`${item.file}\0${item.module}\0${item.interface}\0${item.member}`);
-    }
-    for (const item of augMembers.localOnly) {
-      rawLocalOnlyAugmentations.push(item);
-    }
+      // 2. 先在干净 Program 上采集语义与全局诊断（与 tsc --noEmit 顺序一致，避免先查 TypeChecker 触发 TS 顺序副作用）
+      const diagnostics = program.getVerifyDiagnostics(codeFiles);
 
-    if (codeFiles.length === 0) continue;
-    unitCount++;
-    for (const sf of codeFiles) compiledFileSet.add(relPath(root, sf.fileName));
+      const model = createPathModel({
+        compiler,
+        program,
+        files: sourceFiles,
+        ambientModules,
+      });
+      unitImports.set(unitKey, model.imports);
+      const augMembers = model.collectAugmentationMembers(root);
+      for (const item of augMembers.anchored) {
+        targetAnchoredKeys.add(`${item.file}\0${item.module}\0${item.interface}\0${item.member}`);
+      }
+      for (const item of augMembers.localOnly) {
+        rawLocalOnlyAugmentations.push(item);
+      }
 
-    // 3. Context TS2339/TS2551 归因与编译违约汇总
+      if (codeFiles.length === 0) continue;
+      unitCount++;
+      for (const sf of codeFiles) compiledFileSet.add(relPath(root, sf.fileName));
 
-    /** @type {Set<string>} */
-    const unitErrorLines = new Set();
-    for (const d of diagnostics) {
-      const message = ts.flattenDiagnosticMessageText(d.messageText, ' ');
-      if (!d.file) {
-        const key = `<global>\0${d.code}\0${message}`;
+      // 3. Context TS2339/TS2551 归因与编译违约汇总
+
+      /** @type {Set<string>} */
+      const unitErrorLines = new Set();
+      for (const d of diagnostics) {
+        if (!d.fileName) {
+          const key = `<global>\0${d.code}\0${d.message}`;
+          if (!compileSeen.has(key)) {
+            compileSeen.add(key);
+            compileViolations.push({ file: unit.tsconfigRel ?? 'tsconfig.json', line: 0, code: d.code, message: d.message, tsconfig: unit.tsconfigRel });
+          }
+          continue;
+        }
+        if (!isPluginSourcePath(d.fileName, root) || isDeclarationFile(d.fileName)) continue;
+
+        const missingCtxProp = extractContextMissingProp(ts, model, d);
+        const rel = relPath(root, d.fileName);
+        if (missingCtxProp !== null && !declaredContextProps.has(missingCtxProp)) {
+          const set = disclosedUndeclared.get(missingCtxProp) ?? new Set();
+          set.add(rel);
+          disclosedUndeclared.set(missingCtxProp, set);
+          continue;
+        }
+
+        const key = `${rel}:${d.line}\0${d.code}\0${d.message}`;
+        unitErrorLines.add(`${rel}:${d.line}`);
         if (!compileSeen.has(key)) {
           compileSeen.add(key);
-          compileViolations.push({ file: unit.tsconfigRel ?? 'tsconfig.json', line: 0, code: d.code, message, tsconfig: unit.tsconfigRel });
-        }
-        continue;
-      }
-      if (!isPluginSourcePath(d.file.fileName, root) || isDeclarationFile(d.file.fileName)) continue;
-
-      const missingCtxProp = extractContextMissingProp(ts, model, d);
-      const rel = relPath(root, d.file.fileName);
-      if (missingCtxProp !== null && !declaredContextProps.has(missingCtxProp)) {
-        const set = disclosedUndeclared.get(missingCtxProp) ?? new Set();
-        set.add(rel);
-        disclosedUndeclared.set(missingCtxProp, set);
-        continue;
-      }
-
-      const line = d.file.getLineAndCharacterOfPosition(d.start ?? 0).line + 1;
-      const key = `${rel}:${line}\0${d.code}\0${message}`;
-      unitErrorLines.add(`${rel}:${line}`);
-      if (!compileSeen.has(key)) {
-        compileSeen.add(key);
-        compileViolations.push({ file: rel, line, code: d.code, message, tsconfig: unit.tsconfigRel });
-      }
-    }
-
-    // 4. nonNull 参照基线核对（插件关闭 strictNullChecks 时仅为此项临时开启 strictNullChecks Program）
-    if (nonNullKeys.size > 0) {
-      const effectiveSnc = options.strictNullChecks ?? Boolean(options.strict);
-      let nnModel = model;
-      let nnCodeFiles = codeFiles;
-      if (!effectiveSnc) {
-        const nnOptions = { ...options, strictNullChecks: true };
-        const nnHost = createSourceVerifyHost(ts, env, unit.configDir, nnOptions);
-        const nnProgram = ts.createProgram({ rootNames: unit.files, options: nnOptions, host: nnHost });
-        const nnSourceFiles = unit.files.map((f) => nnProgram.getSourceFile(f)).filter((sf) => sf !== undefined);
-        nnCodeFiles = nnSourceFiles.filter((sf) => !isDeclarationFile(sf.fileName));
-        nnModel = createPathModel({
-          ts,
-          program: nnProgram,
-          host: nnHost,
-          options: nnOptions,
-          files: nnSourceFiles,
-          ambientModules,
-        });
-      }
-      const nnHits = checkNonNullBaseline(ts, nnModel, root, nnCodeFiles, nonNullKeys, effectiveSnc);
-      for (const hit of nnHits) {
-        // 同行若已触发 tsc 编译报错（如 TS18048 / TS2322），避免重复计数
-        if (unitErrorLines.has(`${hit.file}:${hit.line}`)) continue;
-        const key = `${hit.file}:${hit.line}\0${hit.label}`;
-        if (!nonNullSeen.has(key)) {
-          nonNullSeen.add(key);
-          nonNullViolations.push(hit);
+          compileViolations.push({ file: rel, line: d.line, code: d.code, message: d.message, tsconfig: unit.tsconfigRel });
         }
       }
+
+      // 4. nonNull 参照基线核对（插件关闭 strictNullChecks 时仅为此项临时开启 strictNullChecks Program）
+      if (nonNullKeys.size > 0) {
+        const effectiveSnc = options.strictNullChecks ?? Boolean(options.strict);
+        /** @type {import('./ts-compiler.mjs').CompiledProgram | null} */
+        let nnProgram = null;
+        try {
+          let nnModel = model;
+          let nnCodeFiles = codeFiles;
+          if (!effectiveSnc) {
+            const nnOptions = { ...options, strictNullChecks: true };
+            const created = compiler.createProgram({ rootNames: unit.files, options: nnOptions, configDir: unit.configDir, env });
+            nnProgram = created;
+            const nnSourceFiles = unit.files.map((f) => created.getSourceFile(f)).filter((sf) => sf !== undefined);
+            nnCodeFiles = nnSourceFiles.filter((sf) => !isDeclarationFile(sf.fileName));
+            nnModel = createPathModel({
+              compiler,
+              program: created,
+              files: nnSourceFiles,
+              ambientModules,
+            });
+          }
+          const nnHits = checkNonNullBaseline(ts, nnModel, root, nnCodeFiles, nonNullKeys, effectiveSnc);
+          for (const hit of nnHits) {
+            // 同行若已触发 tsc 编译报错（如 TS18048 / TS2322），避免重复计数
+            if (unitErrorLines.has(`${hit.file}:${hit.line}`)) continue;
+            const key = `${hit.file}:${hit.line}\0${hit.label}`;
+            if (!nonNullSeen.has(key)) {
+              nonNullSeen.add(key);
+              nonNullViolations.push(hit);
+            }
+          }
+        } finally {
+          nnProgram?.dispose();
+        }
+      }
+    } finally {
+      program.dispose();
     }
   }
 
